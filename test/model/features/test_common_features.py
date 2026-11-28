@@ -238,6 +238,7 @@ def test_z_stack_emits_highlight_event_for_active_position(
     feature.defocus = [0.0]
     feature.first_channel_defocus = 0.0
     feature.current_channel_in_list = 0
+    feature._last_focus_position = 0.0
 
     feature.signal_func()
 

@@ -144,7 +144,9 @@ def test_calibration_to_stack_uses_completed_offsets_without_gui_events(
         {"name": ZStackAcquisition, "args": (True,)},
     ]
     model.signal_container, model.data_container = load_features(model, features)
-    run_workers(model, frame_count=24)
+    # Customized acquisition drains until the feature sequence finishes. A
+    # standalone-AF frame limit here would race the stack's final restoration.
+    run_workers(model, frame_count=0)
     assert state["channels"]["channel_1"]["defocus"] == 0.0
     assert state["channels"]["channel_2"]["defocus"] == 3.0
     stack_frames = [
@@ -152,6 +154,7 @@ def test_calibration_to_stack_uses_completed_offsets_without_gui_events(
         for event in events
         if event[0] == "camera" and event[1] == "ZStackAcquisition"
     ]
+    assert len([event for event in events if event[0] == "camera"]) == 24
     assert [(event[3], event[4]) for event in stack_frames] == [
         (1, 99.0),
         (2, 102.0),

@@ -33,22 +33,25 @@
 # Standard Library Imports
 import logging
 import os
-from typing import Any, Optional
 from abc import ABC, abstractmethod
+from typing import Any, Optional
+
+import numpy as np
 
 # Third Party Imports
 import tifffile
-import numpy as np
 
 # Local Imports
 from navigate.config import get_navigate_path
 from navigate.config.configuration_schema import SettingSpec
-from navigate.tools.decorators import log_initialization
 from navigate.model.devices.camera.format import (
     CameraExposureTiming,
     CameraImageFormat,
     CameraSettingCapability,
 )
+from navigate.model.devices.camera.frame_receipts import FrameReceiptCapabilities
+from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
+from navigate.tools.decorators import log_initialization
 
 # Logger Setup
 p = __name__.split(".")[1]
@@ -296,6 +299,34 @@ class CameraBase(ABC):
     def get_image_format(self) -> CameraImageFormat:
         """Return the legacy uint16 array contract without assuming sensor depth."""
         return CameraImageFormat()
+
+    def get_frame_receipt_capabilities(self) -> FrameReceiptCapabilities:
+        """Report optional receipt and stable-copy support without guessing."""
+        return FrameReceiptCapabilities()
+
+    def arm_frame_receipts(self, stream: FrameStream) -> None:
+        """Bind an explicit stream before starting a supported camera capture."""
+        raise NotImplementedError(
+            "This camera adapter does not support frame receipts."
+        )
+
+    def disarm_frame_receipts(self) -> None:
+        """Return a stopped supported camera to its legacy frame interface."""
+        raise NotImplementedError(
+            "This camera adapter does not support frame receipts."
+        )
+
+    def get_frame_receipts(self, timeout_ms: int = 0) -> FrameBatch:
+        """Poll immutable frame identities and explicit acquisition issues."""
+        raise NotImplementedError(
+            "This camera adapter does not support frame receipts."
+        )
+
+    def copy_frame(self, receipt: FrameReceipt, target: Any) -> None:
+        """Copy a verified generation into caller-owned storage, when supported."""
+        raise NotImplementedError(
+            "This camera adapter has no qualified stable-copy path."
+        )
 
     def __str__(self) -> str:
         """Return string representation of CameraBase."""

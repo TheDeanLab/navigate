@@ -2,7 +2,7 @@
 
 - Saved: 2026-11-27.
 - Repository baseline reviewed for this plan: `40834ba2e`.
-- Status: phases 1 and 2 complete on `codex/continuous-slab-planner`. Next: phase 3, frame identities and data ownership. Hardware qualification remains pending.
+- Status: phases 1–3 complete on `codex/continuous-slab-planner`. Next: phase 4, sweep coordination and deterministic synthetic acquisition. Hardware qualification remains pending.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware assumptions: ASI stages with `ENC_INT_2`; current Hamamatsu ORCA-Quest 2 using full-chip CoaXPress normal area readout; future Prodrive Yooka 21F. Quoted DAQ components must be checked against the installed system before hardware work.
@@ -15,7 +15,7 @@ The detailed sections below define the acceptance gates. Check off a deliverable
 
 - [x] 1. Axis roles, calibration schema, immutable slab planner, and coverage tests.
 - [x] 2. ASI scan capability discovery and corrected command interfaces.
-- [ ] 3. Frame identities, loss reporting, buffer ownership, and explicit writer indexing.
+- [x] 3. Frame identities, loss reporting, buffer ownership, and explicit writer indexing.
 - [ ] 4. Sweep coordinator and deterministic synthetic end-to-end acquisition.
 - [ ] 5. Encoder-triggered NI execution and electrical qualification.
 - [ ] 6. Cyclic NI execution with encoder monitoring.
@@ -355,6 +355,52 @@ Use the quoted PXIe-6612 for timing measurements where its routing permits. If t
 
 ## 7. Make frame identity and buffer ownership reliable before enabling long slab scans.
 
+Phase 3 progress:
+
+- [x] Add immutable stream, receipt, timestamp, destination, frame-record, issue, reconciliation, and checkpoint records.
+- [x] Validate camera identities before attaching coordinates; preserve the armed sequence baseline and latch loss, duplicate, generation, and counter inconsistencies.
+- [x] Add bounded staging storage with generation-checked leases, nonblocking exhaustion, and exclusive consumption ownership through writes.
+- [x] Add opt-in synthetic and Hamamatsu receipt interfaces with explicit capabilities, count/slot observations, error reporting, and capture-epoch ownership.
+- [x] Add explicit indexed raw storage with isolated attempt directories, per-frame identities and validity masks, and a writer checkpoint handshake.
+- [x] Complete fault-injection, reopen, compatibility, broad regression, formatting, lint, type checks, and independent review.
+
+Implemented interfaces:
+
+- [frame_pipeline.py](src/navigate/model/frame_pipeline.py): `FrameStream`, `FrameReceipt`, `FrameRecord`, `FrameLedger`, `OwnedFramePool`, and the immutable checkpoint/reconciliation contracts.
+- [frame_receipts.py](src/navigate/model/devices/camera/frame_receipts.py): capability reporting and camera-local receipt tracking, used by the opt-in synthetic and Hamamatsu adapters.
+- [indexed_frame_writer.py](src/navigate/model/features/indexed_frame_writer.py): `IndexedFrameWriter`, also exposed by `ImageWriter.create_indexed_writer()`; ordinary sequential acquisition remains on its existing path.
+
+Phase 3 boundaries to retain during later integration:
+
+- A `FrameStream` identifies one acquisition/sweep/attempt/camera capture epoch. It is armed before capture starts; restarting requires a new stream. Source-camera sequence, source slot/generation, staging ownership, output indices, and physical sample height are distinct fields.
+- The ledger validates receipts before creating frame records. Camera-order coordinates remain provisional: a camera may reject an input trigger while reporting consecutive transferred-image numbers. Completion requires independently observed launch and camera counts; encoder counts have a separately configured expectation. Unknown required counts, dropped images, or duplicate writes cannot produce a complete attempt.
+- Final reconciliation is performed after draining, not as a progress poll. Faults remain sticky. The writer must checkpoint the exact written ordinals, and every staging lease must be released before completion.
+- Staging buffers are preallocated and bounded. Exhaustion raises immediately so the future sweep coordinator can abort. A consumer retains exclusive ownership throughout writing; another owner cannot release or reuse that allocation midway through the write.
+- A Python lease cannot protect a vendor DMA ring. Synthetic copies are protected by the producer lock and checked source generation. Hamamatsu currently reports transfer-count receipts but advertises `stable_copy=False`; `copy_frame()` explicitly rejects the unqualified live-buffer path. A documented, qualified vendor copy/lease mechanism is required before physical continuous acquisition is enabled.
+- Available timestamps are labeled as host monotonic receipt observations, never exposure timestamps. Camera counter regression or unqualified rollover fails explicitly; no counter modulus or clock relationship is guessed.
+- The phase-3 raw store is local Zarr with pixel axes `(position, timepoint, channel, z, y, x)`, fixed declared shapes, per-frame JSON records, and an independent validity mask. Unwritten planes remain holes. Every attempt uses a new directory; existing paths and duplicate destinations are rejected. This is not an OME-Zarr/BDV export.
+- Storage/validation faults prevent a successful completion checkpoint. Full frozen-plan manifests, restart/resume policy, calibrated exports, and production-throughput qualification remain in later phases. This phase does not register an acquisition mode or replace the model's per-frame loop.
+
+Phase 3 validation (2026-11-28):
+
+- **135 new tests passed**: 46 identity/accounting/ownership tests, 40 camera receipt/cleanup tests, 45 indexed writer tests, and four combined synthetic receipt-to-reopened-storage tests.
+- The focused camera/model/writer/storage regression run passed **818 tests** with 14 hardware/integration tests deselected. After cleanup corrections, another 90 camera/API tests passed. The first broad run exposed a legacy synthetic preparation regression: setup can precede buffer allocation. This behavior is restored while receipt capture still requires explicit buffers/capacity; all 52 affected camera/microscope/settings tests and the final 135-test phase-3 run passed.
+- Reopen checks verify pixel/record agreement, reverse and out-of-order destinations, preserved gaps, failed triggers despite consecutive camera sequences, stalled writers, and incomplete-attempt checkpoints. Deterministic thread tests hold a consumer while verifying that its slot cannot be released/reused and other slots remain available.
+- Final broad regression run: **4,204 passed, 14 skipped, 26 deselected** using `-m "not hardware and not integration"` (557 seconds). The run emitted 1,064 warnings from existing code/dependencies. The GUI tests' configuration-file rewrite was restored afterward.
+- Repository pre-commit hooks passed. Current Ruff checks passed for new modules/tests; Python 3.9-targeted basedpyright error checks passed for the new pipeline, receipt helper, and indexed writer modules. `git diff --check` passed.
+- Independent review is complete. Review corrections retain shared cleanup failure state across legacy/receipt modes and ensure a failed final count query cannot bypass buffer release or prevent a later cleanup retry.
+- No physical camera, stage, or DAQ qualification was performed. The Hamamatsu stable-copy limitation is an explicit acquisition capability gate, not a validated DMA ownership mechanism.
+
+Run the phase-3 tests with:
+
+```bash
+PYTHONPATH=src uv run --no-sync python -m pytest -p no:cov -o addopts= \
+    test/model/test_frame_pipeline.py \
+    test/model/test_frame_pipeline_storage.py \
+    test/model/devices/camera/test_frame_receipts.py \
+    test/model/features/test_indexed_frame_writer.py
+```
+
 This is essential to your “no missed frames” requirement.
 
 The current [Hamamatsu frame API](src/navigate/model/devices/APIs/hamamatsu/HamamatsuAPI.py) returns circular-buffer slots and can log an overrun while returning the most recent available frames. A reused buffer slot is not a persistent image identity.
@@ -572,3 +618,7 @@ Use this table to record completed work, validation evidence, and the next actio
 | 2026-11-27 | Phase 2: capability and command interfaces | Added read-only discovery, immutable protocol records, controller-family handling, axis mapping, and checked physical-unit scan preparation | Managed MS2000 lifecycle awaits a qualified state/readback contract |
 | 2026-11-27 | Phase 2: runtime ownership and recovery | Added shared transaction scopes, owned-card mutation guards, setting snapshots, bounded stop, rollback, and recoverable restoration failures; included backlash in travel bounds and kept IN0 disabled after incomplete restoration | Electrical and mechanical qualification remains separate |
 | 2026-11-27 | Phase 2: validation complete | 257 new tests; 646 focused tests passed; broad run 4,069 passed / 14 skipped / 26 deselected; independent review, pre-commit, current Ruff, new-module type error checks, and whitespace validation passed | Begin phase 3: frame identities, loss reporting, buffer ownership, and explicit writer indexing |
+| 2026-11-28 | Phase 3: identities and ownership | Added immutable receipt/destination records, sticky accounting faults, explicit event-count reconciliation, and bounded owned staging buffers | Connect to the phase-4 sweep coordinator |
+| 2026-11-28 | Phase 3: camera receipts | Added opt-in synthetic receipt/copy support and checked Hamamatsu transfer metadata; unknown hardware copy ownership remains unsupported explicitly | Qualify a DCAM stable-copy or lease path before physical sweep acquisition |
+| 2026-11-28 | Phase 3: indexed writer | Added attempt-isolated raw Zarr storage, explicit destinations, frame metadata and validity masks, and checkpoint acknowledgements | Full plan manifests and calibrated export remain later phases |
+| 2026-11-28 | Phase 3: validation complete | 135 new tests passed; focused regression 818 passed; affected compatibility targets 52 passed; final broad run 4,204 passed / 14 skipped / 26 deselected; independent review, formatting, lint, new-module type checks, and whitespace checks passed | Begin phase 4: sweep coordinator and deterministic synthetic end-to-end acquisition |

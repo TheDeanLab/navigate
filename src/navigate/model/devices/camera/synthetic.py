@@ -33,11 +33,13 @@
 # Standard Library Imports
 import logging
 import time
-from typing import Optional, Any, List
+from typing import Any, List, Optional
 
 # Third Party Imports
 import numpy as np
 from tifffile import TiffFile, TiffFileError
+
+from navigate.config.configuration_schema import SettingSpec
 
 # Local Imports
 from navigate.model.analysis import camera
@@ -47,7 +49,11 @@ from navigate.model.devices.camera.format import (
     CameraImageFormat,
     CameraSettingCapability,
 )
-from navigate.config.configuration_schema import SettingSpec
+from navigate.model.devices.camera.frame_receipts import (
+    CameraReceiptState,
+    FrameReceiptCapabilities,
+)
+from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 from navigate.tools.decorators import log_initialization
 
 # Logger Setup
@@ -150,6 +156,9 @@ class SyntheticCamera(CameraBase):
 
         #: bool: Whether the camera is currently acquiring
         self.is_acquiring = False
+
+        #: CameraReceiptState: One lock protects synthetic production and copying.
+        self._frame_receipts = CameraReceiptState()
 
         #: int: Meaningful output precision of generated frames.
         self._bit_depth = 16
@@ -410,7 +419,7 @@ class SyntheticCamera(CameraBase):
     def initialize_image_series(
         self,
         data_buffer: Optional[List[SharedNDArray]] = None,
-        number_of_frames: int = 100,
+        number_of_frames: Optional[int] = 100,
     ) -> None:
         """Initialize SyntheticCamera image series.
 
@@ -418,10 +427,24 @@ class SyntheticCamera(CameraBase):
         ----------
         data_buffer : Optional[List[SharedNDArray]]
             The shared data buffer. Default is None.
-        number_of_frames : int
-            Number of frames.  Default is 100.
+        number_of_frames : int or None
+            Number of frames. Default is 100. None preserves legacy preparation
+            before buffers are allocated; receipt capture requires a positive count.
         """
+        with self._frame_receipts.lock:
+            self._frame_receipts.check_start(number_of_frames)
+            self._initialize_image_series(data_buffer, number_of_frames)
+            self._frame_receipts.started(number_of_frames)
+
+    def _initialize_image_series(
+        self, data_buffer: Optional[list], number_of_frames: Optional[int]
+    ) -> None:
+        """Attach the legacy synthetic ring while holding the receipt lock."""
+        if self._frame_receipts.enabled and data_buffer is None:
+            raise ValueError("Receipt capture requires a destination buffer ring.")
         if data_buffer is not None:
+            if number_of_frames is None:
+                raise ValueError("An attached buffer ring requires a frame count.")
             image_format = self.get_image_format()
             if len(data_buffer) < number_of_frames or any(
                 frame.dtype != np.dtype(image_format.dtype)
@@ -442,9 +465,74 @@ class SyntheticCamera(CameraBase):
 
         Stops the acquisition and sets is_acquiring flag to False.
         """
-        self.pre_frame_idx = 0
-        self.current_frame_idx = 0
-        self.is_acquiring = False
+        with self._frame_receipts.lock:
+            self.pre_frame_idx = 0
+            self.current_frame_idx = 0
+            self.is_acquiring = False
+            self._frame_receipts.running = False
+
+    def get_frame_receipt_capabilities(self) -> FrameReceiptCapabilities:
+        """Report synthetic counter provenance and producer-locked copies."""
+        return FrameReceiptCapabilities(
+            True, True, "synthetic_capture_count", "receipt_poll", ""
+        )
+
+    def arm_frame_receipts(self, stream: FrameStream) -> None:
+        """Bind the next synthetic capture to a new explicit frame stream."""
+        with self._frame_receipts.lock:
+            self._frame_receipts.arm(stream)
+
+    def disarm_frame_receipts(self) -> None:
+        """Return a stopped synthetic camera to legacy slot-based acquisition."""
+        with self._frame_receipts.lock:
+            self._frame_receipts.disarm()
+
+    def get_frame_receipts(self, timeout_ms: int = 0) -> FrameBatch:
+        """Poll completed synthetic images with absolute sequence identities.
+
+        Parameters
+        ----------
+        timeout_ms : int
+            Reserved polling timeout; synthetic polling never sleeps or advances
+            time. No-frame polls explicitly report timeout or stopped.
+        """
+        if (
+            isinstance(timeout_ms, bool)
+            or not isinstance(timeout_ms, int)
+            or not 0 <= timeout_ms <= 5000
+        ):
+            raise ValueError("Receipt timeout must be an integer from 0 to 5000 ms.")
+        with self._frame_receipts.lock:
+            state = self._frame_receipts
+            status = (
+                "stopped"
+                if not state.running
+                else ("timeout" if state.count == state.observed_count else "ready")
+            )
+            return state.observe(
+                state.count,
+                (state.count - 1) % state.capacity if state.count else -1,
+                source="synthetic_capture_count",
+                status=status,
+            )
+
+    def copy_frame(self, receipt: FrameReceipt, target: np.ndarray) -> None:
+        """Copy a current generation without allowing the producer to overwrite it."""
+        with self._frame_receipts.lock:
+            self._frame_receipts.validate_copy(receipt)
+            source = self.data_buffer[receipt.buffer_slot]
+            if (
+                not isinstance(target, np.ndarray)
+                or target.shape != source.shape
+                or target.dtype != source.dtype
+                or not target.flags.c_contiguous
+                or not target.flags.writeable
+                or any(np.shares_memory(target, frame) for frame in self.data_buffer)
+            ):
+                raise ValueError(
+                    "Stable copy requires matching, independent writable storage."
+                )
+            np.copyto(target, source, casting="no")
 
     def load_images(self, filenames: Optional[list[str]] = None, ds=None) -> None:
         """Pre-populate the buffer with images. Can either come from TIFF files or
@@ -499,6 +587,21 @@ class SyntheticCamera(CameraBase):
 
     def generate_new_frame(self) -> None:
         """Generate a synthetic image."""
+        with self._frame_receipts.lock:
+            if not self.is_acquiring:
+                return
+            try:
+                self._generate_new_frame()
+            except Exception:
+                if self._frame_receipts.enabled:
+                    self._frame_receipts.fail(
+                        "capture_error", "Synthetic frame generation failed."
+                    )
+                raise
+            self._frame_receipts.count += 1
+
+    def _generate_new_frame(self) -> None:
+        """Write one frame while the shared synthetic capture lock is held."""
         if not self.is_acquiring:
             return
         if self.random_image:
@@ -528,6 +631,9 @@ class SyntheticCamera(CameraBase):
 
     def get_new_frame(self) -> List[int]:
         """Get frame from SyntheticCamera camera."""
+
+        if self._frame_receipts.enabled:
+            raise RuntimeError("Legacy frame polling cannot consume a receipt capture.")
 
         time.sleep(self.camera_exposure_time)
         timeout = 500

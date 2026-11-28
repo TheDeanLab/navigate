@@ -9,24 +9,24 @@ Function definitions can be found at 'dcamsdk4/doc/api_reference/dcamapi4_en.htm
 
 # Standard Library Imports
 import ctypes
-from ctypes.util import find_library
-from ctypes import (
-    Structure,
-    c_int32,
-    c_void_p,
-    sizeof,
-    addressof,
-    POINTER,
-    byref,
-    create_string_buffer,
-    c_short,
-    c_char_p,
-    c_double,
-)
-from enum import IntEnum
 import logging
 import math
 import platform
+from ctypes import (
+    POINTER,
+    Structure,
+    addressof,
+    byref,
+    c_char_p,
+    c_double,
+    c_int32,
+    c_short,
+    c_void_p,
+    create_string_buffer,
+    sizeof,
+)
+from ctypes.util import find_library
+from enum import IntEnum
 from typing import Optional, Union
 
 # Third Party Imports
@@ -35,6 +35,11 @@ import numpy as np
 # Local Imports
 from navigate.model.devices.APIs.hamamatsu.frame_layout import DCAMFrameLayout
 from navigate.model.devices.camera.format import CameraImageFormat
+from navigate.model.devices.camera.frame_receipts import (
+    CameraReceiptState,
+    FrameReceiptCapabilities,
+)
+from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 
 # Logger Setup
 p = __name__.split(".")[1]
@@ -836,6 +841,7 @@ class DCAM:
     def __init__(self, index=0):
         self.__hdcam = 0
         self.__hdcamwait = 0
+        self._frame_receipts = CameraReceiptState()
 
         # open camera
         self.dev_open(index)
@@ -1506,7 +1512,99 @@ class DCAM:
             if self._copy_native_frames:
                 np.copyto(self.data_buffer[index], source, casting="unsafe")
 
-    def start_acquisition(self, data_buffer, number_of_frames=100):
+    def _receipt_state(self) -> CameraReceiptState:
+        """Return state shared by all wrappers of this physical DCAM connection."""
+        if "_frame_receipts" not in self.__dict__:
+            self._frame_receipts = CameraReceiptState()
+        return self._frame_receipts
+
+    def get_frame_receipt_capabilities(self) -> FrameReceiptCapabilities:
+        """Report metadata support without claiming DMA-safe ownership."""
+        return FrameReceiptCapabilities(
+            True,
+            False,
+            "dcam_transfer_count",
+            "receipt_poll",
+            "DCAM stable copying is not qualified; this adapter does not expose "
+            "hardware timestamps.",
+        )
+
+    def arm_frame_receipts(self, stream: FrameStream) -> None:
+        """Bind the next capture while the shared camera controller is idle."""
+        state = self._receipt_state()
+        with state.lock:
+            state.arm(stream)
+
+    def disarm_frame_receipts(self) -> None:
+        """Explicitly restore legacy slot polling after receipt capture stops."""
+        state = self._receipt_state()
+        with state.lock:
+            state.disarm()
+
+    def copy_frame(self, receipt: FrameReceipt, target: np.ndarray) -> None:
+        """Reject unsafe live NumPy-ring copies until a vendor path is qualified."""
+        raise NotImplementedError(
+            "DCAM stable-copy ownership is not qualified; a Python lock cannot "
+            "prevent camera DMA overwrite."
+        )
+
+    def get_frame_receipts(self, timeout_ms: int = 0) -> FrameBatch:
+        """Poll checked transfer counts; timestamps describe host observation only."""
+        if (
+            isinstance(timeout_ms, bool)
+            or not isinstance(timeout_ms, int)
+            or not 0 <= timeout_ms <= 5000
+        ):
+            raise ValueError("Receipt timeout must be an integer from 0 to 5000 ms.")
+        state = self._receipt_state()
+        with state.lock:
+            state.require_stream()
+            if state.issue is not None:
+                return state.fail(state.issue.code, state.issue.detail)
+            if not state.running:
+                total, newest = self._receipt_final_observation
+                return state.observe(
+                    total, newest, source="dcam_transfer_count", status="stopped"
+                )
+            wait = DCAMWAIT_START()
+            wait.eventmask = DCAMWAIT_CAPEVENT_FRAMEREADY | DCAMWAIT_CAPEVENT_STOPPED
+            wait.timeout = timeout_ms
+            result = dcamwait_start(self.__hdcamwait, byref(wait))
+            if result <= 0 and result != DCAMERR.TIMEOUT:
+                return state.fail(
+                    "sdk_wait_error", f"DCAM frame wait failed with status {result}."
+                )
+            info = DCAMCAP_TRANSFERINFO()
+            result_info = dcamcap_transferinfo(self.__hdcam, byref(info))
+            if result_info <= 0:
+                return state.fail(
+                    "sdk_transfer_error",
+                    f"DCAM transfer query failed with status {result_info}.",
+                )
+            status = "ready"
+            if wait.eventhappened & DCAMWAIT_CAPEVENT_STOPPED:
+                status = "stopped"
+            elif info.nFrameCount == state.observed_count:
+                status = "timeout"
+            return state.observe(
+                info.nFrameCount,
+                info.nNewestFrameIndex,
+                source="dcam_transfer_count",
+                status=status,
+            )
+
+    def start_acquisition(self, data_buffer: list, number_of_frames: int = 100) -> bool:
+        """Start legacy or explicitly armed receipt capture on the shared controller."""
+        state = self._receipt_state()
+        with state.lock:
+            state.check_start(number_of_frames)
+            started = self._start_acquisition(data_buffer, number_of_frames)
+            if started:
+                state.started(number_of_frames)
+                self._receipt_final_observation = (0, -1)
+            return started
+
+    def _start_acquisition(self, data_buffer, number_of_frames=100):
         """
         # this function will initialize parameters, attach buffer, start capture
         """
@@ -1532,25 +1630,88 @@ class DCAM:
         attach_param.iKind = DCAMBUF_ATTACHKIND_FRAME
         attach_param.buffer = self.data_ptr
         attach_param.buffercount = self.number_of_frames
-        if self.__result(dcambuf_attach(self.__hdcam, byref(attach_param))):
+        attach_result = dcambuf_attach(self.__hdcam, byref(attach_param))
+        receipt_mode = self._receipt_state().enabled
+        attached = attach_result > 0 if receipt_mode else self.__result(attach_result)
+        if attached:
+            if receipt_mode:
+                self._receipt_buffers_attached = True
             self.pre_frame_count = 0
             self.pre_index = 0
-            started = self.__result(dcamcap_start(self.__hdcam, DCAMCAP_START_SEQUENCE))
+            start_result = dcamcap_start(self.__hdcam, DCAMCAP_START_SEQUENCE)
+            started = start_result > 0 if receipt_mode else self.__result(start_result)
             if not started:
                 # Callers may skip cleanup when capture never became active.
                 self.stop_acquisition()
             return started
         return False
 
-    def stop_acquisition(self):
+    def stop_acquisition(self) -> bool:
         """
         # this function will stop capture and detach buffer
         """
-        # stop capture
-        dcamcap_stop(self.__hdcam)
-
-        # detach buffer
-        return self.__result(dcambuf_release(self.__hdcam, DCAMBUF_ATTACHKIND_FRAME))
+        state = self._receipt_state()
+        with state.lock:
+            if (
+                state.enabled
+                and not state.running
+                and not getattr(self, "_receipt_buffers_attached", False)
+            ):
+                return True
+            try:
+                result = dcamcap_stop(self.__hdcam)
+            except Exception:
+                state.blocked_reason = "DCAM capture stop failed."
+                state.fail("sdk_stop_error", state.blocked_reason)
+                raise
+            if state.running and result <= 0:
+                # Legacy acquisition shares this controller with receipt owners.
+                # A failed stop cannot establish idle or authorize a new stream.
+                state.blocked_reason = "DCAM capture stop failed."
+                state.fail(
+                    "sdk_stop_error",
+                    f"DCAM capture stop failed with status {result}.",
+                )
+                return False
+            was_running = state.running
+            state.running = False
+            if state.enabled and was_running:
+                info = DCAMCAP_TRANSFERINFO()
+                try:
+                    transfer_result = dcamcap_transferinfo(self.__hdcam, byref(info))
+                except Exception as error:  # noqa: BLE001
+                    # Capture is already stopped. A metadata failure must not
+                    # prevent release or require another successful stop on retry.
+                    state.fail(
+                        "sdk_transfer_error",
+                        "Final DCAM transfer query raised "
+                        f"{type(error).__name__}: {error}",
+                    )
+                else:
+                    if transfer_result <= 0:
+                        state.fail(
+                            "sdk_transfer_error",
+                            "Final DCAM transfer query failed with status "
+                            f"{transfer_result}.",
+                        )
+                    else:
+                        self._receipt_final_observation = (
+                            info.nFrameCount,
+                            info.nNewestFrameIndex,
+                        )
+            try:
+                release_result = dcambuf_release(self.__hdcam, DCAMBUF_ATTACHKIND_FRAME)
+            except Exception:
+                state.blocked_reason = "DCAM buffer release failed."
+                state.fail("sdk_release_error", state.blocked_reason)
+                raise
+            released = release_result > 0
+            if released:
+                self._receipt_buffers_attached = False
+            state.blocked_reason = None if released else "DCAM buffer release failed."
+            if not released:
+                state.fail("sdk_release_error", "DCAM buffer release failed.")
+            return released
 
     def get_frames(self):
         """
@@ -1567,6 +1728,8 @@ class DCAM:
         # of new frames, then calling these functions to check status and/or
         # transferred information.
         """
+        if self._receipt_state().enabled:
+            raise RuntimeError("Legacy frame polling cannot consume a receipt capture.")
         # current solution: wait for a new frame, then call dcamcap_transferinfo()
         frame_idx_list = []
         wait_param = DCAMWAIT_START()
@@ -1650,9 +1813,10 @@ if __name__ == "__main__":
     import sys
 
     sys.path.append("../../../concurrency")
-    from concurrency_tools import SharedNDArray
     import threading
     import time
+
+    from concurrency_tools import SharedNDArray
 
     number_of_frames = 200
     # TODO: Get the shape of the image from the configuration file (at least for the

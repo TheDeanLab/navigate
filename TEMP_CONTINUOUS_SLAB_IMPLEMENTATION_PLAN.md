@@ -2,7 +2,7 @@
 
 - Saved: 2026-11-27.
 - Repository baseline reviewed for this plan: `40834ba2e`.
-- Status: phase 1 complete on `codex/continuous-slab-planner`; later phases and hardware qualification remain pending.
+- Status: phases 1 and 2 complete on `codex/continuous-slab-planner`. Next: phase 3, frame identities and data ownership. Hardware qualification remains pending.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware assumptions: ASI stages with `ENC_INT_2`; current Hamamatsu ORCA-Quest 2 using full-chip CoaXPress normal area readout; future Prodrive Yooka 21F. Quoted DAQ components must be checked against the installed system before hardware work.
@@ -14,7 +14,7 @@ This is a temporary working document at the repository root, outside the publish
 The detailed sections below define the acceptance gates. Check off a deliverable only after its relevant software validation and, where required, hardware qualification are recorded.
 
 - [x] 1. Axis roles, calibration schema, immutable slab planner, and coverage tests.
-- [ ] 2. ASI scan capability discovery and corrected command interfaces.
+- [x] 2. ASI scan capability discovery and corrected command interfaces.
 - [ ] 3. Frame identities, loss reporting, buffer ownership, and explicit writer indexing.
 - [ ] 4. Sweep coordinator and deterministic synthetic end-to-end acquisition.
 - [ ] 5. Encoder-triggered NI execution and electrical qualification.
@@ -202,7 +202,51 @@ Show progress by height, row, sweep, received frames, and saved frames. Use the 
 
 ## 4. Repair and extend the ASI scan interface.
 
-The existing [ASI scan helpers](src/navigate/model/devices/APIs/asi/asi_tiger_controller.py) need qualification before they can support this mode reliably. Current gaps include card addressing, axis selection, command construction, and controller-specific behavior.
+Phase 2 progress:
+
+- [x] Add immutable capability/program records and strict parsers for BUILD, card identity, modules, versions, encoder scale, and numeric replies.
+- [x] Implement opt-in read-only discovery on the existing shared controller; retain physical encoder-wiring declarations separately from firmware reports.
+- [x] Correct Tiger card/axis selection, integer divider/line commands, `SCANV` argument separation, and explicit state-machine start/stop commands.
+- [x] Separate MS2000 role-selection, overshoot-factor, toggle-start, and controller-wide HALT semantics; report unsupported managed lifecycle capabilities explicitly.
+- [x] Fix logical-to-physical speed mapping and intersect scan travel limits with explicitly configured stage limits.
+- [x] Add owned Tiger preparation with snapshots, verified writes, bounded stop, restoration/retry, and shared-connection transaction isolation.
+- [x] Complete independent protocol/failure tests, broad regression checks, formatting, lint, and type validation.
+
+Implemented interfaces:
+
+- [scan_protocol.py](src/navigate/model/devices/APIs/asi/scan_protocol.py): immutable `ScanCapabilities` and `ScanProgram`, strict reply parsing, family-specific limits, and explicit encoder-wiring declarations.
+- [asi_scan.py](src/navigate/model/devices/APIs/asi/asi_scan.py): read-only `discover_scan_capabilities()`, corrected legacy scan commands, and owned `PreparedScan` sessions with checked configuration, explicit start/stop, and retryable restoration.
+- [ASIStage](src/navigate/model/devices/stage/asi.py): logical-axis mapping for speed/discovery/preparation, configured travel-limit enforcement, and existing-controller reuse.
+- [Protocol tests](test/model/devices/APIs/asi/test_scan_protocol.py), [serial-emulator tests](test/model/devices/APIs/asi/test_asi_scan.py), and [stage tests](test/model/devices/stages/test_asi_scan.py): exact commands, malformed replies, family differences, shared-connection isolation, limits, stale settings, and interrupted preparation/restoration.
+
+Phase 2 boundaries to retain during later integration:
+
+- Managed scan sessions currently require Tiger motor SCAN firmware version 3.20 or newer, so `SCANV T` can be queried, disabled, and restored. MS2000 supports discovery and corrected legacy command interfaces; a managed MS2000 lifecycle is not enabled without a qualified state/readback contract. MFC inheritance does not imply Tiger scan support.
+- Discovery cannot establish physical encoder wiring or external trigger routing. Encoder-mode preparation requires an explicit installed output type and wired axis that agree with the observed firmware.
+- `ScanProgram` uses physical millimeters, mm/s, and Tiger settling milliseconds. The phase-1 planner uses micrometers; its geometric overscan distance must not be passed directly as `SCANV F`.
+- Bounds include a conservative full-speed acceleration-time distance, settling distance, the magnitude of the existing backlash setting, and an explicit extra margin. Backlash is read and rechecked before start, not changed. This is a command-envelope check, not measured stage dynamics; mechanical validation remains required.
+- Requested values are verified against readbacks. A clamped or quantized speed that disagrees with the requested program is rejected and rolled back, pending an acquisition-level replanning policy.
+- A prepared session reserves its motor card against other software owners' motion-setting changes while allowing read queries and unrelated-card traffic. Failed restoration retains ownership for a retry; an IN0 input is not rearmed after incomplete motion-setting restoration. The shared connection remains open.
+- Hardware scan boundaries and interval/pulse counts remain distinct from the phase-1 planner's inclusive image count. Do not automatically convert a `SweepPlan` into guaranteed camera triggers until the first/last encoder-edge relationship is electrically qualified. `SCANR F` is not used to guess this relationship.
+
+Phase 2 validation (2026-11-27):
+
+- Focused regression run: **646 passed**, including **257 new tests** for protocol parsing, controller sessions, and logical-stage integration, plus existing ASI device and slab geometry/calibration tests.
+- Broad regression run: **4,069 passed, 14 skipped, 26 deselected** using the phase-1 command with `-m "not hardware and not integration"` (553 seconds). The run emitted 1,042 warnings from existing code/dependencies. The GUI tests' configuration-file rewrite was restored afterward.
+- Repository pre-commit hooks passed. Current Ruff checks passed for the new modules/tests; Python 3.9-targeted basedpyright error checks passed for the new protocol and session modules. Existing stage-module type errors are outside this change.
+- Independent final review found no additional actionable issues. `git diff --check` passed.
+- No physical stage, camera, or DAQ qualification was performed. Serial fixtures model documented contracts; captured replies, pulse endpoints, achieved motion, and accepted frame counts remain hardware acceptance work.
+
+Run the new phase-2 tests with:
+
+```bash
+PYTHONPATH=src uv run --no-sync python -m pytest -p no:cov -o addopts= \
+    test/model/devices/APIs/asi/test_scan_protocol.py \
+    test/model/devices/APIs/asi/test_asi_scan.py \
+    test/model/devices/stages/test_asi_scan.py
+```
+
+The former [ASI scan helpers](src/navigate/model/devices/APIs/asi/asi_tiger_controller.py) had gaps in card addressing, axis selection, command construction, and controller-specific behavior. Phase 2 implements the software corrections below; actual controller replies, motion, and trigger timing still require hardware qualification.
 
 Introduce an explicit scan-capability description containing:
 
@@ -525,3 +569,6 @@ Use this table to record completed work, validation evidence, and the next actio
 | 2026-11-27 | Phase 1: schema | Added immutable axis/view records, configurable roles, schema version 1, JSON round-trip validation, and physical-axis alias checks | Integration with installed-device discovery remains phase 2 |
 | 2026-11-27 | Phase 1: planner | Added frozen sampling/sweep/slab records, calibrated polygon coverage, rows/heights/focus planning, explicit endpoints, and full travel-limit checks | Hardware-backed sweep preparation remains later work |
 | 2026-11-27 | Phase 1: validation complete | 199 focused tests passed; broad run 3,792 passed / 14 skipped / 26 deselected; pre-commit, Ruff, type error checks, and whitespace validation passed | Begin phase 2: ASI capability discovery and command interfaces |
+| 2026-11-27 | Phase 2: capability and command interfaces | Added read-only discovery, immutable protocol records, controller-family handling, axis mapping, and checked physical-unit scan preparation | Managed MS2000 lifecycle awaits a qualified state/readback contract |
+| 2026-11-27 | Phase 2: runtime ownership and recovery | Added shared transaction scopes, owned-card mutation guards, setting snapshots, bounded stop, rollback, and recoverable restoration failures; included backlash in travel bounds and kept IN0 disabled after incomplete restoration | Electrical and mechanical qualification remains separate |
+| 2026-11-27 | Phase 2: validation complete | 257 new tests; 646 focused tests passed; broad run 4,069 passed / 14 skipped / 26 deselected; independent review, pre-commit, current Ruff, new-module type error checks, and whitespace validation passed | Begin phase 3: frame identities, loss reporting, buffer ownership, and explicit writer indexing |

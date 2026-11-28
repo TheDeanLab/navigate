@@ -47,6 +47,8 @@ logger = logging.getLogger(p)
 class MFCTwoThousand(TigerController):
     """ASI MFC2000 Controller Class"""
 
+    scan_family = "mfc"
+
     def set_speed_as_percent_max(self, pct):
         """Set speed as a percentage of the maximum speed
 

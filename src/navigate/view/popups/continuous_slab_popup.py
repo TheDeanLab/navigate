@@ -44,6 +44,7 @@ class ContinuousSlabPopup:
             "Calibration",
             "Volume and heights",
             "Acquisition",
+            "Scheduling",
             "Preview",
             "Readiness",
         ):
@@ -119,7 +120,7 @@ class ContinuousSlabPopup:
             ("timing_mode", "Timing", ("encoder", "cyclic")),
             ("view_ids", "Views (comma-separated; blank = all)", None),
             ("channels", "Channels (comma-separated)", None),
-            ("direction", "Unidirectional fast travel", ("+1", "-1")),
+            ("direction", "Initial fast direction", ("+1", "-1")),
             ("overscan_um", "Extra travel per end (µm)", None),
             ("padding_frames", "Padding frames per end", None),
             ("backend", "Execution", ("synthetic", "physical")),
@@ -131,6 +132,36 @@ class ContinuousSlabPopup:
             self._field(acquisition, row, name, label, choices)
         self.buttons["browse_output"] = ttk.Button(acquisition, text="Browse…")
         self.buttons["browse_output"].grid(row=12, column=2, padx=6)
+
+        scheduling = tabs["Scheduling"]
+        self._field(
+            scheduling,
+            0,
+            "traversal",
+            "Fast traversal",
+            ("One direction", "Alternate rows"),
+        )
+        self._field(
+            scheduling,
+            1,
+            "sweep_order",
+            "Acquisition order",
+            ("Channel, view, row", "View, channel, row", "Row, channel, view"),
+        )
+        self._field(scheduling, 2, "view_groups", "Simultaneous view groups")
+        ttk.Label(
+            scheduling,
+            text="Views separated by commas share one pass; separate groups with "
+            "semicolons (for example: left, right). Blank acquires each view "
+            "separately. Each group uses one channel and a common fast trajectory. "
+            "Heights remain the outer order.\n\n"
+            "Alternate rows reverses fast travel on every other spatial row, starting "
+            "with the chosen initial direction at each height. Physical reverse "
+            "scanning and simultaneous cameras still require instrument qualification. "
+            "Native "
+            "raster execution is not available from this window.",
+            wraplength=780,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=16)
 
         preview = tabs["Preview"]
         preview.rowconfigure(1, weight=1)

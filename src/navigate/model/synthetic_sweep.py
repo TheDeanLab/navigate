@@ -207,19 +207,28 @@ class SyntheticExposure:
 
 
 class SyntheticSweepBackend:
-    """Create deterministic sessions without touching legacy synthetic devices."""
+    """Create deterministic sessions without touching legacy synthetic devices.
+
+    ``retain_stage_position`` models consecutive passes without an implicit stage
+    return during cleanup. Inter-pass moves are instantaneous in virtual time;
+    aggregate distances describe simulated travel, not measured throughput.
+    """
 
     def __init__(
         self,
         config: SyntheticSweepConfig | None = None,
         *,
         clock: VirtualClock | None = None,
+        retain_stage_position: bool = False,
     ) -> None:
         if config is None:
             config = SyntheticSweepConfig()
         if not isinstance(config, SyntheticSweepConfig):
             raise TypeError("Expected SyntheticSweepConfig")
+        if not isinstance(retain_stage_position, bool):
+            raise TypeError("retain_stage_position must be boolean")
         self.config = config
+        self.retain_stage_position = retain_stage_position
         self.clock = clock if clock is not None else VirtualClock()
         self.sessions: list[SyntheticSweepSession] = []
         self.trace: list[tuple[int, str, int]] = []
@@ -233,6 +242,33 @@ class SyntheticSweepBackend:
             "camera_armed": False,
             "daq_armed": False,
             "polling": True,
+        }
+        # A fixed-size accumulator can be shared by a multiview leader adapter.
+        # No extra per-frame or per-pass history is retained here.
+        self._stage_motion_state: dict[str, Any] = {
+            "position_confirmed": True,
+            "prepared_passes": 0,
+            "distance_um": dict.fromkeys(("fast", "slow", "height", "focus"), 0.0),
+            "axis_moves": dict.fromkeys(("fast", "slow", "height", "focus"), 0),
+            "unknown_focus_moves": 0,
+        }
+
+    def stage_transition_summary(self) -> dict[str, Any]:
+        """Return detached, bounded simulated travel totals for offline provenance.
+
+        Fast-axis distance counts only dark travel to the next approach position,
+        excluding scan motion. Other axes count preparation moves independently.
+        An initially unknown focus position contributes an unknown move count,
+        never an invented distance from zero. Move duration is not modeled.
+        """
+        return {
+            "model": "synthetic_instantaneous_position_moves",
+            "retain_stage_position": self.retain_stage_position,
+            "position_confirmed": self._stage_motion_state["position_confirmed"],
+            "prepared_passes": self._stage_motion_state["prepared_passes"],
+            "distance_um": dict(self._stage_motion_state["distance_um"]),
+            "axis_moves": dict(self._stage_motion_state["axis_moves"]),
+            "unknown_focus_moves": self._stage_motion_state["unknown_focus_moves"],
         }
 
     def describe(self, sweep: SweepPlan) -> SweepCapabilities:
@@ -416,21 +452,55 @@ class SyntheticSweepSession:
         if issue not in self._issues and len(self._issues) < 64:
             self._issues.append(issue)
 
+    def _move_stage(self, axis: str, target: float | None) -> None:
+        """Confirm one modeled preparation move before changing its position."""
+        if target is None:
+            return
+        previous = self.backend.settings[f"{axis}_um"]
+        if previous == target:
+            return
+        self._call(f"move_{axis}")
+        state = self.backend._stage_motion_state
+        if previous is None:
+            if axis != "focus":
+                raise RuntimeError(
+                    "Cannot move from an unknown synthetic stage position"
+                )
+            state["unknown_focus_moves"] += 1
+        else:
+            state["distance_um"][axis] += abs(target - previous)
+        state["axis_moves"][axis] += 1
+        self.backend.settings[f"{axis}_um"] = target
+
     def prepare(self) -> None:
         """Move between sweeps and snapshot simulated shared-device settings."""
         self._call("prepare")
         if self._prepared or self._started:
             raise RuntimeError("Sweep was already prepared")
         sweep = self.spec.sweep
-        self.backend.settings.update(
-            height_um=sweep.height_um,
-            slow_um=sweep.slow_um,
-            focus_um=sweep.focus_um,
-            fast_um=sweep.approach_um,
-            channel=sweep.channel,
-            view=sweep.view.view_id,
-            polling=False,
-        )
+        if self.backend.retain_stage_position:
+            if not self.backend._stage_motion_state["position_confirmed"]:
+                raise RuntimeError("Synthetic stage position is not confirmed")
+            self.backend.settings["polling"] = False
+            for axis, target in (
+                ("height", sweep.height_um),
+                ("slow", sweep.slow_um),
+                ("focus", sweep.focus_um),
+                ("fast", sweep.approach_um),
+            ):
+                self._move_stage(axis, target)
+            self.backend.settings.update(channel=sweep.channel, view=sweep.view.view_id)
+            self.backend._stage_motion_state["prepared_passes"] += 1
+        else:
+            self.backend.settings.update(
+                height_um=sweep.height_um,
+                slow_um=sweep.slow_um,
+                focus_um=sweep.focus_um,
+                fast_um=sweep.approach_um,
+                channel=sweep.channel,
+                view=sweep.view.view_id,
+                polling=False,
+            )
         self._prepared = True
 
     def arm_camera(self) -> None:
@@ -505,6 +575,8 @@ class SyntheticSweepSession:
         ):
             raise RuntimeError("All receivers must be ready before starting a sweep")
         self._started = True
+        if self.backend.retain_stage_position:
+            self.backend._stage_motion_state["position_confirmed"] = False
         self._start_ns = self.clock.now_ns
         sweep = self.spec.sweep
         self._first_ns = self._start_ns + self._travel_ns(
@@ -603,6 +675,8 @@ class SyntheticSweepSession:
             return
         self.motion_done = True
         self.backend.settings["fast_um"] = self.spec.sweep.departure_um
+        if self.backend.retain_stage_position:
+            self.backend._stage_motion_state["position_confirmed"] = True
         self._trace("motion_done")
 
     def _camera_trigger(self, launch: int) -> None:
@@ -758,11 +832,17 @@ class SyntheticSweepSession:
     def stop_stage(self) -> None:
         """Freeze the continuous trajectory and cancel later encoder crossings."""
         self._call("stop_stage")
-        self._stopped_position = self.position_at(self.clock.now_ns)
+        self._stopped_position = (
+            self.backend.settings["fast_um"]
+            if self.backend.retain_stage_position and not self._prepared
+            else self.position_at(self.clock.now_ns)
+        )
         self._stop_ns = self.clock.now_ns
         self.backend.settings["fast_um"] = self._stopped_position
         self._stage_stopped = True
         self.motion_done = True
+        if self.backend.retain_stage_position:
+            self.backend._stage_motion_state["position_confirmed"] = True
 
     def stop_camera(self) -> None:
         """Stop accepting frames and cancel readouts that have not yet completed."""
@@ -794,11 +874,21 @@ class SyntheticSweepSession:
         self._restored_parts.add("daq")
 
     def restore_stage(self) -> None:
-        """Restore pre-sweep simulated stage and channel/view settings."""
+        """Restore settings, optionally retaining only confirmed stage positions."""
         self._call("restore_stage")
+        if (
+            self.backend.retain_stage_position
+            and not self.backend._stage_motion_state["position_confirmed"]
+        ):
+            raise RuntimeError("Cannot restore an unconfirmed moving synthetic stage")
         self._stage_stopped = True
         self.motion_done = True
-        for name in ("height_um", "slow_um", "focus_um", "fast_um", "channel", "view"):
+        names = (
+            ("channel", "view")
+            if self.backend.retain_stage_position
+            else ("height_um", "slow_um", "focus_um", "fast_um", "channel", "view")
+        )
+        for name in names:
             self.backend.settings[name] = self._saved[name]
         self._restored_parts.add("stage")
 

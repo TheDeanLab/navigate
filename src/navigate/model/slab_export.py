@@ -155,33 +155,58 @@ def synthetic_reconstruction_profile(source: SavedSlab) -> ReconstructionProfile
     """Use only confirmed simulator timing; physical camera timing is never guessed."""
     confirmed = source.manifest.confirmed_context
     config = confirmed.get("synthetic_config")
-    if (
-        confirmed.get("simulation") is not True
-        or not all(item.simulation for item in source.manifest.capabilities)
-        or not isinstance(config, dict)
-        or "exposure_ns" not in config
-        or "row_interval_ns" not in config
+    if confirmed.get("simulation") is not True or not all(
+        item.simulation for item in source.manifest.capabilities
     ):
         raise ValueError(
             "An explicit reconstruction profile is required for this source"
         )
-    timing = SweepTiming(
-        exposure_ns=config["exposure_ns"],
-        row_interval_ns=config["row_interval_ns"],
-        row_model="linear" if config["row_interval_ns"] else "global",
-        provenance="synthetic",
-        evidence_reference="source_manifest.confirmed_context.synthetic_config",
-    )
     keys = tuple(
         dict.fromkeys(
             (sweep.view.view_id, sweep.channel) for sweep in source.manifest.plan.sweeps
         )
     )
+    view_configs = confirmed.get("synthetic_view_configs")
+    if view_configs is not None:
+        if not isinstance(view_configs, dict) or set(view_configs) != {
+            view for view, _ in keys
+        }:
+            raise ValueError(
+                "Confirmed synthetic timing must cover every selected view"
+            )
+    elif source.manifest.plan.request.view_groups:
+        raise ValueError(
+            "Grouped acquisition requires confirmed per-view timing "
+            "or an explicit profile"
+        )
+    timings = {}
+    for view, _ in keys:
+        settings = config if view_configs is None else view_configs[view]
+        if not isinstance(settings, dict) or not {
+            "exposure_ns",
+            "row_interval_ns",
+        } <= set(settings):
+            raise ValueError(
+                "An explicit reconstruction profile is required for this source"
+            )
+        timings[view] = SweepTiming(
+            exposure_ns=settings["exposure_ns"],
+            row_interval_ns=settings["row_interval_ns"],
+            row_model="linear" if settings["row_interval_ns"] else "global",
+            provenance="synthetic",
+            evidence_reference=(
+                "source_manifest.confirmed_context.synthetic_config"
+                if view_configs is None
+                else f"source_manifest.confirmed_context.synthetic_view_configs.{view}"
+            ),
+        )
     return ReconstructionProfile(
         "confirmed-synthetic-timing",
         source.manifest.identity_hash,
         tuple(
-            ReconstructionBinding(view, channel, ReconstructionCalibration(timing))
+            ReconstructionBinding(
+                view, channel, ReconstructionCalibration(timings[view])
+            )
             for view, channel in keys
         ),
     )

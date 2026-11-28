@@ -58,6 +58,13 @@ exposure and row interval supply explicit synthetic timing. Physical camera
 timing is never inferred from the model name or a nominal frame rate. Manifests
 without that confirmed simulator context also require a profile.
 
+Simultaneous-camera acquisitions additionally record ``synthetic_view_configs``
+with exposure and row timing for every selected view. Automatic reconstruction
+uses those per-view settings; it rejects missing or incomplete grouped timing
+rather than applying one camera's timing to another. Each group's camera sweeps
+remain separate exported volumes, with their common motion and separate optical
+geometry preserved. Reverse serpentine passes use their saved signed trajectory.
+
 The following JSON shows the complete profile structure. The all-zero identity,
 ``left``/``green`` labels, timing values, and identity registration are examples;
 replace them using the source and calibration evidence. They are not measured

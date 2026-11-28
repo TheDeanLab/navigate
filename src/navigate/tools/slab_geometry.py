@@ -19,7 +19,7 @@ inferred.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from math import ceil, floor, isclose, isfinite
 from numbers import Real
@@ -120,7 +120,21 @@ class SlabRequest:
         otherwise supply one absolute focus target per height. Focus is not
         interpreted as specimen translation.
     direction : {-1, 1}
-        All sweeps use this fast direction, with dark return handled later.
+        Initial fast direction. Unidirectional traversal retains this direction
+        for every sweep; serpentine traversal alternates by spatial row index.
+    traversal : {'unidirectional', 'serpentine'}
+        Serpentine rows use the same rounded positive sampling lattice, reversed
+        as required. Direction resets at every height/view/channel series.
+        This describes requested geometry, not physical reverse-scan qualification.
+    sweep_order : {'channel_view_row', 'view_channel_row', 'row_channel_view'}
+        Acquisition order inside each height. View and channel selections keep
+        their declared order. Every entry remains a separate sweep; simultaneous
+        cameras require a separately validated execution group.
+    view_groups : tuple of tuple of str
+        Explicit simultaneous-view groups, each containing at least two selected
+        view IDs. Every grouped view receives a shared, covering fast trajectory;
+        ungrouped views remain individual sweeps. Group membership never implies
+        camera readiness, compatible illumination or qualified hardware timing.
     overscan_um : float
         Extra fast travel before and after acquired frames. The caller must
         determine adequate acceleration/settling distance for its hardware.
@@ -146,6 +160,9 @@ class SlabRequest:
     overscan_um: float = 0.0
     padding_frames: int = 0
     max_sweeps: int = 100000
+    traversal: str = "unidirectional"
+    sweep_order: str = "channel_view_row"
+    view_groups: tuple[tuple[str, ...], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.bounds, Bounds3D):
@@ -198,6 +215,35 @@ class SlabRequest:
             raise ValueError("Unknown timing_mode")
         if isinstance(self.direction, bool) or self.direction not in (-1, 1):
             raise ValueError("direction must be -1 or 1")
+        if self.traversal not in ("unidirectional", "serpentine"):
+            raise ValueError("Unknown traversal")
+        if self.sweep_order not in (
+            "channel_view_row",
+            "view_channel_row",
+            "row_channel_view",
+        ):
+            raise ValueError("Unknown sweep_order")
+        if isinstance(self.view_groups, (str, bytes)):
+            raise TypeError("view_groups must contain groups of view identifiers")
+        groups = []
+        grouped_views: set[str] = set()
+        for raw_group in self.view_groups:
+            if isinstance(raw_group, (str, bytes)):
+                raise TypeError("Each view group must be a sequence of identifiers")
+            group = tuple(raw_group)
+            if len(group) < 2 or any(
+                not isinstance(value, str) or not value.strip() for value in group
+            ):
+                raise ValueError(
+                    "Each view group requires at least two view identifiers"
+                )
+            if len(set(group)) != len(group) or grouped_views.intersection(group):
+                raise ValueError("A view cannot appear in multiple groups or repeat")
+            if self.view_ids and not set(group).issubset(self.view_ids):
+                raise ValueError("View groups may contain only selected views")
+            groups.append(group)
+            grouped_views.update(group)
+        object.__setattr__(self, "view_groups", tuple(groups))
         _integer(self.padding_frames, "padding_frames")
         _integer(self.max_sweeps, "max_sweeps", 1)
 
@@ -356,8 +402,9 @@ class SweepPlan:
 class SlabPlan:
     """Frozen geometry, schedule, and lower-bound acquisition estimates.
 
-    ``imaging_seconds`` counts one frame period per acquired frame, including
-    padding. It excludes acceleration, dark returns, slow/height/focus moves,
+    ``imaging_seconds`` counts one frame period per trigger of each execution
+    group, including padding. Simultaneous camera images share that period.
+    It excludes acceleration, dark returns, slow/height/focus moves,
     channel changes, draining and saving. ``total_bytes`` is uncompressed pixel
     payload only, not a storage-throughput qualification or file-size promise.
     """
@@ -389,7 +436,94 @@ class SlabPlan:
     @property
     def imaging_seconds(self) -> float:
         """Return frame-period time only; other acquisition overhead is excluded."""
-        return self.total_frames / self.sampling.frame_rate_hz
+        launches = (
+            sum(self.sweeps[group[0]].frame_count for group in plan_sweep_groups(self))
+            if self.request.view_groups
+            else self.total_frames
+        )
+        return launches / self.sampling.frame_rate_hz
+
+
+def reverse_sweep(sweep: SweepPlan) -> SweepPlan:
+    """Reverse acquisition order without changing any physical sampling plane.
+
+    Parameters
+    ----------
+    sweep : SweepPlan
+        An already rounded, limit-checked sweep. The original sweep is unchanged.
+
+    Returns
+    -------
+    SweepPlan
+        The same image-center lattice, covered cell and identities in reverse
+        order. Approach/departure and retained half-open frame bounds are reversed
+        together, so padding is never silently promoted to valid image data.
+    """
+    if not isinstance(sweep, SweepPlan):
+        raise TypeError("Expected SweepPlan")
+    return replace(
+        sweep,
+        fast_start_um=sweep.fast_end_um,
+        fast_end_um=sweep.fast_start_um,
+        signed_step_um=-sweep.signed_step_um,
+        approach_um=sweep.departure_um,
+        departure_um=sweep.approach_um,
+        valid_frame_start=sweep.frame_count - sweep.valid_frame_stop,
+        valid_frame_stop=sweep.frame_count - sweep.valid_frame_start,
+        origin_um=sweep.image_center(sweep.frame_count - 1),
+        fast_direction=tuple(-value for value in sweep.fast_direction),
+    )
+
+
+def _grouped_sweep_indices(
+    sweeps: tuple[SweepPlan, ...], view_groups: tuple[tuple[str, ...], ...]
+) -> tuple[tuple[int, ...], ...]:
+    lookup = {
+        (s.height_index, s.row_index, s.channel, s.view.view_id): index
+        for index, s in enumerate(sweeps)
+    }
+    if len(lookup) != len(sweeps):
+        raise ValueError("A sweep schedule contains duplicate spatial/view identities")
+    selected_groups = {view: group for group in view_groups for view in group}
+    consumed: set[int] = set()
+    result = []
+    for index, sweep in enumerate(sweeps):
+        if index in consumed:
+            continue
+        group = selected_groups.get(sweep.view.view_id, (sweep.view.view_id,))
+        try:
+            indices = tuple(
+                lookup[(sweep.height_index, sweep.row_index, sweep.channel, view)]
+                for view in group
+            )
+        except KeyError as error:
+            raise ValueError(
+                "A planned simultaneous group is missing a view"
+            ) from error
+        consumed.update(indices)
+        result.append(indices)
+    return tuple(result)
+
+
+def plan_sweep_groups(plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
+    """Return deterministic execution groups referencing every planned sweep once.
+
+    Parameters
+    ----------
+    plan : SlabPlan
+        A slab with explicit requested view groups. A group contains one channel,
+        spatial row and height; each view still owns its own image destination.
+
+    Returns
+    -------
+    tuple of tuple of int
+        Indices into ``plan.sweeps``. Groups follow the first encountered member
+        in the requested sweep order, and members retain explicit ``view_groups``
+        order. Unselected grouping is never inferred from similar geometries.
+    """
+    if not isinstance(plan, SlabPlan):
+        raise TypeError("Expected SlabPlan")
+    return _grouped_sweep_indices(plan.sweeps, plan.request.view_groups)
 
 
 def height_positions(
@@ -574,6 +708,46 @@ def _check_axis(
         raise ValueError(f"Planned target exceeds {name} stage limits")
 
 
+def _align_view_groups(
+    sweeps: list[SweepPlan],
+    calibration: SlabCalibration,
+    request: SlabRequest,
+    sampling: SamplingPlan,
+) -> list[SweepPlan]:
+    """Expand explicit simultaneous views to one covering positive fast lattice."""
+    result = sweeps.copy()
+    for indices in _grouped_sweep_indices(tuple(sweeps), request.view_groups):
+        if len(indices) == 1:
+            continue
+        members = tuple(sweeps[index] for index in indices)
+        start = min(sweep.fast_start_um for sweep in members)
+        upper = max(sweep.fast_end_um for sweep in members)
+        step = sampling.mechanical_spacing_um
+        count = _ceil_intervals((upper - start) / step) + 1
+        end = start + (count - 1) * step
+        approach, departure = start - request.overscan_um, end + request.overscan_um
+        _check_axis(
+            calibration, calibration.roles.fast, (start, end, approach, departure)
+        )
+        for index, sweep in zip(indices, members):
+            origin = tuple(
+                value + direction * (start - sweep.fast_start_um)
+                for value, direction in zip(sweep.origin_um, sweep.fast_direction)
+            )
+            result[index] = replace(
+                sweep,
+                fast_start_um=start,
+                fast_end_um=end,
+                frame_count=count,
+                signed_step_um=step,
+                approach_um=approach,
+                departure_um=departure,
+                valid_frame_stop=count - request.padding_frames,
+                origin_um=origin,
+            )
+    return result
+
+
 def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
     """Freeze a complete conservative slab plan, or reject invalid coverage.
 
@@ -587,7 +761,7 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
     Returns
     -------
     SlabPlan
-        A deterministic snapshot ordered by height, channel, view, then slow row.
+        A deterministic snapshot in the requested height/channel/view/row order.
         All targets, including padding and overscan, have been limit-checked.
 
     Raises
@@ -604,6 +778,9 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
         )
     except KeyError as error:
         raise ValueError(f"Selected view is not calibrated: {error.args[0]}") from error
+    grouped_views = {view for group in request.view_groups for view in group}
+    if not grouped_views.issubset(view.view_id for view in views):
+        raise ValueError("View groups may contain only selected calibrated views")
     sampling = _sampling(calibration, request, views)
     width, height, role_origin = _usable_rectangle(calibration, views)
     basis = np.asarray(calibration.stage_basis)
@@ -667,10 +844,19 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
         focus_values = values * len(heights) if len(values) == 1 else values
         _check_axis(calibration, calibration.roles.focus, values)
     sweeps: list[SweepPlan] = []
-    step = request.direction * sampling.mechanical_spacing_um
+    # New serpentine plans share one positive lattice even if the first row is
+    # requested in reverse. Legacy unidirectional endpoint anchoring is retained
+    # so existing saved plans remain reproducible.
     for height_index, h in enumerate(height_offsets):
         for channel in request.channels:
             for view in views:
+                base_direction = (
+                    request.direction
+                    if request.traversal == "unidirectional"
+                    and view.view_id not in grouped_views
+                    else 1
+                )
+                step = base_direction * sampling.mechanical_spacing_um
                 sweep_basis = np.column_stack(
                     (fast_axis.direction, view.column_direction, view.row_direction)
                 )
@@ -692,12 +878,12 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
                     count = intervals + 1 + 2 * request.padding_frames
                     start = (
                         fast_axis.reference_um
-                        + (fast_min if request.direction == 1 else fast_max)
+                        + (fast_min if base_direction == 1 else fast_max)
                         - request.padding_frames * step
                     )
                     end = start + (count - 1) * step
-                    approach = start - request.direction * request.overscan_um
-                    departure = end + request.direction * request.overscan_um
+                    approach = start - base_direction * request.overscan_um
+                    departure = end + base_direction * request.overscan_um
                     _check_axis(
                         calibration, fast_axis.name, (start, end, approach, departure)
                     )
@@ -724,17 +910,42 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
                         count - request.padding_frames,
                         cell,
                         tuple(origin),
-                        tuple(request.direction * np.asarray(fast_axis.direction)),
+                        tuple(base_direction * np.asarray(fast_axis.direction)),
                     )
-                    # An explicit corner test guards the proof through subsequent
-                    # changes to cropping, references, endpoint rules and rounding.
-                    if not all(
-                        sweep.footprint.contains(tuple(point)) for point in corners
-                    ):
-                        raise ValueError(
-                            "Planned sweep does not contain its assigned coverage cell"
-                        )
                     sweeps.append(sweep)
+    if request.view_groups:
+        sweeps = _align_view_groups(sweeps, calibration, request, sampling)
+    for index, sweep in enumerate(sweeps):
+        direction = request.direction
+        if request.traversal == "serpentine" and sweep.row_index % 2:
+            direction *= -1
+        if (sweep.signed_step_um > 0) != (direction > 0):
+            sweep = reverse_sweep(sweep)
+            sweeps[index] = sweep
+        # Check actual retained geometry after common-trajectory expansion and
+        # direction changes, not just the separate-view preliminary ranges.
+        corners = np.asarray(sweep.coverage_bounds.corners) @ basis.T + role_origin
+        if not all(sweep.footprint.contains(tuple(point)) for point in corners):
+            raise ValueError(
+                "Planned sweep does not contain its assigned coverage cell"
+            )
+    if request.sweep_order != "channel_view_row":
+        channel_indices = {
+            channel: index for index, channel in enumerate(request.channels)
+        }
+        view_indices = {view.view_id: index for index, view in enumerate(views)}
+
+        def order(sweep: SweepPlan) -> tuple[int, int, int, int]:
+            channel = channel_indices[sweep.channel]
+            view = view_indices[sweep.view.view_id]
+            if request.sweep_order == "view_channel_row":
+                return sweep.height_index, view, channel, sweep.row_index
+            return sweep.height_index, sweep.row_index, channel, view
+
+        sweeps = [
+            replace(sweep, sweep_id=index)
+            for index, sweep in enumerate(sorted(sweeps, key=order))
+        ]
     return SlabPlan(
         calibration,
         request,

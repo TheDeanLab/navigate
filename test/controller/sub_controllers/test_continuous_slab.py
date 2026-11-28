@@ -336,7 +336,7 @@ def test_physical_preview_never_enables_acquisition(ui):
 def test_preview_distinguishes_imaging_travel_and_lower_bound_estimates(ui):
     _controller, _parent, view, _ = ui
     ready(ui)
-    assert "2 sweeps" in view.preview_summary.get()
+    assert "2 camera sweeps" in view.preview_summary.get()
     assert "4800 uncompressed bytes" in view.preview_summary.get()
     assert "excludes returns" in view.preview_summary.get()
     row = view.show_sweeps.call_args.args[0][0]

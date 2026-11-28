@@ -3,9 +3,9 @@
 
 """Opt-in worker entry point for validated, independently recoverable sweeps.
 
-Phase 4 supplies deterministic simulation adapters. Physical backend activation,
-electrical timing qualification and GUI registration remain separate work. No
-ordinary model per-frame feature, DAQ restart or stage polling loop is invoked.
+Deterministic adapters execute individual or simultaneous-camera passes.
+Physical backend activation and electrical qualification remain separate work.
+No ordinary model per-frame feature, DAQ restart or stage polling loop is invoked.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, replace
 from numbers import Integral
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 import numpy as np
 
@@ -41,7 +41,7 @@ from navigate.model.sweep_contract import (
     SweepWriter,
 )
 from navigate.model.sweep_writer import ScheduledSweepWriter
-from navigate.tools.slab_geometry import SlabPlan, plan_slab
+from navigate.tools.slab_geometry import SlabPlan, plan_slab, plan_sweep_groups
 
 WriterFactory = Callable[
     [Path, SweepSpec, SweepCapabilities, CoordinatorOptions, SweepClock], SweepWriter
@@ -126,7 +126,7 @@ class SweepCoordinator:
             if not isinstance(caps, SweepCapabilities):
                 raise TypeError("Backend must return explicit sweep capabilities")
             if not caps.simulation:
-                raise ValueError("Physical sweep execution is not qualified in phase 4")
+                raise ValueError("Physical sweep execution is not qualified")
             if (
                 not caps.stable_copy
                 or plan.request.timing_mode not in caps.timing_modes
@@ -140,6 +140,31 @@ class SweepCoordinator:
             if pixels * dtype.itemsize * buffers > self.options.max_buffer_bytes:
                 raise ValueError("Camera and staging buffers exceed the memory budget")
             capabilities.append(caps)
+        for indices in plan_sweep_groups(plan):
+            if len(indices) == 1:
+                continue
+            if not callable(getattr(self.backend, "create_group_session", None)):
+                # A valid single-camera backend can lack this optional capability.
+                raise ValueError(  # noqa: TRY004 - unsupported optional capability
+                    "Backend does not support simultaneous camera groups"
+                )
+            if len({capabilities[index].camera_id for index in indices}) != len(
+                indices
+            ):
+                raise ValueError(
+                    "Simultaneous views require distinct camera identities"
+                )
+            owned_bytes = sum(
+                int(plan.sweeps[index].view.shape[0])
+                * int(plan.sweeps[index].view.shape[1])
+                * np.dtype(capabilities[index].dtype).itemsize
+                * (self.options.ring_capacity + self.options.pool_capacity)
+                for index in indices
+            )
+            if owned_bytes > self.options.max_buffer_bytes:
+                raise ValueError(
+                    "Combined camera group buffers exceed the memory budget"
+                )
         return tuple(capabilities)
 
     def run_slab(
@@ -222,86 +247,145 @@ class SweepCoordinator:
             item.result for item in journal.manifest.attempts if item.result is not None
         ]
         was_cancelled = False
-        for index, (sweep, caps) in enumerate(zip(plan.sweeps, capabilities)):
+        for indices in plan_sweep_groups(plan):
             if cancelled is not None and cancelled():
                 was_cancelled = True
                 break
             history = [
-                item for item in journal.manifest.attempts if item.sweep_index == index
+                item
+                for item in journal.manifest.attempts
+                if item.sweep_index in indices
             ]
-            if any(item.execution_complete for item in history):
+            completed_indices = {
+                item.sweep_index for item in history if item.execution_complete
+            }
+            if completed_indices and completed_indices != set(indices):
+                raise ValueError("Shared-camera group has inconsistent completion")
+            if completed_indices:
                 continue
-            position = positions.index((sweep.height_index, sweep.row_index))
-            channel = channels.index(sweep.channel)
             first_attempt = (
                 max((item.stream.attempt_id for item in history), default=-1) + 1
             )
+            results: tuple[SweepAttemptResult, ...] = ()
             for attempt_id in range(
                 first_attempt, first_attempt + self.options.max_attempts
             ):
-                stream = FrameStream(
-                    acquisition_id, str(sweep.sweep_id), attempt_id, caps.camera_id
-                )
-                spec = SweepSpec(
-                    sweep,
-                    stream,
-                    plan.request.timing_mode,
-                    round(1_000_000_000 / plan.sampling.frame_rate_hz),
-                    position,
-                    channel,
-                    (len(positions), len(channels), 1, sweep.frame_count),
-                )
-                path = journal.begin(index, spec)
-                result = self._attempt(
-                    spec,
-                    caps,
-                    path,
-                    cancelled,
-                    progress=progress,
-                    sweep_index=index,
-                    total_sweeps=len(plan.sweeps),
-                )
-                try:
-                    journal.finish_attempt(result)
-                except Exception as exc:  # noqa: BLE001
-                    # Do not proceed without durable attempt history.
-                    result = replace(
-                        result,
-                        status="failed",
-                        error=result.error or str(exc),
-                        cleanup_errors=(
-                            *result.cleanup_errors,
-                            f"manifest checkpoint: {exc}",
+                specs = tuple(
+                    SweepSpec(
+                        plan.sweeps[index],
+                        FrameStream(
+                            acquisition_id,
+                            str(plan.sweeps[index].sweep_id),
+                            attempt_id,
+                            capabilities[index].camera_id,
+                        ),
+                        plan.request.timing_mode,
+                        round(1_000_000_000 / plan.sampling.frame_rate_hz),
+                        positions.index(
+                            (
+                                plan.sweeps[index].height_index,
+                                plan.sweeps[index].row_index,
+                            )
+                        ),
+                        channels.index(plan.sweeps[index].channel),
+                        (
+                            len(positions),
+                            len(channels),
+                            1,
+                            plan.sweeps[index].frame_count,
                         ),
                     )
-                attempts.append(result)
-                if progress is not None:
-                    report = result.reconciliation
-                    try:
-                        progress(
-                            SlabProgress(
-                                acquisition_id,
-                                stream.sweep_id,
-                                attempt_id,
-                                sweep.height_index,
-                                sweep.row_index,
-                                index,
-                                len(plan.sweeps),
-                                report.received_frames if report else 0,
-                                report.written_frames if report else 0,
-                                sweep.frame_count,
-                                result.status,
-                            )
+                    for index in indices
+                )
+                if len(indices) == 1:
+                    index, spec = indices[0], specs[0]
+                    path = journal.begin(index, spec)
+                    results = (
+                        self._attempt(
+                            spec,
+                            capabilities[index],
+                            path,
+                            cancelled,
+                            progress=progress,
+                            sweep_index=index,
+                            total_sweeps=len(plan.sweeps),
+                        ),
+                    )
+                else:
+                    from navigate.model.multiview_sweep import (
+                        MultiViewBackend,
+                        run_group_attempt,
+                    )
+
+                    paths = journal.begin_group(tuple(zip(indices, specs)))
+                    results = run_group_attempt(
+                        cast(MultiViewBackend, cast(object, self.backend)),
+                        specs,
+                        tuple(capabilities[index] for index in indices),
+                        paths,
+                        self.options,
+                        self.writer_factory,
+                        cancelled=cancelled,
+                        progress=progress,
+                        sweep_indices=indices,
+                        total_sweeps=len(plan.sweeps),
+                    )
+                try:
+                    if len(indices) == 1:
+                        journal.finish_attempt(results[0])
+                    else:
+                        journal.finish_group(results)
+                except Exception as exc:  # noqa: BLE001
+                    # Do not proceed without durable attempt history.
+                    results = tuple(
+                        replace(
+                            result,
+                            status="failed",
+                            error=result.error or str(exc),
+                            cleanup_errors=(
+                                *result.cleanup_errors,
+                                f"manifest checkpoint: {exc}",
+                            ),
                         )
-                    except Exception:  # noqa: BLE001, S110 - advisory observer
-                        pass
-                was_cancelled = result.status == "cancelled"
-                if result.complete or was_cancelled or result.cleanup_errors:
+                        for result in results
+                    )
+                attempts.extend(results)
+                for index, spec, result in zip(indices, specs, results):
+                    if progress is not None:
+                        report = result.reconciliation
+                        try:
+                            progress(
+                                SlabProgress(
+                                    acquisition_id,
+                                    spec.stream.sweep_id,
+                                    attempt_id,
+                                    spec.sweep.height_index,
+                                    spec.sweep.row_index,
+                                    index,
+                                    len(plan.sweeps),
+                                    report.received_frames if report else 0,
+                                    report.written_frames if report else 0,
+                                    spec.sweep.frame_count,
+                                    result.status,
+                                )
+                            )
+                        except Exception:  # noqa: BLE001, S110 - advisory observer
+                            pass
+                was_cancelled = any(result.status == "cancelled" for result in results)
+                if (
+                    all(result.complete for result in results)
+                    or was_cancelled
+                    or any(result.cleanup_errors for result in results)
+                ):
                     break
-            if not attempts[-1].complete:
+            if not results or not all(result.complete for result in results):
                 break
         result = SlabRunResult(tuple(attempts), len(plan.sweeps), was_cancelled)
         journal.finish_run(cancelled=was_cancelled)
+        telemetry = {}
+        summary = getattr(self.backend, "stage_transition_summary", None)
+        if getattr(self.backend, "retain_stage_position", False) and callable(summary):
+            telemetry["stage_transitions"] = summary()
         _save_json(
             root / "run_result.json",
             {
@@ -310,6 +394,7 @@ class SweepCoordinator:
                 "calibration_id": plan.calibration.calibration_id,
                 "complete": result.complete,
                 **asdict(result),
+                **telemetry,
             },
         )
         return result

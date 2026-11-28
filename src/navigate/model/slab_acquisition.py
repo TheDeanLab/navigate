@@ -33,6 +33,7 @@ from navigate.tools.slab_geometry import (
     SlabRequest,
     height_positions,
     plan_slab,
+    plan_sweep_groups,
 )
 
 
@@ -141,9 +142,26 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
 
 def _summary(plan: SlabPlan) -> dict[str, Any]:
     """Return bounded preview data; imaging duration excludes moves and disk IO."""
+    from navigate.model.devices.APIs.asi.native_raster import native_raster_candidates
+
+    groups = plan_sweep_groups(plan)
+    native = native_raster_candidates(plan)
     return _snapshot(
         {
             "sweep_count": len(plan.sweeps),
+            "pass_count": len(groups),
+            "simultaneous_group_count": sum(len(group) > 1 for group in groups),
+            "max_simultaneous_cameras": max(map(len, groups)),
+            "traversal": plan.request.traversal,
+            "sweep_order": plan.request.sweep_order,
+            "view_groups": plan.request.view_groups,
+            "pass_members": groups[:200],
+            "passes_truncated": len(groups) > 200,
+            "native_raster_candidate_count": len(native),
+            "native_raster_eligible_count": sum(item.eligible for item in native),
+            "native_raster_candidates": [item.to_dict() for item in native[:200]],
+            "native_raster_candidates_truncated": len(native) > 200,
+            "native_raster_execution_enabled": False,
             "total_frames": plan.total_frames,
             "total_bytes": plan.total_bytes,
             "imaging_seconds": plan.imaging_seconds,
@@ -331,7 +349,17 @@ class SlabAcquisitionService:
         config = SyntheticSweepConfig(
             exposure_ns=round(settings["exposure_time_ms"] * 1e6)
         )
-        backend = self._backend_factory(config)
+        if plan.request.view_groups and self._backend_factory is SyntheticSweepBackend:
+            from navigate.model.synthetic_multiview import SyntheticMultiViewBackend
+
+            backend = SyntheticMultiViewBackend(config, retain_stage_position=True)
+        elif self._backend_factory is SyntheticSweepBackend and (
+            plan.request.traversal != "unidirectional"
+            or plan.request.sweep_order != "channel_view_row"
+        ):
+            backend = SyntheticSweepBackend(config, retain_stage_position=True)
+        else:
+            backend = self._backend_factory(config)
         # Deadline includes the longest complete approach/imaging/departure trip.
         duration = max(
             abs(sweep.departure_um - sweep.approach_um) / sweep.speed_um_s
@@ -431,6 +459,18 @@ class SlabAcquisitionService:
             "physical_camera_settings_confirmed": False,
         }
         try:
+            if backend.retain_stage_position:
+                confirmed["retain_stage_position"] = True
+            if plan.request.view_groups or callable(
+                getattr(backend, "configuration_for", None)
+            ):
+                configuration_for = getattr(
+                    backend, "configuration_for", lambda _view: backend.config
+                )
+                confirmed["synthetic_view_configs"] = {
+                    sweep.view.view_id: asdict(configuration_for(sweep.view.view_id))
+                    for sweep in plan.sweeps
+                }
             result = coordinator.run_slab(
                 plan,
                 settings["output_directory"],

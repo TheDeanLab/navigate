@@ -15,6 +15,16 @@ from uuid import uuid4
 
 from navigate.tools.slab_geometry import Bounds3D, SlabRequest
 
+TRAVERSAL_LABELS = {
+    "unidirectional": "One direction",
+    "serpentine": "Alternate rows",
+}
+SWEEP_ORDER_LABELS = {
+    "channel_view_row": "Channel, view, row",
+    "view_channel_row": "View, channel, row",
+    "row_channel_view": "Row, channel, view",
+}
+
 DEFAULT_VALUES = {
     "calibration_path": "",
     "fast_axis": "",
@@ -43,6 +53,9 @@ DEFAULT_VALUES = {
     "height_step_um": "50",
     "focus_positions_um": "",
     "direction": "+1",
+    "traversal": "One direction",
+    "sweep_order": "Channel, view, row",
+    "view_groups": "",
     "overscan_um": "0",
     "padding_frames": "0",
     "backend": "synthetic",
@@ -133,6 +146,15 @@ class ContinuousSlabController:
                 values[name] = str(request[name])
         values["spacing_view"] = request.get("spacing_view") or ""
         values["direction"] = "+1" if request.get("direction", 1) == 1 else "-1"
+        values["traversal"] = TRAVERSAL_LABELS.get(
+            request.get("traversal", "unidirectional"), "One direction"
+        )
+        values["sweep_order"] = SWEEP_ORDER_LABELS.get(
+            request.get("sweep_order", "channel_view_row"), "Channel, view, row"
+        )
+        values["view_groups"] = "; ".join(
+            ", ".join(group) for group in request.get("view_groups", ())
+        )
         for name in (
             "view_ids",
             "channels",
@@ -238,6 +260,23 @@ class ContinuousSlabController:
         height_mode = values["height_mode"]
         if height_mode not in ("auto", "list", "range"):
             raise ValueError("Choose automatic, list, or range heights")
+        traversal = {label: key for key, label in TRAVERSAL_LABELS.items()}.get(
+            values["traversal"]
+        )
+        sweep_order = {label: key for key, label in SWEEP_ORDER_LABELS.items()}.get(
+            values["sweep_order"]
+        )
+        if traversal is None or sweep_order is None:
+            raise ValueError("Choose a traversal and acquisition order")
+        groups = []
+        if values["view_groups"]:
+            for group in values["view_groups"].split(";"):
+                members = [member.strip() for member in group.split(",")]
+                if any(not member for member in members):
+                    raise ValueError(
+                        "Simultaneous view groups cannot contain empty names"
+                    )
+                groups.append(members)
         request: dict[str, Any] = {
             "bounds": {"lower": lower, "upper": upper},
             "spacing_um": number("spacing_um"),
@@ -254,6 +293,9 @@ class ContinuousSlabController:
             else [],
             "focus_positions_um": numbers("focus_positions_um"),
             "direction": int(values["direction"]),
+            "traversal": traversal,
+            "sweep_order": sweep_order,
+            "view_groups": groups,
             "overscan_um": number("overscan_um"),
             "padding_frames": int(values["padding_frames"]),
             "max_sweeps": 100000,
@@ -547,7 +589,8 @@ class ContinuousSlabController:
         summary = preview.get("summary", preview)
         count = summary.get("sweep_count", summary.get("total_sweeps", "?"))
         self.view.preview_summary.set(
-            f"{count} sweeps · {summary.get('total_frames', '?')} frames · "
+            f"{summary.get('pass_count', count)} passes · {count} camera sweeps · "
+            f"{summary.get('total_frames', '?')} frames · "
             f"{summary.get('imaging_seconds', '?')} s imaging time · "
             f"{summary.get('total_bytes', '?')} uncompressed bytes\n"
             "Imaging time excludes returns, moves, draining, and storage. "
@@ -565,6 +608,21 @@ class ContinuousSlabController:
             "Execution blockers:",
             *["• " + item for item in preview.get("blockers", [])],
         ]
+        if "native_raster_eligible_count" in summary:
+            readiness.extend(
+                (
+                    "",
+                    (
+                        "Native raster geometry candidates: "
+                        f"{summary['native_raster_eligible_count']}."
+                    ),
+                    (
+                        "Physical native raster execution is unavailable until "
+                        "independent line identification, trigger gating and "
+                        "buffering are qualified."
+                    ),
+                )
+            )
         report = preview.get("quest_readiness")
         if isinstance(report, dict):
             readiness.extend(

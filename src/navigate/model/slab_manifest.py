@@ -131,10 +131,20 @@ def plan_to_dict(plan: SlabPlan) -> dict[str, Any]:
     geometry = asdict(plan)
     del geometry["calibration"]
     del geometry["request"]
+    request = asdict(plan.request)
+    # Preserve phase-7/8 manifest identities for the original default schedule.
+    # Optional phase-9 fields have exactly one canonical representation.
+    for name, default in (
+        ("traversal", "unidirectional"),
+        ("sweep_order", "channel_view_row"),
+        ("view_groups", ()),
+    ):
+        if request.get(name, default) == default:
+            request.pop(name, None)
     return {
         "schema_version": 1,
         "calibration": plan.calibration.to_dict(),
-        "request": asdict(plan.request),
+        "request": request,
         "geometry": geometry,
     }
 
@@ -483,7 +493,51 @@ def load_slab_manifest(path: str | Path) -> SlabManifest:
             raise TypeError("Raw checkpoint flags must be boolean")
         seen.add(stream)
         attempts.append(attempt)
-    return replace(manifest, attempts=tuple(attempts), cancelled=state["cancelled"])
+    result = replace(manifest, attempts=tuple(attempts), cancelled=state["cancelled"])
+    _validate_group_history(result)
+    return result
+
+
+def _planned_groups(plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
+    """Resolve shared-camera groups without altering legacy single-view journals."""
+    if not getattr(plan.request, "view_groups", ()):
+        return tuple((index,) for index in range(len(plan.sweeps)))
+    from navigate.tools.slab_geometry import plan_sweep_groups
+
+    return plan_sweep_groups(plan)
+
+
+def _validate_group_history(manifest: SlabManifest) -> None:
+    """A shared trajectory commits all member identities and outcomes together."""
+    groups = _planned_groups(manifest.plan)
+    by_sweep = {index: group for group in groups if len(group) > 1 for index in group}
+    attempts: dict[tuple[tuple[int, ...], int], list[ManifestAttempt]] = {}
+    for attempt in manifest.attempts:
+        group = by_sweep.get(attempt.sweep_index)
+        if group is not None:
+            attempts.setdefault((group, attempt.stream.attempt_id), []).append(attempt)
+    for (group, _), members in attempts.items():
+        if len(members) != len(group) or {item.sweep_index for item in members} != set(
+            group
+        ):
+            raise ValueError(
+                "Shared-camera group has missing or duplicate attempt members"
+            )
+        _validate_group_members(members)
+
+
+def _validate_group_members(members: list[ManifestAttempt]) -> None:
+    """Validate one atomic update without traversing an entire large slab."""
+    pending = [item.result is None for item in members]
+    if any(pending) and not all(pending):
+        raise ValueError("Shared-camera group has partially committed results")
+    if not any(pending):
+        statuses = {item.result.status for item in members if item.result is not None}
+        if len(statuses) != 1 or (
+            any(item.execution_complete for item in members)
+            and not all(item.execution_complete for item in members)
+        ):
+            raise ValueError("Shared-camera group has inconsistent completion")
 
 
 def _metadata_hashes(path: Path) -> tuple[tuple[str, str], ...]:
@@ -628,6 +682,7 @@ class SlabManifestStore:
         self._identity_hash = manifest.identity_hash
         self._owner_token = uuid4().hex
         self._closed = False
+        self._groups = frozenset(_planned_groups(manifest.plan))
         with (root / ".slab-owner").open("x", encoding="utf-8") as lock:
             lock.write(self._owner_token)
             lock.flush()
@@ -715,36 +770,95 @@ class SlabManifestStore:
 
     def begin(self, sweep_index: int, spec: SweepSpec) -> Path:
         """Persist an unresolved attempt before session preparation or motion."""
-        attempt = ManifestAttempt(
-            sweep_index,
-            spec.stream,
-            f"sweep-{sweep_index:06d}/attempt-{spec.stream.attempt_id:03d}",
-        )
-        if any(item.stream == spec.stream for item in self.manifest.attempts):
-            raise ValueError("Cannot reuse an acquisition attempt stream")
-        path = _attempt_path(self.root, attempt.relative_path)
-        if path.exists():
-            raise FileExistsError("Attempt output already exists")
-        self._save(replace(self.manifest, attempts=(*self.manifest.attempts, attempt)))
-        return path
+        return self.begin_group(((sweep_index, spec),))[0]
+
+    def begin_group(
+        self, entries: tuple[tuple[int, SweepSpec], ...]
+    ) -> tuple[Path, ...]:
+        """Atomically reserve every member of one planned shared trajectory.
+
+        No device or attempt directory is touched before the pending group has
+        a durable journal entry. A partial pending group can never be resumed.
+        """
+        entries = tuple(entries)
+        indices = tuple(index for index, _ in entries)
+        if (
+            any(type(index) is not int for index in indices)
+            or not entries
+            or indices not in self._groups
+        ):
+            raise ValueError("Attempt members must exactly match a planned group")
+        if any(item.result is None for item in self.manifest.attempts):
+            raise ValueError("An unresolved acquisition attempt is already pending")
+        if len({spec.stream.attempt_id for _, spec in entries}) != 1:
+            raise ValueError("Shared-camera attempts require one common attempt ID")
+        attempts, paths = [], []
+        for index, spec in entries:
+            expected = FrameStream(
+                self.manifest.acquisition_id,
+                str(self.manifest.plan.sweeps[index].sweep_id),
+                spec.stream.attempt_id,
+                self.manifest.capabilities[index].camera_id,
+            )
+            if (
+                spec.sweep != self.manifest.plan.sweeps[index]
+                or spec.stream != expected
+            ):
+                raise ValueError("Attempt specification differs from the frozen plan")
+            attempt = ManifestAttempt(
+                index,
+                spec.stream,
+                f"sweep-{index:06d}/attempt-{spec.stream.attempt_id:03d}",
+            )
+            if any(item.stream == spec.stream for item in self.manifest.attempts):
+                raise ValueError("Cannot reuse an acquisition attempt stream")
+            path = _attempt_path(self.root, attempt.relative_path)
+            if path.exists():
+                raise FileExistsError("Attempt output already exists")
+            attempts.append(attempt)
+            paths.append(path)
+        updated = replace(self.manifest, attempts=(*self.manifest.attempts, *attempts))
+        self._save(updated)
+        return tuple(paths)
 
     def finish_attempt(self, result: SweepAttemptResult) -> None:
         """Atomically seal execution, raw checkpoint flags and metadata hashes."""
-        previous = self.manifest.attempts[-1]
-        if previous.stream != result.stream or previous.result is not None:
+        self.finish_group((result,))
+
+    def finish_group(self, results: tuple[SweepAttemptResult, ...]) -> None:
+        """Publish every camera's outcome with one atomic journal replacement."""
+        results = tuple(results)
+        pending = self.manifest.attempts[-len(results) :] if results else ()
+        if (
+            not pending
+            or len(pending) != len(results)
+            or any(
+                previous.stream != result.stream or previous.result is not None
+                for previous, result in zip(pending, results)
+            )
+        ):
             raise ValueError("Attempt result does not match the pending journal entry")
-        path = _attempt_path(self.root, previous.relative_path)
-        checkpointed, complete = _checkpoint(path, result.stream)
-        attempt = replace(
-            previous,
-            result=result,
-            raw_checkpointed=checkpointed,
-            raw_complete=complete,
-            metadata_hashes=_metadata_hashes(path),
+        if tuple(item.sweep_index for item in pending) not in self._groups:
+            raise ValueError("Attempt results must cover the entire planned group")
+        attempts = []
+        for previous, result in zip(pending, results):
+            path = _attempt_path(self.root, previous.relative_path)
+            checkpointed, complete = _checkpoint(path, result.stream)
+            attempts.append(
+                replace(
+                    previous,
+                    result=result,
+                    raw_checkpointed=checkpointed,
+                    raw_complete=complete,
+                    metadata_hashes=_metadata_hashes(path),
+                )
+            )
+        updated = replace(
+            self.manifest,
+            attempts=(*self.manifest.attempts[: -len(results)], *attempts),
         )
-        self._save(
-            replace(self.manifest, attempts=(*self.manifest.attempts[:-1], attempt))
-        )
+        _validate_group_members(attempts)
+        self._save(updated)
 
     def finish_run(self, *, cancelled: bool) -> None:
         """Persist the latest run's cancellation state without discarding history."""

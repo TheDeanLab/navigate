@@ -2,7 +2,7 @@
 
 - Saved: 2026-11-27.
 - Repository baseline reviewed for this plan: `40834ba2e`.
-- Status: phases 1–4 complete on `codex/continuous-slab-planner`; phase 5 encoder-triggered NI software and phase 6 cyclic NI execution/encoder monitoring software are complete. Phase 7 UI, persistent manifests, synthetic desktop integration and Quest readiness/copy support are implemented and software-validated. Physical testing is explicitly postponed until work moves to the acquisition computer; physical integration and acceptance gates remain open.
+- Status: phases 1–4 complete on `codex/continuous-slab-planner`; phase 5 encoder-triggered NI software and phase 6 cyclic NI execution/encoder monitoring software are complete. Phase 7 UI, persistent manifests, synthetic desktop integration and Quest readiness/copy support are implemented and software-validated. Phase 8 composed geometry, bounded reconstruction, checked source reading and calibrated BDV/Zarr export software are complete; 331 focused tests and 5,458 broad regression tests pass. Physical testing is explicitly postponed until work moves to the acquisition computer; physical integration, image-quality and actual Fiji/BDV viewer acceptance gates remain open.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware assumptions: ASI stages with `ENC_INT_2`; current Hamamatsu ORCA-Quest 2 using full-chip CoaXPress normal area readout; future Prodrive Yooka 21F. Quoted DAQ components must be checked against the installed system before hardware work.
@@ -38,6 +38,43 @@ and SDK-owned copying are implemented as hardware-adapter primitives. Composing
 and enabling the physical sweep backend against the installed ASI ownership and
 qualified NI resource/waveform profiles remains within the open phase-7 gate;
 neither a software-ready camera report nor a configuration flag bypasses it.
+
+Phase 8 progress:
+
+- [x] Immutable reconstruction timing and calibration with explicit source conventions; compose optical geometry, signed fast direction, slow/height placement, saved-image flips, row timing and registration in one transform. Exact grouped row timing remains piecewise rather than silently approximated; 109 geometry tests passed.
+- [x] Bounded Cartesian sampling in one resampling pass, explicit center coordinates, interpolation support and validity masks, adaptive source-region subdivision, cancellation and memory/voxel limits; 65 resampling tests passed.
+- [x] Offline source reader with exclusive acquisition-directory ownership, validated manifest/attempt selection, bounded read-only raw chunk access, and explicit incomplete-source policy; 26 reader tests passed.
+- [x] Calibrated typed BDV XML/HDF5 export, original sweep/attempt provenance, exact XYZ/ZYX mapping, raw intensity preservation, auxiliary masks, exclusive output creation and incomplete-output reporting; 70 BDV metadata/export tests passed. Independent review confirmed the profile against BDV 10.6.4 primary reader/writer sources.
+- [x] Document the offline workflow, complete profile JSON, timing/illumination conventions, exact/raw versus corrected export, masks, partial outputs, memory/volume limits and CLI/API examples. Both updated RST guides parse without warnings; example JSON loads through the profile schema and CLI help includes the documented options.
+- [x] Source-bound profile/CLI orchestration, corrected OME-NGFF 0.4 Zarr/BDV integration, and combined end-to-end/fault tests. All 331 phase-8 tests pass, including 41 export integration and 20 memory/publication tests.
+- [x] Complete independent integration review and final broad software regression: 5,458 passed / 14 skipped / 26 deselected. All new production and test files pass formatting, current Ruff, Python 3.9-targeted type checks and repository hooks.
+- [ ] Open representative raw/corrected exports in Fiji/BigDataViewer and qualify physical moving-bead residuals, overlapping rows/heights, and PSF broadening against a stationary reference. A Java runtime is unavailable locally; physical measurements remain postponed to the acquisition computer.
+
+Phase 8 preserves the native raw attempts and exports one volume per accepted
+sweep without fusion or registration estimation. Affine raw BDV export preserves
+retained pixel values; exact grouped timing requires corrected export. Measured
+timing provenance never relabels planned constant velocity as measured motion,
+and non-affine motion requires a separate trajectory model. Exposure blur is not
+undone by a geometric transform. The developer workflow is documented in
+[`docs/CONTINUOUS_SLAB_RECONSTRUCTION.rst`](docs/CONTINUOUS_SLAB_RECONSTRUCTION.rst).
+
+Phase 8 software validation (2026-11-28):
+
+- Combined focused run: **331 passed** in 24.40 seconds. Tests reopen saved coordinator output and independently check analytic ramps across both directions, two views, channels, multiple slow rows and heights, and unequal XYZ output spacing. Corrected Zarr and BDV pixels and masks agree; cropped/flipped raw BDV preserves original values and placement.
+- Review fixes bound physical output chunks as well as sampler regions, reserve one quarter of the workspace for storage and three quarters for reconstruction, release previous buffers before the next read, translate cancellation through BDV callbacks, and prevent failed checkpoints or late cancellation from reporting complete output.
+- Current Ruff, Python 3.9-targeted basedpyright, and repository pre-commit hooks pass for all six new production modules and seven new test files. Both RST guides parse without warnings; the documented JSON profile and CLI options are checked against the implementation.
+- Final broad regression: **5,458 passed, 14 skipped, 26 deselected**, 1,058 warnings, 588.64 seconds, with this checkout forced onto `PYTHONPATH` and `-m "not hardware and not integration"`. This includes all 331 new phase-8 tests after the final test-helper typing cleanup. Restored the test-generated GUI configuration rewrite. Physical qualification and actual Java/Fiji loading remain separate acceptance checks.
+
+Reproduce the phase-8 focused checks with:
+
+```bash
+PYTHONPATH=src uv run --no-sync python -m pytest -p no:cov -o addopts= \
+    test/tools/test_slab_reconstruction.py test/model/test_slab_resampling.py \
+    test/model/test_slab_reader.py test/model/test_slab_export.py \
+    test/model/test_slab_export_limits.py \
+    test/model/data_sources/test_slab_bdv_export.py \
+    test/model/metadata_sources/test_slab_bdv_metadata.py
+```
 
 The first usable release includes deliverables 1–8: multiple slow-axis rows at multiple physical heights, validated raw sweeps, and calibrated reconstruction. Deliverables 9–10 are subsequent optimizations and camera expansion. Interfaces and their consumers may be developed together across these reviewable changes.
 
@@ -603,11 +640,13 @@ Save:
 
 Write data incrementally while a sweep is running, but mark the sweep **complete only after validation and a writer checkpoint**. This avoids holding an entire sweep in memory while still distinguishing valid data from a partial attempt.
 
-Current export paths need explicit work:
+Phase 8 implements separate offline export paths instead of routing Continuous Slab through the legacy sequential metadata writers:
 
-- [General metadata](src/navigate/model/metadata_sources/metadata.py) must receive plan-derived shapes; an unfamiliar mode currently risks being treated as a single-plane acquisition.
-- [BDV metadata](src/navigate/model/metadata_sources/bdv_metadata.py) needs calibrated per-sweep transforms, with its axis ordering handled correctly.
-- [Zarr metadata](src/navigate/model/metadata_sources/zarr_metadata.py) currently emits scale and translation. Preserve the full transform in a versioned acquisition manifest until an appropriate affine export/consumer path is implemented and verified.
+- [The checked source reader](src/navigate/model/slab_reader.py) derives shapes, stream identities and valid attempts from the frozen plan and checkpoints, so the new mode cannot fall through to an assumed single-plane acquisition.
+- [Slab BDV metadata](src/navigate/model/metadata_sources/slab_bdv_metadata.py) and [the streaming exporter](src/navigate/model/data_sources/slab_bdv_export.py) write calibrated per-sweep transforms, typed pixels and XYZ/ZYX conventions without changing legacy BDV behavior. Raw exports compose the retained crop offset exactly once; grouped row timing must be resampled first.
+- [The reconstruction/export entry point](src/navigate/model/slab_export.py) writes corrected Cartesian OME-NGFF 0.4 Zarr or BDV. Versioned export provenance retains the full raw transform, source identity, processing profile, original attempts and missing-source coverage. Volumes remain separate and have one resolution level; image fusion and pyramids are not implemented.
+
+Only complete selected outputs publish completion; cancellation and failures retain explicit state and partial data. The original raw source remains unchanged. Current software tests independently reopen the written XML/HDF5/Zarr; a Fiji/BigDataViewer opening check remains pending because a Java runtime is unavailable locally.
 
 *Acceptance gate:* reopening saved data recovers the original frame identities, sweep placement, height offsets, and incomplete-attempt status.
 
@@ -648,6 +687,8 @@ Apply them in **one resampling operation**. Also account for image flips applied
 If measured motion departs materially from the affine model, use trajectory-based reconstruction or flag the sweep as unsuitable for affine correction. Never label assumed motion as measured position.
 
 Full-resolution reconstruction should run outside the acquisition timing path. An asynchronous reduced-resolution preview can show coverage and alignment during acquisition.
+
+Phase 8 software now provides [`SweepTransform`](src/navigate/tools/slab_reconstruction.py) and [bounded one-pass sampling](src/navigate/model/slab_resampling.py) for offline workers. Global/linear row timing produces an exact affine; grouped timing is exact at sensor-row centers and interpolated between adjacent rows. Optional illumination timing describes a uniform window relative to each row's exposure start, not a globally pulsed laser clipped differently by rolling rows. Native/saved row order, crop, trigger latency and exposure/illumination midpoint are explicit. Non-affine motion is rejected rather than reconstructed from assumed velocity. Live reduced-resolution preview and measured-trajectory reconstruction remain separate work.
 
 *Acceptance gate:* synthetic landmarks reconstruct correctly across directions, views, rows, and heights; moving-bead measurements establish residual registration error and PSF broadening.
 
@@ -776,3 +817,11 @@ Use this table to record completed work, validation evidence, and the next actio
 | 2026-11-28 | Phase 7: desktop integration and independent review | Added separate acquisition-selector/menu setup, worker calibration loading, frozen preview/start, received/saved progress, Quest readiness display, safe cancellation/exit, explicit idle recovery and guards against configuration shortcuts; 242 focused UI/legacy tests and 276 combined phase-specific tests passed. Cross-review fixes cover worker startup, uncertain RPC outcomes, Windows journal flushing, symbolic output paths and Tk menu handling | Physical composition and acceptance remain pending |
 | 2026-11-28 | Phase 7: broad software regression | Full suite with this checkout on `PYTHONPATH`: 5,125 passed / 14 skipped / 26 deselected, 1,064 warnings, 577.90 seconds. A final 219-test targeted run also passed after explicit type declarations and two additional manifest byte-limit tests; new-module lint/types, repository hooks and both RST guides pass | Physical composition and acceptance remain pending |
 | 2026-11-28 | Phase 7: final software verification | Final legacy camera/model, manifest, service and UI recheck: 453 passed / 4 deselected (66.15 seconds). This includes both byte-limit cases added after broad collection, for 225 new tests in phase 7. New-module type checks and changed legacy interfaces have no new type errors; unchanged legacy typing debt remains. Restored the test-generated GUI configuration rewrite | Keep the overall phase-7 checkbox open for physical ASI/NI/Quest composition and installed-device qualification |
+| 2026-11-28 | Phase 8: composed calibrated geometry | Added immutable timing/calibration schemas and one composed mapping for optics, signed motion, rows/heights, saved flips, grouped-row timing and registration; 109 geometry tests passed | Integrate exported source-bound profiles and final end-to-end landmarks; physical timing/PSF evidence remains open |
+| 2026-11-28 | Phase 8: bounded reconstruction | Added center-based Cartesian grids, inverse mapping, one-pass linear/nearest sampling, validity masks, adaptive chunks, cancellation and memory/voxel limits; 65 resampling tests passed | Complete corrected output integration and broad software regression |
+| 2026-11-28 | Phase 8: checked offline source access | Added exclusive source ownership, immutable manifest/attempt validation, explicit missing-coverage policy and bounded raw mmap region reads; 26 reader tests passed | Complete acquisition-to-export tests; raw pixel contents remain unhashed |
+| 2026-11-28 | Phase 8: calibrated BDV export | Added typed single-resolution XML/HDF5 with complete calibrated affine placement, uint16/float32 preservation, masks, source identities and robust cancellation/failure publication; 70 tests, formatting, lint and type checks passed; independent review confirmed current BDV 10.6.4 format conventions | Final wrapper integration and independent reopening tests; Fiji/BigDataViewer validation awaits a Java runtime |
+| 2026-11-28 | Phase 8: offline workflow documentation | Added `docs/CONTINUOUS_SLAB_RECONSTRUCTION.rst` covering source-bound profiles, row-relative illumination, exact grouped timing, raw/corrected exports, masks, memory/volume limits, partial outputs and physical/viewer acceptance; linked the commissioning guide. Both RST guides parse without warnings, the example profile loads successfully, and CLI help matches documented options | Recheck after final orchestration integration |
+| 2026-11-28 | Phase 8: component integration checkpoint | Combined geometry/resampling/reader/BDV run: 270 passed. Production-module repository hooks passed after review fixes; physical and Java/Fiji validation remain explicitly separate | Finish real acquisition-to-export integration/fault tests, final review, and broad software regression |
+| 2026-11-28 | Phase 8: complete offline export integration | Combined phase-8 run: 331 passed, including 41 saved-data integration tests and 20 memory/cancellation/publication tests. Independent review, all new-file lint/type checks, repository hooks, JSON/CLI examples and RST validation passed | Final broad regression; physical moving-bead/PSF and Java/Fiji acceptance remain pending |
+| 2026-11-28 | Phase 8: final software verification | Full non-hardware/non-integration suite: 5,458 passed / 14 skipped / 26 deselected, 1,058 warnings, 588.64 seconds. All 331 phase-8 tests are included. All new-file lint/types, repository hooks and whitespace checks pass; restored test-generated GUI configuration | Phase-8 software is complete; keep the overall checkbox open for physical moving-bead/PSF/overlap measurements and actual Fiji/BDV loading |

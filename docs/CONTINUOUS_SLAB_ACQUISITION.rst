@@ -45,8 +45,11 @@ Try a small synthetic slab
 Setup is saved with the experiment under ``ContinuousSlab``. Reopening setup
 does not reuse execution permission: preview again before acquiring. Acquisition
 runs on a model worker, so setup/status handling and cancellation do not depend
-on the legacy per-frame image loop. This path currently saves raw sweeps; live
-image display, reconstruction and calibrated export are separate work.
+on the legacy per-frame image loop. This path saves raw sweeps. Completed sources
+can be processed separately using the offline
+`reconstruction and calibrated export workflow <CONTINUOUS_SLAB_RECONSTRUCTION.rst>`_.
+Live image display and automatic reconstruction during acquisition remain
+separate work.
 
 Use measured calibration for the instrument
 -------------------------------------------

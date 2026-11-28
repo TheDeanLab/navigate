@@ -63,7 +63,9 @@ from navigate.tools.waveform_template_funcs import get_waveform_template_paramet
 from navigate.tools.decorators import log_initialization
 
 if TYPE_CHECKING:
+    from navigate.model.devices.daq.cyclic_program import CyclicProgram
     from navigate.model.devices.daq.encoder_program import EncoderProgram
+    from navigate.model.devices.daq.ni_cyclic import NICyclicExecutor
     from navigate.model.devices.daq.ni_encoder import NIEncoderExecutor
 
 # Logger Setup
@@ -76,19 +78,22 @@ _legacy_release_uncertain = False
 _encoder_reservations: "dict[object, NIDAQ]" = {}
 _daq_instances: "weakref.WeakSet[NIDAQ]" = weakref.WeakSet()
 _LegacyCallable = TypeVar("_LegacyCallable", bound=Callable[..., Any])
+_SweepExecutor = TypeVar("_SweepExecutor", bound="NIEncoderExecutor | NICyclicExecutor")
 
 
 def _legacy_static_operation(
     operation: _LegacyCallable,
 ) -> _LegacyCallable:
-    """Keep class-call-compatible legacy helpers outside owned encoder sessions."""
+    """Keep class-call-compatible legacy helpers outside owned sweep sessions."""
 
     @wraps(operation)
     def guarded(*args: Any, **kwargs: Any) -> Any:
         global _legacy_global_calls, _legacy_release_uncertain
         with _static_ownership_lock:
             if _encoder_reservations:
-                raise RuntimeError("An encoder sweep owns the NI DAQ resources")
+                raise RuntimeError(
+                    "An encoder sweep or cyclic sweep owns the NI DAQ resources"
+                )
             _legacy_global_calls += 1
         try:
             return operation(*args, **kwargs)
@@ -112,11 +117,15 @@ def _legacy_operation(operation: _LegacyCallable) -> _LegacyCallable:
         global _legacy_global_calls
         with self._encoder_ownership_lock:
             if self._encoder_owner is not None:
-                raise RuntimeError("An encoder sweep owns this shared NI DAQ")
+                raise RuntimeError(
+                    "An encoder sweep or cyclic sweep owns this shared NI DAQ"
+                )
             self._track_legacy_tasks()
             with _static_ownership_lock:
                 if _encoder_reservations:
-                    raise RuntimeError("An encoder sweep owns the NI DAQ resources")
+                    raise RuntimeError(
+                        "An encoder sweep or cyclic sweep owns the NI DAQ resources"
+                    )
                 _legacy_global_calls += 1
             self._legacy_operations += 1
         try:
@@ -245,8 +254,11 @@ class NIDAQ(DAQBase):
         self._encoder_ownership_lock = RLock()
         #: object or None: Exclusive opt-in executor reservation shared by microscopes.
         self._encoder_owner = None
-        #: NIEncoderExecutor or None: Retained until cleanup is confirmed.
-        self._encoder_executor: "NIEncoderExecutor | None" = None  # noqa: UP037
+        #: NIEncoderExecutor or NICyclicExecutor or None: Retained until safe cleanup.
+        self._sweep_executor: "NIEncoderExecutor | NICyclicExecutor | None" = (
+            None  # noqa: UP037
+        )
+        self._sweep_mode: Optional[str] = None
         self._legacy_operations = 0
         self._legacy_task_refs: dict[int, weakref.ReferenceType[Any]] = {}
         self._legacy_closed_refs: dict[int, weakref.ReferenceType[Any]] = {}
@@ -290,7 +302,7 @@ class NIDAQ(DAQBase):
 
         NI clears the Python task handle even when native clear raises. A later
         close can therefore return successfully without retrying native release.
-        Such a no-op can never restore the encoder factory's ownership proof.
+        Such a no-op can never restore the sweep factories' ownership proof.
         """
         try:
             task.close()
@@ -352,8 +364,8 @@ class NIDAQ(DAQBase):
             if isinstance(switch, str) and switch.strip():
                 yield switch, f"{name}.daq.laser_port_switcher"
 
-    def _check_encoder_resources(self, program: "EncoderProgram") -> None:
-        """Require dedicated devices for waveform, counter, and inhibit resources.
+    def _check_sweep_resources(self, program: "EncoderProgram | CyclicProgram") -> None:
+        """Require dedicated devices for every declared sweep resource.
 
         A line name can alias a PFI terminal, and separate channels can share a
         timing engine. This inert factory therefore excludes an entire device
@@ -373,7 +385,7 @@ class NIDAQ(DAQBase):
                 device = canonical_resource(resource.strip()).partition("/")[0]
                 if device in requested_devices:
                     raise RuntimeError(
-                        f"Encoder resource conflicts with independent NI output "
+                        f"Sweep resource conflicts with independent NI output "
                         f"{owner}: {resource.strip()}. Device handoff is not qualified."
                     )
 
@@ -405,6 +417,49 @@ class NIDAQ(DAQBase):
 
         if not isinstance(program, EncoderProgram):
             raise TypeError("program must be an EncoderProgram")
+        return self._create_owned_sweep(
+            program, NIEncoderExecutor, driver=driver, mode="encoder"
+        )
+
+    def create_cyclic_sweep(
+        self, program: "CyclicProgram", *, driver: Any = None
+    ) -> "NICyclicExecutor":
+        """Reserve an inert cyclic executor using the shared NI ownership gate.
+
+        Parameters
+        ----------
+        program : CyclicProgram
+            Validated finite cyclic program. Every device named by its resources,
+            including monitor, timebase, arm, and inhibit terminals, must have no
+            independently configured NI output owner.
+        driver : object, optional
+            Explicit driver injection for emulation or a qualified NI adapter.
+
+        Returns
+        -------
+        NICyclicExecutor
+            Retained executor sharing the encoder factory's exclusive process
+            reservation and sticky failed-clear checks. Retrieve unresolved
+            cleanup through :attr:`active_sweep` or :attr:`active_cyclic_sweep`.
+        """
+        from navigate.model.devices.daq.cyclic_program import CyclicProgram
+        from navigate.model.devices.daq.ni_cyclic import NICyclicExecutor
+
+        if not isinstance(program, CyclicProgram):
+            raise TypeError("program must be a CyclicProgram")
+        return self._create_owned_sweep(
+            program, NICyclicExecutor, driver=driver, mode="cyclic"
+        )
+
+    def _create_owned_sweep(
+        self,
+        program: "EncoderProgram | CyclicProgram",
+        executor_factory: Callable[..., _SweepExecutor],
+        *,
+        driver: Any,
+        mode: str,
+    ) -> _SweepExecutor:
+        """Reserve once for either inert executor; release only on its confirmation."""
         with self._encoder_ownership_lock:
             if self._encoder_owner is not None or self._legacy_operations:
                 raise RuntimeError("The shared NI DAQ already has an active owner")
@@ -415,7 +470,7 @@ class NIDAQ(DAQBase):
                 or self.is_updating_analog_task
             ):
                 raise RuntimeError("Legacy NI task release has not been confirmed")
-            self._check_encoder_resources(program)
+            self._check_sweep_resources(program)
             token = object()
             with _static_ownership_lock:
                 if _encoder_reservations:
@@ -437,35 +492,57 @@ class NIDAQ(DAQBase):
                         raise RuntimeError(
                             "Legacy NI task release has not been confirmed"
                         )
-                    daq._check_encoder_resources(program)
+                    daq._check_sweep_resources(program)
                 _encoder_reservations[token] = self
             self._encoder_owner = token
+            self._sweep_mode = mode
 
         def release_owner() -> None:
             with self._encoder_ownership_lock:
                 if self._encoder_owner is token:
                     self._encoder_owner = None
-                    self._encoder_executor = None
+                    self._sweep_executor = None
+                    self._sweep_mode = None
                     with _static_ownership_lock:
                         _encoder_reservations.pop(token, None)
 
         try:
-            executor = NIEncoderExecutor(
+            executor = executor_factory(
                 program, driver=driver, release_owner=release_owner
             )
             with self._encoder_ownership_lock:
                 if self._encoder_owner is token:
-                    self._encoder_executor = executor
+                    self._sweep_executor = executor
             return executor
         except BaseException:
             release_owner()
             raise
 
     @property
-    def active_encoder_sweep(self) -> "NIEncoderExecutor | None":
-        """Return the owned executor, including one needing another cleanup attempt."""
+    def active_sweep(self) -> "NIEncoderExecutor | NICyclicExecutor | None":
+        """Return either retained executor, including unresolved cleanup sessions."""
         with self._encoder_ownership_lock:
-            return self._encoder_executor
+            return self._sweep_executor
+
+    @property
+    def active_encoder_sweep(self) -> "NIEncoderExecutor | None":
+        """Return the owned encoder executor, or None when cyclic owns the DAQ."""
+        with self._encoder_ownership_lock:
+            return (
+                cast("NIEncoderExecutor", self._sweep_executor)
+                if self._sweep_mode == "encoder"
+                else None
+            )
+
+    @property
+    def active_cyclic_sweep(self) -> "NICyclicExecutor | None":
+        """Return the owned cyclic executor, or None when encoder owns the DAQ."""
+        with self._encoder_ownership_lock:
+            return (
+                cast("NICyclicExecutor", self._sweep_executor)
+                if self._sweep_mode == "cyclic"
+                else None
+            )
 
     def __str__(self) -> str:
         """String representation of the class."""
@@ -478,7 +555,7 @@ class NIDAQ(DAQBase):
         exposure_times: dict[str, float],
         sweep_times: dict[str, float],
     ) -> dict[str, Any]:
-        """Preserve legacy waveform generation outside an owned encoder sweep."""
+        """Preserve legacy waveform generation outside an owned sweep."""
         return super().calculate_all_waveforms(
             microscope_name, exposure_times, sweep_times
         )

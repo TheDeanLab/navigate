@@ -439,7 +439,10 @@ def test_failed_clear_permanently_retains_owner_and_continues_other_cleanup():
 @pytest.mark.parametrize(
     "role", ["ao", "do", "position", "safe_ao", "safe_do", "inhibit"]
 )
-def test_native_clear_handle_loss_cannot_be_recovered_by_noop_close(monkeypatch, role):
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_native_clear_handle_loss_cannot_be_recovered_by_noop_close(
+    monkeypatch, role, error_type
+):
     executor, driver, releases = make_executor()
     start(executor)
     original_close = FakeTask.close
@@ -452,7 +455,7 @@ def test_native_clear_handle_loss_cannot_be_recovered_by_noop_close(monkeypatch,
         if len(attempted) == 1:
             # Native nidaqmx Task.close discards the handle even if clear raises.
             task._handle = None
-            raise RuntimeError("clear failed after native handle was discarded")
+            raise error_type("clear failed after native handle was discarded")
         # A second native close only warns and returns None; this is not proof
         # that the original task was successfully cleared or hardware is safe.
         assert task._handle is None

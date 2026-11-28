@@ -550,3 +550,23 @@ def test_cli_does_not_offer_noop_retry_after_native_handle_loss(
     assert not owner.report["cleanup_confirmed"]
     assert not owner.report["execution_complete"]
     assert "cannot certify recovery" in capsys.readouterr().err
+
+
+def test_interrupted_cleanup_and_retry_preserve_unresolved_executor(
+    tmp_path, monkeypatch
+):
+    executor = Executor(make_program())
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(executor, "close", interrupt)
+    with pytest.raises(bench.BenchCleanupError) as caught:
+        run_bench(tmp_path, executor)
+    assert caught.value.executor is executor
+    assert "KeyboardInterrupt" in " ".join(caught.value.report["errors"])
+    assert not caught.value.retry_cleanup()
+    assert caught.value.executor is executor
+    monkeypatch.setattr(executor, "close", lambda: True)
+    assert caught.value.retry_cleanup()
+    assert not caught.value.report["execution_complete"]

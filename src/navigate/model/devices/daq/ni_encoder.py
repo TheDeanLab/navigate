@@ -134,8 +134,7 @@ class NIEncoderExecutor:
         driver: Any = None,
         release_owner: Callable[[], None] | None = None,
     ) -> None:
-        if not isinstance(program, EncoderProgram):
-            raise TypeError("Expected EncoderProgram")
+        self._validate_program(program)
         if release_owner is not None and not callable(release_owner):
             raise TypeError("release_owner must be callable")
         self.program = program
@@ -200,6 +199,61 @@ class NIEncoderExecutor:
                 f"Operation requires {state}; executor is {self._state}"
             )
 
+    def _validate_program(self, program: object) -> None:
+        if not isinstance(program, EncoderProgram):
+            raise TypeError("Expected EncoderProgram")
+
+    def _trigger_terminal(self) -> str:
+        return self.program.encoder_terminal
+
+    def _ao_sample_budget(self) -> int:
+        return self.program.samples_per_frame
+
+    def _ao_retriggerable(self) -> bool:
+        return True
+
+    def _input_task_roles(self) -> tuple[str, ...]:
+        return tuple(item.role for item in self.program.counters)
+
+    def _input_terminals(self) -> tuple[str, ...]:
+        return (
+            self._trigger_terminal(),
+            *[item.terminal for item in self.program.counters],
+        )
+
+    def _expected_count(self, role: str) -> int:
+        return self.program.expected_frames
+
+    def _verify_interval(self, rate: float) -> None:
+        if (
+            ceil(self.program.samples_per_frame / rate * 1e9)
+            + (self.program.rearm_margin_ns)
+            > self.program.minimum_trigger_interval_ns
+        ):
+            raise NIEncoderError("Readback timing exceeds the minimum encoder interval")
+
+    def _configure_counter_tasks(self) -> None:
+        constants = self.driver.constants
+        for counter in self.program.counters:
+            task = self._new_task(counter.role)
+            channel = task.ci_channels.add_ci_count_edges_chan(
+                counter.counter,
+                edge=constants.Edge.RISING,
+                initial_count=0,
+                count_direction=constants.CountDirection.COUNT_UP,
+            )
+            channel.ci_count_edges_term = counter.terminal
+            self._counter_channels[counter.role] = channel
+
+    def _record_task_done(self, role: str, done: bool) -> None:
+        if role == "do":
+            self._do_done = done
+        elif done:
+            raise NIEncoderError("Retriggerable AO stopped unexpectedly")
+
+    def _validate_completion(self) -> None:
+        """Validate backend-specific completion before shared count reconciliation."""
+
     def _new_task(self, role: str) -> Any:
         if role in self._tasks:
             return self._tasks[role]
@@ -237,8 +291,8 @@ class NIEncoderExecutor:
         for pulse in self.program.pulses:
             if not self._has(pulse.line, self._device.do_lines.channel_names):
                 raise NIEncoderError(f"Unavailable waveform line: {pulse.line}")
-        if not self._has(self.program.encoder_terminal, self._device.terminals):
-            raise NIEncoderError("Encoder terminal is not reported by the AO device")
+        if not self._has(self._trigger_terminal(), self._device.terminals):
+            raise NIEncoderError("Trigger terminal is not reported by the AO device")
         if not self._has(self.program.do_port, self._device.do_ports.channel_names):
             raise NIEncoderError("Waveform output port is unavailable")
         port = self._device.do_ports[self.program.do_port]
@@ -275,10 +329,7 @@ class NIEncoderExecutor:
             pfi = 8 + line_index
         if pfi is not None and self._has(
             f"/{board}/PFI{pfi}",
-            [
-                self.program.encoder_terminal,
-                *[item.terminal for item in self.program.counters],
-            ],
+            self._input_terminals(),
         ):
             raise NIEncoderError(
                 "Static inhibit aliases an encoder or counter input pin"
@@ -338,12 +389,12 @@ class NIEncoderExecutor:
                 ao.timing.cfg_samp_clk_timing(
                     self.program.sample_rate_hz,
                     sample_mode=constants.AcquisitionType.FINITE,
-                    samps_per_chan=self.program.samples_per_frame,
+                    samps_per_chan=self._ao_sample_budget(),
                 )
                 ao.triggers.start_trigger.cfg_dig_edge_start_trig(
-                    self.program.encoder_terminal, trigger_edge=constants.Edge.RISING
+                    self._trigger_terminal(), trigger_edge=constants.Edge.RISING
                 )
-                ao.triggers.start_trigger.retriggerable = True
+                ao.triggers.start_trigger.retriggerable = self._ao_retriggerable()
 
                 do = self._new_task("do")
                 self._needs_safe_do = True
@@ -385,16 +436,7 @@ class NIEncoderExecutor:
                     != self.program.samples_per_frame
                 ):
                     raise NIEncoderError("DO waveform preload was incomplete")
-                for counter in self.program.counters:
-                    task = self._new_task(counter.role)
-                    channel = task.ci_channels.add_ci_count_edges_chan(
-                        counter.counter,
-                        edge=constants.Edge.RISING,
-                        initial_count=0,
-                        count_direction=constants.CountDirection.COUNT_UP,
-                    )
-                    channel.ci_count_edges_term = counter.terminal
-                    self._counter_channels[counter.role] = channel
+                self._configure_counter_tasks()
                 for role, task in self._tasks.items():
                     if role != "inhibit":
                         task.control(constants.TaskMode.TASK_COMMIT)
@@ -416,10 +458,7 @@ class NIEncoderExecutor:
             raise NIEncoderError(
                 "Coerced sample rate changes the specified waveform timing"
             )
-        if ceil(n / rate * 1e9) + self.program.rearm_margin_ns > (
-            self.program.minimum_trigger_interval_ns
-        ):
-            raise NIEncoderError("Readback timing exceeds the minimum encoder interval")
+        self._verify_interval(rate)
         ao_fifo = _count(ao.out_stream.output_onbrd_buf_size, "AO FIFO")
         do_fifo = _count(do.out_stream.output_onbrd_buf_size, "DO FIFO")
         if n > min(ao_fifo, do_fifo):
@@ -431,12 +470,12 @@ class NIEncoderExecutor:
         if (
             not ao.ao_channels.all.ao_use_only_on_brd_mem
             or not do.do_channels.all.do_use_only_on_brd_mem
-            or not ao.triggers.start_trigger.retriggerable
+            or ao.triggers.start_trigger.retriggerable is not self._ao_retriggerable()
             or ao.triggers.start_trigger.dig_edge_edge != constants.Edge.RISING
             or do.triggers.start_trigger.trig_type != constants.TriggerType.NONE
             or do.timing.samp_clk_active_edge != constants.Edge.RISING
             or not self._has(
-                ao.triggers.start_trigger.dig_edge_src, [self.program.encoder_terminal]
+                ao.triggers.start_trigger.dig_edge_src, [self._trigger_terminal()]
             )
             or not self._has(
                 do.timing.samp_clk_src, [f"/{self.program.device}/ao/SampleClock"]
@@ -445,7 +484,10 @@ class NIEncoderExecutor:
             raise NIEncoderError(
                 "Trigger, shared clock, or onboard-memory readback mismatch"
             )
-        for task, samples in ((ao, n), (do, n * self.program.expected_frames)):
+        for task, samples in (
+            (ao, self._ao_sample_budget()),
+            (do, n * self.program.expected_frames),
+        ):
             if (
                 task.timing.samp_quant_samp_mode != constants.AcquisitionType.FINITE
                 or task.timing.samp_quant_samp_per_chan != samples
@@ -483,7 +525,7 @@ class NIEncoderExecutor:
             self._require("prepared")
             try:
                 for role in (
-                    *[item.role for item in self.program.counters],
+                    *self._input_task_roles(),
                     "do",
                     "ao",
                 ):
@@ -552,7 +594,7 @@ class NIEncoderExecutor:
                             f"{counter.role} counter regressed or wrapped"
                         )
                     self._counts[counter.role] = value
-                    if value > self.program.expected_frames:
+                    if value > self._expected_count(counter.role):
                         raise NIEncoderError(f"Unexpected extra {counter.role} edge")
                 except Exception as error:
                     self._error(f"poll {counter.role}", error)
@@ -574,10 +616,7 @@ class NIEncoderExecutor:
                     done = task.is_task_done()
                     if not isinstance(done, bool):
                         raise NIEncoderError(f"Invalid {role} task-done readback")
-                    if role == "do":
-                        self._do_done = done
-                    elif done:
-                        raise NIEncoderError("Retriggerable AO stopped unexpectedly")
+                    self._record_task_done(role, done)
                 except Exception as error:
                     self._error(f"poll {role}", error)
                     failed = True
@@ -602,7 +641,7 @@ class NIEncoderExecutor:
                 self._error(f"stop {role}", error)
         try:
             task.close()
-        except Exception as error:
+        except BaseException as error:
             # Task.close() can discard its native handle even when clear_task
             # raises. A later close then does nothing; it cannot confirm safety.
             self._unconfirmed_closes.add(role)
@@ -680,7 +719,7 @@ class NIEncoderExecutor:
                 except Exception as error:
                     self._error("cleanup inhibit", error)
                 self.poll()
-            for role in ("ao", "do", *[item.role for item in self.program.counters]):
+            for role in ("ao", "do", *self._input_task_roles()):
                 self._close_task(role)
             self._armed = False
             if self._needs_safe_do and self._safe_output("do"):
@@ -719,6 +758,7 @@ class NIEncoderExecutor:
             except NIEncoderError:
                 pass
             status = self.poll()
+            self._validate_completion()
             if not self._armed or not status.do_done:
                 self._error("finish", "Finite digital output has not completed")
             expected_samples = (
@@ -727,7 +767,7 @@ class NIEncoderExecutor:
             if self._samples.get("do") != expected_samples:
                 self._error("finish", "Digital sample budget has not completed exactly")
             for counter in self.program.counters:
-                if self._counts.get(counter.role) != self.program.expected_frames:
+                if self._counts.get(counter.role) != self._expected_count(counter.role):
                     self._error(
                         "finish", f"{counter.role} count does not match the program"
                     )

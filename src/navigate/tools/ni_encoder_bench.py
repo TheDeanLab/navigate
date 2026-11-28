@@ -20,7 +20,7 @@ import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 from navigate.model.devices.daq.encoder_program import EncoderProgram
 
@@ -69,22 +69,35 @@ class BenchCleanupError(RuntimeError):
         """Retry the same owner's cleanup without changing failed-run status."""
         try:
             confirmed = self.executor.close() is True
-        except Exception as exc:  # noqa: BLE001 - preserve the recovery handle
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
             confirmed = False
-            self.report["errors"].append(f"Cleanup retry failed: {exc}")
+            self.report["errors"].append(
+                f"Cleanup retry failed: {str(exc) or type(exc).__name__}"
+            )
         self.report["cleanup_confirmed"] = confirmed
         self.report["execution_complete"] = False
         try:
             _save_json(self.output_directory / "execution.json", self.report)
-        except Exception as exc:  # noqa: BLE001 - keep the same recovery owner alive
-            message = f"Cleanup recovery report could not be saved: {exc}"
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+            message = (
+                "Cleanup recovery report could not be saved: "
+                f"{str(exc) or type(exc).__name__}"
+            )
             if message not in self.report["errors"]:
                 self.report["errors"].append(message)
         return confirmed
 
 
+class BenchProgram(Protocol):
+    """A versioned immutable program represented in a bench manifest."""
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the complete program and timing specification."""
+        ...
+
+
 def configuration_digest(
-    program: EncoderProgram, hardware: Mapping[str, Any], wiring_revision: str
+    program: BenchProgram, hardware: Mapping[str, Any], wiring_revision: str
 ) -> str:
     """Bind measured device/readback identity to the exact program and wiring."""
     if not isinstance(wiring_revision, str) or not wiring_revision.strip():
@@ -96,6 +109,36 @@ def configuration_digest(
     }
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def recover_cleanup(error: BenchCleanupError) -> None:
+    """Retain one unresolved owner while offering only possible cleanup retries."""
+    print(str(error), file=sys.stderr, flush=True)
+    while True:
+        if getattr(error.executor, "requires_external_recovery", False) is True:
+            print(
+                "Native task release could not be confirmed. Keep the physical "
+                "inhibit engaged and resolve the driver state before another "
+                "run; this process cannot certify recovery by retrying close.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        if not sys.stdin.isatty():
+            return
+        try:
+            answer = input(
+                "Press Enter to retry cleanup, "
+                "or type exit to leave it unconfirmed: "
+            )
+        except (EOFError, KeyboardInterrupt):
+            return
+        if answer.strip().lower() == "exit":
+            return
+        if error.retry_cleanup():
+            print("Cleanup confirmed; the recorded bench run remains failed.")
+            return
+        print("Cleanup is still unconfirmed.", file=sys.stderr, flush=True)
 
 
 def execute_bench(
@@ -234,8 +277,10 @@ def execute_bench(
                 report["cleanup_confirmed"] = executor.close() is True
                 if not report["cleanup_confirmed"]:
                     report["errors"].append("NI cleanup remains unconfirmed")
-            except Exception as exc:  # noqa: BLE001 - report cleanup independently
-                report["errors"].append(f"NI cleanup failed: {exc}")
+            except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
+                report["errors"].append(
+                    f"NI cleanup failed: {str(exc) or type(exc).__name__}"
+                )
         report["execution_complete"] = (
             terminal_status is not None
             and not probe_extra_input
@@ -252,7 +297,7 @@ def execute_bench(
         )
         try:
             _save_json(output_directory / "execution.json", report)
-        except Exception as exc:  # noqa: BLE001 - retain unresolved hardware ownership
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001
             artifact_error = exc
     if executor is not None and not report["cleanup_confirmed"]:
         raise BenchCleanupError(executor, report, output_directory) from artifact_error
@@ -341,34 +386,7 @@ def main(argv: list[str] | None = None) -> int:
                 probe_extra_input=args.probe_extra_input,
             )
         except BenchCleanupError as error:
-            print(str(error), file=sys.stderr, flush=True)
-            # Keep this exact executor alive while an operator restores the
-            # connection. Unattended callers receive failure without a new run.
-            while True:
-                if getattr(error.executor, "requires_external_recovery", False) is True:
-                    print(
-                        "Native task release could not be confirmed. Keep the physical "
-                        "inhibit engaged and resolve the driver state before another "
-                        "run; this process cannot certify recovery by retrying close.",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    break
-                if not sys.stdin.isatty():
-                    break
-                try:
-                    answer = input(
-                        "Press Enter to retry cleanup, "
-                        "or type exit to leave it unconfirmed: "
-                    )
-                except (EOFError, KeyboardInterrupt):
-                    break
-                if answer.strip().lower() == "exit":
-                    break
-                if error.retry_cleanup():
-                    print("Cleanup confirmed; the recorded bench run remains failed.")
-                    break
-                print("Cleanup is still unconfirmed.", file=sys.stderr, flush=True)
+            recover_cleanup(error)
             return 1
         return 0 if report["execution_complete"] else 1
     if args.output.exists():

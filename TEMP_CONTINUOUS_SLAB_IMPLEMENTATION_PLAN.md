@@ -2,7 +2,7 @@
 
 - Saved: 2026-11-27.
 - Repository baseline reviewed for this plan: `40834ba2e`.
-- Status: phases 1–4 complete on `codex/continuous-slab-planner`; phase 5 encoder-triggered NI execution software and qualification tooling are complete. Physical electrical qualification remains pending, so phase 5's overall acceptance gate remains open.
+- Status: phases 1–4 complete on `codex/continuous-slab-planner`; phase 5 encoder-triggered NI software and phase 6 cyclic NI execution/encoder monitoring software are complete. Physical electrical qualification remains pending, so the physical acceptance gates for both timing backends remain open.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware assumptions: ASI stages with `ENC_INT_2`; current Hamamatsu ORCA-Quest 2 using full-chip CoaXPress normal area readout; future Prodrive Yooka 21F. Quoted DAQ components must be checked against the installed system before hardware work.
@@ -404,7 +404,42 @@ Phase 5 software validation (2026-11-28):
 - The standalone RST procedure parses with warnings treated as errors. Pre-commit and whitespace checks pass. The test-generated GUI configuration rewrite was restored after verification.
 - NI read/write calls use explicit timeouts, but native stop/clear calls do not expose a Python timeout. Neither software tests nor command return values establish bounded physical shutdown under driver/host faults. Physical captures remain required, and phase 5's overall acceptance checkbox stays open until they pass.
 
-The [NI DAQ implementation](src/navigate/model/devices/daq/ni.py) currently uses software restart behavior in its external-trigger path. The new backend should have explicit hardware timing capabilities rather than simply setting `external_trigger`.
+Phase 6 progress:
+
+- [x] Add an immutable cyclic program with one external start, a finite frame budget, exact cycle timing, and explicit encoder-monitor routing and tolerances.
+- [x] Add bounded timestamp monitoring that detects missing/extra encoder events, clock regression, interval error, cumulative phase drift, and incomplete evidence.
+- [x] Add single-start finite AO/DO generation with one preloaded frame regenerated onboard, independent event counts, and buffered encoder timestamps.
+- [x] Share exclusive NI ownership and failed-cleanup safeguards between encoder and cyclic execution.
+- [x] Add a standalone cyclic bench runner, deterministic injected-driver tests, and a physical measurement procedure.
+- [x] Complete focused and broader regression, formatting, lint, and type checks.
+- [ ] Measure scan-start alignment, clock accuracy, encoder/cycle correspondence, finite endpoints, and fault inhibition on the installed NI system before enabling physical acquisition.
+
+Phase 6 design boundaries:
+
+- Cyclic output runs for a predetermined number of complete cycles. Stage endpoint timing does not substitute for this finite hardware budget. Camera and illumination retain one shared AO sample clock.
+- Encoder events have their own expected count and timing. A buffered counter records elapsed timebase ticks at encoder edges; independent input counters retain raw event and output counts. Matching totals alone do not establish motion fidelity.
+- The timestamp clock's relationship to the AO start and its nominal frequency must be measured. Declared tolerances are not measured calibration. A bounded arm lifetime must exclude an unobserved full 32-bit timestamp wrap.
+- Phase 5 electrical qualification and physical ASI/camera ownership gates remain pending. Software execution and monitoring reports do not enable physical slab acquisition.
+
+Phase 6 implemented interfaces and tested steps:
+
+- [cyclic_program.py](src/navigate/model/devices/daq/cyclic_program.py) adds frozen `CyclicProgram` and `EncoderMonitorSpec` records, versioned JSON, fingerprints, and explicit resource ownership. Exact rational cycle duration determines camera timing; there is no per-frame rearm gap.
+- [cyclic_monitor.py](src/navigate/model/devices/daq/cyclic_monitor.py) adds `EncoderTimingMonitor` and immutable `EncoderMonitorSnapshot` results. Raw data, read batches, and findings have explicit bounds. Progress snapshots avoid repeatedly copying the growing capture; final snapshots retain raw ticks, the observed arm elapsed time, and drain evidence. **91 pure-schema/monitor tests pass**.
+- [ni.py](src/navigate/model/devices/daq/ni.py) adds `create_cyclic_sweep()`, `active_sweep`, and `active_cyclic_sweep`, sharing the existing reservation path and retaining encoder-only compatibility. **34 cyclic ownership tests and 89 existing ownership/legacy NI tests pass**.
+- [ni_cyclic.py](src/navigate/model/devices/daq/ni_cyclic.py) adds inert `NICyclicExecutor`, with the same explicit lifecycle as the encoder executor plus a hardware-free `snapshot(include_ticks=True)`. AO uses a single non-retriggerable start and a finite total sample budget; DO uses the same finite budget and AO clock. The monitor starts before output, uses a local 20 MHz source on a PXIe-6363/6612, and rejects unsupported capabilities or changed readbacks. **57 cyclic executor tests pass**.
+- The shared executor now provides small protected timing/monitor hooks, retaining the phase-5 preload, discovery, safe-output, and ownership paths. A native clear interrupted by `KeyboardInterrupt` also retains uncertain ownership; it cannot be certified by a later no-op close. **57 encoder executor tests pass**, including six new interruption cases.
+- Final cyclic monitoring stops the committed input task, with read auto-start disabled, before draining retained samples. Reads are bounded by declared capacity; edges arriving during stop or between readback queries remain observable. Refused stopped reads, failed stop, buffer/cursor disagreement, and late excess events invalidate the attempt. NI's documented stopped-buffer semantics and 30 newly used properties plus the counter-reader signature were checked against pinned `nidaqmx==1.5.0`; physical acceptance was not tested.
+- [ni_cyclic_bench.py](src/navigate/tools/ni_cyclic_bench.py) validates without opening hardware and requires explicit output enable plus a wiring revision for physical execution. It saves exact programs, device/readback identity, counters, full raw timestamps and monitoring evidence, and unresolved cleanup status. A finalization deadline overrun cannot report success. **34 cyclic bench tests pass**, including actual executor/injected-driver artifact tests for nominal timing, drift, and failed reads. Shared encoder bench helpers retain owners even if cleanup or retry is interrupted; **40 encoder bench tests pass**.
+- [NI_CYCLIC_QUALIFICATION.rst](docs/NI_CYCLIC_QUALIFICATION.rst) documents scan-start alignment, finite endpoints, duplicate-start rejection, motion perturbations, load/overflow, camera acceptance, and fault-inhibit measurements. Neither timing validity nor an execution report is an electrical qualification or calibrated-coordinate result. Phase-5 encoder evidence must not be relabeled as cyclic qualification.
+
+Phase 6 software validation (2026-11-28):
+
+- **223 new tests pass**: 91 pure-schema/monitor, 57 cyclic executor, 34 cyclic ownership, 34 cyclic bench, and seven shared cleanup regressions. The combined phase-5/phase-6 focused run passed **558 tests**.
+- Independent review covered stopped-buffer finalization, concurrent encoder arrivals, buffer ownership, timestamp-wrap bounds, shared device ownership, cancellation/cleanup retention, and bench artifacts. New modules and the modified shared executor/bench pass Python 3.9-targeted type checking; repository pre-commit hooks and current Ruff checks pass for these files. The standalone RST procedure parses with warnings treated as errors.
+- The broad non-hardware/non-integration regression suite passed **4,902 tests, with 14 skipped and 26 deselected**, using `PYTHONPATH=src` (574.24 seconds; 1,064 warnings). The GUI tests' generated configuration rewrite was restored after verification. No unexplained failures remain.
+- Physical measurements remain pending on the installed NI host; neither timing backend is enabled in the physical slab coordinator. The overall phase-6 checkbox remains open until its physical acceptance measurements pass.
+
+The [NI DAQ implementation](src/navigate/model/devices/daq/ni.py) currently uses software restart behavior in its legacy external-trigger path. The new backends have explicit hardware timing capabilities rather than simply setting `external_trigger`.
 
 | Backend | Required behavior |
 |---|---|
@@ -715,3 +750,7 @@ Use this table to record completed work, validation evidence, and the next actio
 | 2026-11-28 | Phase 5: NI executor and ownership | Added preloaded AO/DO execution with one shared acceptance clock, finite digital frame budget, independent observed counters, safe-state recovery, and retained exclusive ownership; verified new APIs against pinned NI Python 1.5.0 | Final broad software regression and installed-hardware electrical qualification |
 | 2026-11-28 | Phase 5: bench and evidence tooling | Added explicit standalone execution, bounded offline capture loading, configuration-bound scoped reports, and documented normal/early/endpoint/load/fault captures; 335 focused tests passed after independent endpoint/correspondence and native-clear recovery review | Archive physical captures and review each qualification scope before enabling microscope acquisition |
 | 2026-11-28 | Phase 5: software validation complete | 294 new tests; 335 focused tests passed; broad run plus repaired-fixture rerun validated 4,678 tests, followed by the final cleanup-prompt regression; formatting, lint, new-module type checks, RST parsing, and whitespace checks passed | Physical electrical qualification remains pending on the installed NI host; phase 5's overall gate remains open |
+| 2026-11-28 | Phase 6: cyclic schema and timing monitor | Added immutable single-start cyclic programs, independently specified encoder timing, exact cycle-period checks, bounded raw timestamp capture, and auditable final elapsed/drain evidence; 91 tests passed | Integrate the NI execution and bench evidence paths |
+| 2026-11-28 | Phase 6: finite NI execution and shared ownership | Added finite regenerated AO/DO, committed buffered encoder capture, stopped-buffer final drain, independent counts, and shared encoder/cyclic ownership; 57 cyclic executor and 34 cyclic ownership tests passed | Electrical timing, source alignment, and physical resource handoff remain separate qualification requirements |
+| 2026-11-28 | Phase 6: bench and failure artifacts | Added standalone validation/execution, full raw timestamp artifacts, exact completion checks, and cancellation/cleanup retention; 34 cyclic bench tests and the combined 558-test focused suite passed | Complete broad software regression; acquire and review physical cyclic captures on the NI host |
+| 2026-11-28 | Phase 6: software validation complete | 223 new tests; 558 focused tests passed; full regression 4,902 passed / 14 skipped / 26 deselected; independent review, formatting, lint, new-interface type checks, RST parsing, and whitespace checks passed | Installed-hardware cyclic timing and encoder alignment qualification remain pending; physical acquisition gates stay closed |

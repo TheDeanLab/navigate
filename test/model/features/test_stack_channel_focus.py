@@ -631,3 +631,44 @@ def test_failed_final_restore_does_not_complete_or_republish_origin(
     assert model.active_microscope.autofocus_stage_reference is None
     if autofocus_origin:
         assert [event for event in events if event[0] == "move"][-1][2] is True
+
+
+@pytest.mark.parametrize("stopped_focus", [100.0, 102.75, 103.0])
+def test_stop_during_final_restore_does_not_republish_autofocus_origin(
+    stopped_focus: float,
+) -> None:
+    """An idle result after a halt cannot restore the original sample provenance."""
+    from navigate.model.autofocus_reference import resolve_autofocus_focus
+
+    model, state, stage, _ = make_acquisition(offsets=(0.0, 3.0))
+    stage.actual_positions["f"] = 103.0
+    model.active_microscope.autofocus_stage_reference = AutofocusStageReference(
+        "scope", "f", "channel_2", 103.0
+    )
+    feature = ZStackAcquisition(model, get_origin=True)
+    feature.pre_signal_func()
+    for frame in range(8):
+        assert feature.signal_func()
+        if frame < 7:
+            assert feature.signal_end() is False
+
+    def interrupted_restore(targets: dict, wait_until_done: bool = False) -> bool:
+        # ASI's idle wait can return successfully after cleanup halts a move.
+        assert wait_until_done
+        model.stop_acquisition = True
+        stage.actual_positions["f"] = stopped_focus
+        return True
+
+    stage.move_absolute = interrupted_restore
+    assert feature.signal_end() is True
+    assert stage.actual_positions["z"] != feature.restore_z
+    assert model.active_microscope.autofocus_stage_reference is None
+    assert (
+        resolve_autofocus_focus(
+            model.active_microscope,
+            "f",
+            stage.report_position()["f_pos"],
+            state["channels"],
+        )
+        == stopped_focus
+    )

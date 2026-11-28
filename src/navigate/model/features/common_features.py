@@ -1903,7 +1903,7 @@ class ZStackAcquisition(FeatureBase):
                 raise UserVisibleException(
                     "The stack could not restore its starting Z/focus position."
                 )
-            if restore_reference is not None:
+            if restore_reference is not None and not self.model.stop_acquisition:
                 self.model.active_microscope.autofocus_stage_reference = (
                     restore_reference
                 )

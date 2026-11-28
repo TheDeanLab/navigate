@@ -1,0 +1,527 @@
+# Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
+# All rights reserved. See LICENSE.md for license terms.
+
+"""Frozen slab previews and cancellable model-worker acquisition jobs.
+
+The desktop integration deliberately enables the deterministic synthetic backend
+only. Camera readbacks can inform a physical preview, but do not qualify the
+electrical path, copying throughput, spatial accuracy, or complete instrument.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+from collections.abc import Mapping
+from dataclasses import asdict, replace
+from math import ceil, isfinite
+from pathlib import Path
+from typing import Any, Callable
+from uuid import uuid4
+
+from navigate.model.frame_pipeline import FrameStream
+from navigate.model.slab_manifest import SlabProgress, load_slab_manifest
+from navigate.model.sweep_contract import CoordinatorOptions
+from navigate.model.sweep_coordinator import SweepCoordinator
+from navigate.model.synthetic_sweep import SyntheticSweepBackend, SyntheticSweepConfig
+from navigate.tools.slab_calibration import AxisRoles, SlabCalibration
+from navigate.tools.slab_geometry import (
+    Bounds3D,
+    SlabPlan,
+    SlabRequest,
+    height_positions,
+    plan_slab,
+)
+
+
+def _snapshot(value: Any) -> Any:
+    return json.loads(json.dumps(value, allow_nan=False))
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _read_calibration(value: Mapping[str, Any]) -> SlabCalibration:
+    calibration_data = value.get("calibration")
+    path = value.get("calibration_path", "")
+    if calibration_data is None:
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("Import a calibrated slab geometry before previewing")
+        with Path(path).expanduser().open("rb") as source:
+            content = source.read(4 * 1024 * 1024 + 1)
+        if len(content) > 4 * 1024 * 1024:
+            raise ValueError("Calibration file exceeds the 4 MiB limit")
+        calibration_data = json.loads(content)
+    return SlabCalibration.from_dict(calibration_data)
+
+
+def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
+    """Read calibration on the worker and validate the entire request."""
+    value = _snapshot(dict(settings))
+    if type(value.get("schema_version")) is not int or value["schema_version"] != 1:
+        raise ValueError("Unsupported Continuous Slab settings schema")
+    if value.get("backend") not in ("synthetic", "physical"):
+        raise ValueError("Select a synthetic or physical backend")
+    if type(value.get("resume", False)) is not bool:
+        raise ValueError("Resume must be boolean")
+    if not isinstance(value.get("request_id"), str) or not value["request_id"]:
+        raise ValueError("Preview requires a request identifier")
+    if not isinstance(value.get("output_directory", ""), str):
+        raise TypeError("Output directory must be a path")
+    exposure = value.get("exposure_time_ms", 1.0)
+    if (
+        isinstance(exposure, bool)
+        or not isinstance(exposure, (int, float))
+        or not isfinite(exposure)
+        or exposure <= 0
+        or round(exposure * 1_000_000) < 1
+    ):
+        raise ValueError("Common exposure must be positive and at least one nanosecond")
+    calibration = _read_calibration(value)
+    path = value.get("calibration_path", "")
+    request_data = dict(value["request"])
+    roles = value.get("axis_roles")
+    if roles is not None:
+        selected = AxisRoles(**roles)
+        if selected.fast != calibration.roles.fast:
+            if request_data.get("timing_mode", "encoder") == "encoder":
+                raise ValueError(
+                    "Changing the encoder fast axis requires a matching calibration"
+                )
+            calibration = replace(calibration, encoder_step_um=None)
+        calibration = replace(calibration, roles=selected)
+    mode = value.get("height_mode", "auto")
+    if mode == "auto":
+        request_data["height_positions_um"] = ()
+    elif mode == "range":
+        span = value.get("height_range_um")
+        if not isinstance(span, list) or len(span) != 3:
+            raise ValueError("Height range requires start, end, and step")
+        request_data["height_positions_um"] = height_positions(*span)
+    elif mode != "list":
+        raise ValueError("Select automatic, list, or range height placement")
+    elif not request_data.get("height_positions_um"):
+        raise ValueError("Explicit height list must not be empty")
+    request_data["bounds"] = Bounds3D(**request_data["bounds"])
+    request = SlabRequest(**request_data)
+    plan = plan_slab(calibration, request)
+    output = value.get("output_directory", "").strip()
+    normalized: dict[str, Any] = {
+        "schema_version": 1,
+        "calibration_path": path,
+        "calibration": calibration.to_dict(),
+        "axis_roles": asdict(calibration.roles),
+        "request": asdict(request),
+        "height_mode": mode,
+        "height_range_um": value.get("height_range_um") if mode == "range" else None,
+        "output_directory": str(Path(output).expanduser().resolve()) if output else "",
+        "resume": value.get("resume", False),
+        "backend": value["backend"],
+        "exposure_time_ms": float(exposure),
+        "preview_id": value["request_id"],
+        "request_id": value["request_id"],
+        "acquisition_id": value.get("acquisition_id") or str(uuid4()),
+    }
+    if normalized["resume"]:
+        if not output:
+            raise ValueError("Choose the existing slab directory to resume")
+        manifest = load_slab_manifest(normalized["output_directory"])
+        if manifest.plan != plan:
+            raise ValueError("Resume geometry differs from the saved slab plan")
+        acquisition_id = value.get("acquisition_id")
+        if acquisition_id and acquisition_id != manifest.acquisition_id:
+            raise ValueError("Resume acquisition identity differs from the saved slab")
+        normalized["acquisition_id"] = manifest.acquisition_id
+    FrameStream(normalized["acquisition_id"], "preview", 0, "preview")
+    return _snapshot(normalized), plan
+
+
+def _summary(plan: SlabPlan) -> dict[str, Any]:
+    """Return bounded preview data; imaging duration excludes moves and disk IO."""
+    return _snapshot(
+        {
+            "sweep_count": len(plan.sweeps),
+            "total_frames": plan.total_frames,
+            "total_bytes": plan.total_bytes,
+            "imaging_seconds": plan.imaging_seconds,
+            "role_bounds": asdict(plan.role_bounds),
+            "sampling": asdict(plan.sampling),
+            "height_positions_um": plan.height_positions_um,
+            "slow_positions_um": plan.slow_positions_um,
+            "sweeps_truncated": len(plan.sweeps) > 200,
+            "sweeps": [
+                {
+                    "sweep_id": sweep.sweep_id,
+                    "height_index": sweep.height_index,
+                    "row_index": sweep.row_index,
+                    "view_id": sweep.view.view_id,
+                    "channel": sweep.channel,
+                    "fast_start_um": sweep.fast_start_um,
+                    "fast_end_um": sweep.fast_end_um,
+                    "approach_um": sweep.approach_um,
+                    "departure_um": sweep.departure_um,
+                    "slow_um": sweep.slow_um,
+                    "height_um": sweep.height_um,
+                    "focus_um": sweep.focus_um,
+                    "frame_count": sweep.frame_count,
+                }
+                for sweep in plan.sweeps[:200]
+            ],
+        }
+    )
+
+
+class SlabAcquisitionService:
+    """Own one preview and one asynchronous job inside the model subprocess.
+
+    Parameters
+    ----------
+    emit : callable, optional
+        Nonblocking event-queue publisher. Observer failures never abort saving.
+    active_changed : callable, optional
+        Updates model acquisition ownership, including unresolved cleanup.
+    quest_readiness : callable, optional
+        Idle, read-only camera report taking frame period and exposure in ns.
+    backend_factory : callable, optional
+        Constructs a fresh deterministic backend; injectable for fault tests.
+    """
+
+    def __init__(
+        self,
+        *,
+        emit: Callable[[dict[str, Any]], None] | None = None,
+        active_changed: Callable[[bool], None] | None = None,
+        quest_readiness: Callable[[int, int], dict[str, Any]] | None = None,
+        backend_factory: Callable[
+            [SyntheticSweepConfig], SyntheticSweepBackend
+        ] = SyntheticSweepBackend,
+    ) -> None:
+        self._emit = emit
+        self._active_changed = active_changed
+        self._quest_readiness = quest_readiness
+        self._backend_factory = backend_factory
+        self._lock = threading.RLock()
+        self._cancel = threading.Event()
+        self._worker: threading.Thread | None = None
+        self._settings: dict[str, Any] | None = None
+        self._plan: SlabPlan | None = None
+        self._backend: SyntheticSweepBackend | None = None
+        self._coordinator: SweepCoordinator | None = None
+        self._active = False
+        self._recovery_required = False
+        self._sequence = 0
+        self._status: dict[str, Any] = {"status": "idle", "sequence": 0}
+
+    @property
+    def busy(self) -> bool:
+        """Whether acquisition or unresolved cleanup owns the model."""
+        with self._lock:
+            return self._active or self._recovery_required
+
+    def _payload(self, operation: str, status: str, **fields: Any) -> dict[str, Any]:
+        with self._lock:
+            self._sequence += 1
+            payload = {
+                "request_id": (self._settings or {}).get("request_id"),
+                "operation": operation,
+                "status": status,
+                "sequence": self._sequence,
+                **fields,
+            }
+            self._status = _snapshot(payload)
+            return _snapshot(payload)
+
+    def _publish(self, payload: dict[str, Any]) -> None:
+        if self._emit is not None:
+            try:
+                self._emit(_snapshot(payload))
+            except Exception:
+                logging.getLogger(__name__).debug(
+                    "Slab UI notification failed; the journal remains authoritative",
+                    exc_info=True,
+                )
+
+    def failure(
+        self, command: str, error: Exception, settings: Any = None
+    ) -> dict[str, Any]:
+        """Report a rejected command separately from an unknown RPC outcome."""
+        with self._lock:
+            previous = self._status
+            payload = self._payload(
+                command.removeprefix("slab_"),
+                "failed",
+                error=str(error),
+                request_id=(
+                    settings.get("request_id")
+                    if isinstance(settings, Mapping)
+                    else (self._settings or {}).get("request_id")
+                ),
+                cleanup_safe=not self.busy,
+                recovery_required=self.busy,
+            )
+            if self.busy:
+                self._status = previous
+            return payload
+
+    def import_calibration(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        """Load roles and views independently of not-yet-valid specimen bounds."""
+        with self._lock:
+            if self.busy:
+                raise RuntimeError("Stop the slab before importing a calibration")
+            self._plan = None
+            self._settings = None
+            value = _snapshot(dict(settings))
+            if not isinstance(value.get("request_id"), str) or not value["request_id"]:
+                raise ValueError("Calibration import requires a request identifier")
+            calibration = _read_calibration(value)
+            self._settings = {"request_id": value["request_id"]}
+            return self._payload(
+                "calibration",
+                "calibration",
+                calibration=calibration.to_dict(),
+                calibration_path=value.get("calibration_path", ""),
+            )
+
+    def preview(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        """Freeze geometry and settings without moving, arming, or creating output."""
+        with self._lock:
+            if self.busy:
+                raise RuntimeError("Stop the active slab before creating a new preview")
+            # A failed replacement preview must invalidate the previous token too.
+            self._settings = None
+            self._plan = None
+            normalized, plan = _normalize(settings)
+            blockers = []
+            readiness = None
+            if normalized["backend"] == "synthetic":
+                backend, coordinator = self._execution(plan, normalized)
+                coordinator.preflight(plan)
+                del backend
+            else:
+                blockers.append(
+                    "Physical ASI/NI/Quest slab execution requires electrical, buffer, "
+                    "spatial and sustained-acquisition qualification on the instrument"
+                )
+                if self._quest_readiness is not None:
+                    readiness = self._quest_readiness(
+                        round(1e9 / plan.sampling.frame_rate_hz),
+                        round(normalized["exposure_time_ms"] * 1e6),
+                    )
+                    blockers.extend(readiness.get("blockers", []))
+                else:
+                    blockers.append("No active Quest camera readback provider")
+            self._settings = normalized
+            self._plan = plan
+            preview = _summary(plan)
+            preview.update(
+                normalized_settings=_snapshot(normalized),
+                execution_allowed=not blockers,
+                blockers=blockers,
+                quest_readiness=readiness,
+                simulation=normalized["backend"] == "synthetic",
+            )
+            return self._payload("preview", "preview", preview=preview)
+
+    def _execution(
+        self, plan: SlabPlan, settings: dict[str, Any]
+    ) -> tuple[SyntheticSweepBackend, SweepCoordinator]:
+        config = SyntheticSweepConfig(
+            exposure_ns=round(settings["exposure_time_ms"] * 1e6)
+        )
+        backend = self._backend_factory(config)
+        # Deadline includes the longest complete approach/imaging/departure trip.
+        duration = max(
+            abs(sweep.departure_um - sweep.approach_um) / sweep.speed_um_s
+            for sweep in plan.sweeps
+        )
+        options = CoordinatorOptions(
+            sweep_timeout_ns=max(60_000_000_000, ceil((duration + 10) * 1e9))
+        )
+        return backend, SweepCoordinator(backend, options)
+
+    def start(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        """Start exactly the last previewed snapshot and return promptly for cancel."""
+        with self._lock:
+            if self.busy:
+                raise RuntimeError("A slab already owns acquisition or needs recovery")
+            if (
+                self._settings is None
+                or self._plan is None
+                or _canonical(dict(settings)) != _canonical(self._settings)
+            ):
+                raise ValueError(
+                    "Slab settings changed; preview again before acquiring"
+                )
+            frozen = self._settings
+            plan = self._plan
+            if frozen["backend"] != "synthetic":
+                raise ValueError("Physical slab acquisition remains unqualified")
+            if not frozen["output_directory"]:
+                raise ValueError("Choose a new output directory before acquiring")
+            if not frozen["resume"] and Path(frozen["output_directory"]).exists():
+                raise FileExistsError(
+                    "Slab output exists; choose resume or a new directory"
+                )
+            backend, coordinator = self._execution(plan, frozen)
+            coordinator.preflight(plan)
+            self._backend, self._coordinator = backend, coordinator
+            self._cancel.clear()
+            self._active = True
+            try:
+                if self._active_changed is not None:
+                    self._active_changed(True)
+                initial = self._payload(
+                    "acquire",
+                    "running",
+                    total_sweeps=len(plan.sweeps),
+                    simulation=True,
+                    output_directory=frozen["output_directory"],
+                )
+                self._worker = threading.Thread(
+                    target=self._run,
+                    args=(plan, frozen, backend, coordinator),
+                    name="continuous-slab",
+                    daemon=True,
+                )
+                self._worker.start()
+            except Exception:
+                self._active = False
+                self._worker = None
+                if self._active_changed is not None:
+                    self._active_changed(False)
+                raise
+            return initial
+
+    def _run(
+        self,
+        plan: SlabPlan,
+        settings: dict[str, Any],
+        backend: SyntheticSweepBackend,
+        coordinator: SweepCoordinator,
+    ) -> None:
+        previous: tuple[str, int, str] | None = None
+        last_event = 0.0
+
+        def progress(value: SlabProgress) -> None:
+            nonlocal previous, last_event
+            key = (value.sweep_id, value.attempt_id, value.status)
+            now = time.monotonic()
+            if key != previous or now - last_event >= 0.1:
+                fields = value.to_dict()
+                fields["sweep_status"] = fields.pop("status")
+                self._publish(self._payload("acquire", "progress", **fields))
+                previous, last_event = key, now
+
+        status = "failed"
+        error = None
+        complete_sweeps = 0
+        recovery_required = False
+        # Ephemeral GUI tokens and output location are not acquisition settings.
+        requested = {
+            "backend": settings["backend"],
+            "exposure_time_ms": settings["exposure_time_ms"],
+            "uniform_exposure_across_channels": True,
+        }
+        confirmed = {
+            "simulation": True,
+            "synthetic_config": asdict(backend.config),
+            "physical_camera_settings_confirmed": False,
+        }
+        try:
+            result = coordinator.run_slab(
+                plan,
+                settings["output_directory"],
+                settings["acquisition_id"],
+                cancelled=self._cancel.is_set,
+                progress=progress,
+                requested_context=requested,
+                confirmed_context=confirmed,
+                resume=settings["resume"],
+            )
+            status = (
+                "complete"
+                if result.complete
+                else ("cancelled" if result.cancelled else "failed")
+            )
+            complete_sweeps = len(
+                {
+                    attempt.stream.sweep_id
+                    for attempt in result.attempts
+                    if attempt.complete
+                }
+            )
+            failures = [attempt for attempt in result.attempts if not attempt.complete]
+            if failures and status == "failed":
+                error = failures[-1].error or "A sweep did not complete"
+            recovery_required = any(
+                attempt.cleanup_errors for attempt in result.attempts
+            )
+        except Exception as exc:  # noqa: BLE001 - retain any failed worker outcome
+            error = str(exc)
+        finally:
+            recovery_required = recovery_required or any(
+                not session.restored for session in backend.sessions
+            )
+            with self._lock:
+                self._active = False
+                self._recovery_required = recovery_required
+                if self._active_changed is not None:
+                    self._active_changed(recovery_required)
+                self._plan = None  # Every subsequent run requires a fresh preview.
+                payload = self._payload(
+                    "acquire",
+                    status,
+                    error=error,
+                    complete_sweeps=complete_sweeps,
+                    total_sweeps=len(plan.sweeps),
+                    output_directory=settings["output_directory"],
+                    simulation=True,
+                    cleanup_safe=not recovery_required,
+                    recovery_required=recovery_required,
+                    message=(
+                        "Recovery required before further acquisition"
+                        if recovery_required
+                        else None
+                    ),
+                )
+            self._publish(payload)
+
+    def cancel(self) -> dict[str, Any]:
+        """Request bounded coordinator cancellation without waiting on a worker."""
+        with self._lock:
+            if not self._active:
+                return self.query_status()
+            self._cancel.set()
+            return self._payload("cancel", "cancelling")
+
+    def query_status(self) -> dict[str, Any]:
+        """Confirm idle ownership after an acquire RPC with an unknown outcome."""
+        with self._lock:
+            if not self.busy and self._status["status"] in (
+                "idle",
+                "calibration",
+                "preview",
+            ):
+                return self._payload(
+                    "status",
+                    "idle",
+                    cleanup_safe=True,
+                    recovery_required=False,
+                    message="No slab acquisition is active",
+                )
+            return self.status()
+
+    def status(self) -> dict[str, Any]:
+        """Return a detached latest snapshot without camera or disk IO."""
+        with self._lock:
+            return _snapshot(self._status)
+
+    def join(self, timeout: float = 5.0) -> bool:
+        """Wait at shutdown; false means resources must remain owned."""
+        worker = self._worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout)
+        return (worker is None or not worker.is_alive()) and not self.busy

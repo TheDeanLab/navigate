@@ -35,7 +35,7 @@ import logging
 import multiprocessing
 import time
 import os
-from typing import Tuple, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Tuple, Any, Dict, List, Optional, Union
 import argparse
 import json
 
@@ -99,6 +99,9 @@ from navigate.model.stage_position_monitor import (
     suspend_stage_polling,
 )
 
+if TYPE_CHECKING:
+    from navigate.model.slab_acquisition import SlabAcquisitionService
+
 # Logger Setup
 p = __name__.split(".")[1]
 
@@ -109,6 +112,7 @@ class Model:
     Model for Model-View-Controller Software Architecture."""
 
     _stack_progress_token: "tuple[int, str] | None"
+    _slab_service: "SlabAcquisitionService | None"
 
     def __init__(
         self,
@@ -228,6 +232,8 @@ class Model:
 
         #: bool: Is the model acquiring?
         self.is_acquiring = False
+        #: Optional[SlabAcquisitionService]: Lazily created slab worker owner.
+        self._slab_service = None
         #: Optional[RelativeStackPlan]: References frozen for a relative acquisition.
         self._relative_stack_plan: RelativeStackPlan | None = None
 
@@ -443,9 +449,9 @@ class Model:
         }
         # append plugin acquisition mode
         for mode in self.plugin_acquisition_modes:
-            self.acquisition_modes_feature_setting[mode] = (
-                self.plugin_acquisition_modes[mode].feature_list
-            )
+            self.acquisition_modes_feature_setting[
+                mode
+            ] = self.plugin_acquisition_modes[mode].feature_list
 
         self.load_feature_records()
 
@@ -676,9 +682,9 @@ class Model:
                         ):
                             raise RuntimeError("Rollback readback failed")
                     except Exception as rollback_error:
-                        blocked[identity] = (
-                            "Camera restoration failed. Reconnect before acquiring."
-                        )
+                        blocked[
+                            identity
+                        ] = "Camera restoration failed. Reconnect before acquiring."
                         self._camera_format_errors = blocked
                         raise RuntimeError(blocked[identity]) from rollback_error
                     raise
@@ -763,9 +769,9 @@ class Model:
             try:
                 camera.restore_advanced_settings(previous)
             except Exception as rollback_error:
-                blocked[identity] = (
-                    "Camera restoration failed. Reconnect before acquiring."
-                )
+                blocked[
+                    identity
+                ] = "Camera restoration failed. Reconnect before acquiring."
                 self._camera_format_errors = blocked
                 raise RuntimeError(blocked[identity]) from rollback_error
             raise
@@ -1122,10 +1128,76 @@ class Model:
 
         return self.active_microscope.camera.get_offset_variance_maps()
 
+    def _run_slab_command(self, command: str, settings: Any = None) -> dict[str, Any]:
+        """Route slab work outside the legacy per-frame acquisition engine."""
+        from navigate.model.slab_acquisition import SlabAcquisitionService
+
+        service = getattr(self, "_slab_service", None)
+        if service is None:
+
+            def emit(payload: dict[str, Any]) -> None:
+                self.event_queue.put_nowait(("slab_status", payload))
+
+            def active_changed(active: bool) -> None:
+                self.is_acquiring = active
+
+            def quest_readiness(period_ns: int, exposure_ns: int) -> dict[str, Any]:
+                camera = getattr(self.active_microscope, "camera", None)
+                read = getattr(camera, "get_slab_readiness", None)
+                if read is None:
+                    return {
+                        "software_ready": False,
+                        "physical_ready": False,
+                        "blockers": [
+                            "Active camera does not provide Quest slab readbacks"
+                        ],
+                    }
+                return read(
+                    frame_period_ns=period_ns, exposure_time_ns=exposure_ns
+                ).to_dict()
+
+            service = SlabAcquisitionService(
+                emit=emit,
+                active_changed=active_changed,
+                quest_readiness=quest_readiness,
+            )
+            self._slab_service = service
+        if command in ("slab_preview", "slab_acquire", "slab_calibration"):
+            if service.busy:
+                raise RuntimeError("A slab is active or requires recovery")
+            scopes = (
+                *self.microscopes.values(),
+                *getattr(self, "virtual_microscopes", {}).values(),
+            )
+            task = getattr(self, "_resolution_change_task", None)
+            if (
+                self.is_acquiring
+                or getattr(self, "_prepared_camera_token", None) is not None
+                or (
+                    task is not None
+                    and task.worker is not None
+                    and task.worker.is_alive()
+                )
+                or any(
+                    getattr(getattr(scope, "camera", None), "is_acquiring", False)
+                    for scope in scopes
+                )
+            ):
+                raise RuntimeError("Stop acquisition and finish device changes first")
+        if command == "slab_calibration":
+            return service.import_calibration(settings)
+        if command == "slab_preview":
+            return service.preview(settings)
+        if command == "slab_acquire":
+            return service.start(settings)
+        if command == "slab_cancel":
+            return service.cancel()
+        return service.query_status()
+
     @suspend_stage_polling
     def run_command(
         self, command: str, *args: List[Union[str, int]], **kwargs: Dict[str, Any]
-    ) -> None:
+    ) -> Any:
         """Receives commands from the controller.
 
         Parameters
@@ -1139,16 +1211,51 @@ class Model:
 
         Returns
         -------
-        None
-            This method always returns None.
+        Any
+            Slab commands return detached status dictionaries; legacy commands
+            return None.
         """
         logging.info(f"Received command: {command}, {args}, {kwargs}")
+        if command in (
+            "slab_preview",
+            "slab_acquire",
+            "slab_cancel",
+            "slab_status",
+            "slab_calibration",
+        ):
+            settings = args[0] if args else None
+            try:
+                return self._run_slab_command(command, settings)
+            except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+                service = getattr(self, "_slab_service", None)
+                if service is None:
+                    raise
+                return service.failure(command, exc, settings)
+        slab = getattr(self, "_slab_service", None)
+        if slab is not None and slab.busy:
+            if command == "stop":
+                return slab.cancel()
+            if command != "terminate":
+                raise RuntimeError(
+                    "Stop the slab and complete cleanup before other work"
+                )
+        if command == "terminate":
+            self.terminate()
+            return
         if not self.data_buffer:
             logging.debug("Shared Memory Not Set Up.")
             return
 
         if command == "acquire":
             """Begin an acquisition."""
+            if (
+                self.configuration is not None
+                and self.configuration["experiment"]["MicroscopeState"]["image_mode"]
+                == "continuous-slab"
+            ):
+                raise RuntimeError(
+                    "Continuous Slab requires its frozen preview workflow"
+                )
             self.is_acquiring = True
             self.imaging_mode = self.configuration["experiment"]["MicroscopeState"][
                 "image_mode"
@@ -2801,6 +2908,11 @@ class Model:
 
     def terminate(self) -> None:
         """Terminate the model."""
+        slab = getattr(self, "_slab_service", None)
+        if slab is not None:
+            slab.cancel()
+            if not slab.join(timeout=5.0):
+                raise RuntimeError("Slab cleanup is unresolved; devices remain owned")
         monitor = getattr(self, "_stage_position_monitor", None)
         if monitor is not None:
             monitor.close()

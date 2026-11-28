@@ -10,12 +10,11 @@ ordinary model per-frame feature, DAQ restart or stage polling loop is invoked.
 
 from __future__ import annotations
 
-import json
-import os
+from collections.abc import Mapping
 from dataclasses import asdict, replace
 from numbers import Integral
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
@@ -29,6 +28,7 @@ from navigate.model.frame_pipeline import (
     FrameStream,
     OwnedFramePool,
 )
+from navigate.model.slab_manifest import SlabManifestStore, SlabProgress, _atomic_json
 from navigate.model.sweep_contract import (
     CoordinatorOptions,
     SlabRunResult,
@@ -53,13 +53,7 @@ class _Cancelled(RuntimeError):
 
 
 def _save_json(path: Path, value: object) -> None:
-    temporary = path.with_suffix(path.suffix + ".partial")
-    with temporary.open("x", encoding="utf-8") as output:
-        json.dump(value, output, allow_nan=False, indent=2)
-        output.write("\n")
-        output.flush()
-        os.fsync(output.fileno())
-    os.replace(temporary, path)
+    _atomic_json(path, value)
 
 
 def _simulation_writer(
@@ -114,6 +108,7 @@ class SweepCoordinator:
         self.options = options
         self.writer_factory = writer_factory or _simulation_writer
         self._running = False
+        self._journal: SlabManifestStore | None = None
 
     def preflight(self, plan: SlabPlan) -> tuple[SweepCapabilities, ...]:
         """Validate the entire immutable plan and all views before moving anything."""
@@ -154,23 +149,45 @@ class SweepCoordinator:
         acquisition_id: str,
         *,
         cancelled: Callable[[], bool] | None = None,
+        progress: Callable[[SlabProgress], None] | None = None,
+        requested_context: Mapping[str, Any] | None = None,
+        confirmed_context: Mapping[str, Any] | None = None,
+        resume: bool = False,
     ) -> SlabRunResult:
         """Acquire ordered rows/heights, retrying only fully cleaned-up attempts.
 
         Preflight errors raise without motion or output creation. Runtime faults
         return incomplete results and retain partial attempts. Output must be a
-        new directory. Cancellation is checked at every lifecycle boundary and
-        bounded poll; no cancellation ever triggers an automatic retry.
+        new directory unless resume is explicitly requested. Resume checks the
+        full plan/settings identity, metadata hashes and saved frame structure;
+        unresolved cleanup prevents resume. Cancellation is checked at every
+        lifecycle boundary and bounded poll; it never triggers automatic retry.
+        Progress callbacks are advisory worker notifications, never hardware
+        control, and callback failures do not interrupt independent cleanup.
         """
         if self._running:
             raise RuntimeError("Coordinator is already running")
         self._running = True
         try:
+            if progress is not None and not callable(progress):
+                raise TypeError("progress must be callable")
             return self._run_slab(
-                plan, Path(output_directory), acquisition_id, cancelled
+                plan,
+                Path(output_directory).resolve(),
+                acquisition_id,
+                cancelled,
+                progress,
+                requested_context,
+                confirmed_context,
+                resume,
             )
         finally:
-            self._running = False
+            try:
+                if self._journal is not None:
+                    self._journal.close()
+            finally:
+                self._journal = None
+                self._running = False
 
     def _run_slab(
         self,
@@ -178,26 +195,50 @@ class SweepCoordinator:
         root: Path,
         acquisition_id: str,
         cancelled: Callable[[], bool] | None,
+        progress: Callable[[SlabProgress], None] | None,
+        requested_context: Mapping[str, Any] | None,
+        confirmed_context: Mapping[str, Any] | None,
+        resume: bool,
     ) -> SlabRunResult:
         # Validate identities without letting identifiers become filesystem paths.
         FrameStream(acquisition_id, "preflight", 0, "preflight")
         capabilities = self.preflight(plan)
-        if root.exists():
-            raise FileExistsError("A slab run must use a new output directory")
-        root.mkdir(parents=True, exist_ok=False)
+        journal = SlabManifestStore.create_or_resume(
+            root,
+            plan,
+            self.options,
+            acquisition_id,
+            capabilities,
+            requested_context=requested_context,
+            confirmed_context=confirmed_context,
+            resume=resume,
+        )
+        self._journal = journal
         positions = tuple(
             dict.fromkeys((s.height_index, s.row_index) for s in plan.sweeps)
         )
         channels = plan.request.channels
-        attempts = []
+        attempts = [
+            item.result for item in journal.manifest.attempts if item.result is not None
+        ]
         was_cancelled = False
         for index, (sweep, caps) in enumerate(zip(plan.sweeps, capabilities)):
             if cancelled is not None and cancelled():
                 was_cancelled = True
                 break
+            history = [
+                item for item in journal.manifest.attempts if item.sweep_index == index
+            ]
+            if any(item.execution_complete for item in history):
+                continue
             position = positions.index((sweep.height_index, sweep.row_index))
             channel = channels.index(sweep.channel)
-            for attempt_id in range(self.options.max_attempts):
+            first_attempt = (
+                max((item.stream.attempt_id for item in history), default=-1) + 1
+            )
+            for attempt_id in range(
+                first_attempt, first_attempt + self.options.max_attempts
+            ):
                 stream = FrameStream(
                     acquisition_id, str(sweep.sweep_id), attempt_id, caps.camera_id
                 )
@@ -210,15 +251,57 @@ class SweepCoordinator:
                     channel,
                     (len(positions), len(channels), 1, sweep.frame_count),
                 )
-                path = root / f"sweep-{index:06d}" / f"attempt-{attempt_id:03d}"
-                result = self._attempt(spec, caps, path, cancelled)
+                path = journal.begin(index, spec)
+                result = self._attempt(
+                    spec,
+                    caps,
+                    path,
+                    cancelled,
+                    progress=progress,
+                    sweep_index=index,
+                    total_sweeps=len(plan.sweeps),
+                )
+                try:
+                    journal.finish_attempt(result)
+                except Exception as exc:  # noqa: BLE001
+                    # Do not proceed without durable attempt history.
+                    result = replace(
+                        result,
+                        status="failed",
+                        error=result.error or str(exc),
+                        cleanup_errors=(
+                            *result.cleanup_errors,
+                            f"manifest checkpoint: {exc}",
+                        ),
+                    )
                 attempts.append(result)
+                if progress is not None:
+                    report = result.reconciliation
+                    try:
+                        progress(
+                            SlabProgress(
+                                acquisition_id,
+                                stream.sweep_id,
+                                attempt_id,
+                                sweep.height_index,
+                                sweep.row_index,
+                                index,
+                                len(plan.sweeps),
+                                report.received_frames if report else 0,
+                                report.written_frames if report else 0,
+                                sweep.frame_count,
+                                result.status,
+                            )
+                        )
+                    except Exception:  # noqa: BLE001, S110 - advisory observer
+                        pass
                 was_cancelled = result.status == "cancelled"
                 if result.complete or was_cancelled or result.cleanup_errors:
                     break
             if not attempts[-1].complete:
                 break
         result = SlabRunResult(tuple(attempts), len(plan.sweeps), was_cancelled)
+        journal.finish_run(cancelled=was_cancelled)
         _save_json(
             root / "run_result.json",
             {
@@ -237,6 +320,10 @@ class SweepCoordinator:
         caps: SweepCapabilities,
         path: Path,
         cancelled: Callable[[], bool] | None,
+        *,
+        progress: Callable[[SlabProgress], None] | None = None,
+        sweep_index: int = 0,
+        total_sweeps: int = 1,
     ) -> SweepAttemptResult:
         options = self.options
         ledger = FrameLedger(
@@ -254,6 +341,29 @@ class SweepCoordinator:
         was_cancelled = False
         cleanup_errors: list[str] = []
         reconciliation: FrameReconciliation | None = None
+        received_frames = saved_frames = 0
+
+        def report_progress(status: str) -> None:
+            if progress is None:
+                return
+            try:
+                progress(
+                    SlabProgress(
+                        spec.stream.acquisition_id,
+                        spec.stream.sweep_id,
+                        spec.stream.attempt_id,
+                        spec.sweep.height_index,
+                        spec.sweep.row_index,
+                        sweep_index,
+                        total_sweeps,
+                        received_frames,
+                        saved_frames,
+                        spec.sweep.frame_count,
+                        status,
+                    )
+                )
+            except Exception:  # noqa: BLE001, S110 - advisory observer
+                pass
 
         def check_cancel() -> None:
             if cancelled is not None and cancelled():
@@ -275,6 +385,7 @@ class SweepCoordinator:
             return last_clock_ns
 
         def collect_writes() -> None:
+            nonlocal saved_frames
             if writer is None:
                 return
             progress = writer.poll()
@@ -282,9 +393,10 @@ class SweepCoordinator:
                 ledger.report_issue(issue)
             for record in progress.records:
                 ledger.mark_written(record)
+                saved_frames += 1
 
         def collect() -> SweepObservation:
-            nonlocal observation
+            nonlocal observation, received_frames
             assert session is not None and writer is not None
             collect_writes()
             batch_limit = min(
@@ -298,7 +410,9 @@ class SweepCoordinator:
             if len(status.batch.receipts) > batch_limit:
                 raise FrameIntegrityError("Backend exceeded its bounded receipt batch")
             active_session = session
-            for receipt in ledger.receive(status.batch):
+            receipts = ledger.receive(status.batch)
+            received_frames += len(receipts)
+            for receipt in receipts:
                 ordinal = receipt.camera_sequence
                 record = ledger.record(
                     receipt,
@@ -326,6 +440,7 @@ class SweepCoordinator:
                         frame.release()
                     raise
             collect_writes()
+            report_progress("running")
             return status
 
         def cleanup(name: str) -> None:
@@ -339,6 +454,7 @@ class SweepCoordinator:
                 ledger.report_issue(FrameIssue("cleanup_failed", detail))
 
         try:
+            report_progress("preparing")
             check_cancel()
             session = self.backend.create_session(spec, options.ring_capacity)
             started_ns = clock_now()
@@ -407,6 +523,7 @@ class SweepCoordinator:
                 )
             )
         finally:
+            report_progress("draining")
             # Always inhibit first. Failures never skip the other cleanup owners.
             cleanup("inhibit_outputs")
             cleanup("stop_stage")
@@ -552,4 +669,5 @@ class SweepCoordinator:
                 error=error or str(exc),
                 cleanup_errors=(*result.cleanup_errors, f"result metadata: {exc}"),
             )
+        report_progress("checkpointing" if result.complete else result.status)
         return result

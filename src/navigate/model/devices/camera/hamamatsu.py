@@ -30,6 +30,8 @@
 # POSSIBILITY OF SUCH DAMAGE.
 #
 
+from __future__ import annotations
+
 # Standard Library Imports
 import logging
 import math
@@ -49,6 +51,11 @@ from navigate.model.devices.camera.format import (
 )
 from navigate.model.devices.camera.frame_receipts import FrameReceiptCapabilities
 from navigate.model.devices.camera.hamamatsu_outputs import HamamatsuOutputTriggers
+from navigate.model.devices.camera.quest_slab import (
+    QuestReadbacks,
+    QuestSlabReadiness,
+    evaluate_quest_slab,
+)
 from navigate.model.devices.device_types import SequenceDevice
 from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 from navigate.tools.decorators import log_initialization
@@ -1244,9 +1251,15 @@ class HamamatsuBase(CameraBase, SequenceDevice):
         """Restore legacy frame polling after the shared capture stops."""
         self.camera_controller.disarm_frame_receipts()
 
-    def get_frame_receipts(self, timeout_ms: int = 0) -> FrameBatch:
+    def get_frame_receipts(
+        self, timeout_ms: int = 0, *, max_frames: int | None = None
+    ) -> FrameBatch:
         """Return checked transfer identities rather than reusable slot numbers."""
-        return self.camera_controller.get_frame_receipts(timeout_ms)
+        if max_frames is None:
+            return self.camera_controller.get_frame_receipts(timeout_ms)
+        return self.camera_controller.get_frame_receipts(
+            timeout_ms, max_frames=max_frames
+        )
 
     def copy_frame(self, receipt: FrameReceipt, target: Any) -> None:
         """Delegate only to a qualified stable-copy implementation."""
@@ -1299,6 +1312,31 @@ class HamamatsuOrcaQuest2Camera(HamamatsuBase):
     """
 
     requires_exposure_confirmation = True
+
+    def read_slab_readbacks(self) -> QuestReadbacks:
+        """Inspect the existing shared camera without changing its settings."""
+        return self.camera_controller.read_slab_readbacks()
+
+    def enable_slab_frame_copy(self) -> None:
+        """Opt into SDK-owned receipt buffers while idle; no device writes."""
+        self.camera_controller.enable_slab_frame_copy()
+
+    def get_slab_readiness(
+        self,
+        *,
+        frame_period_ns: int,
+        exposure_time_ns: int | None = None,
+        safety_margin_ns: int = 0,
+        expected_settings_digest: str | None = None,
+    ) -> QuestSlabReadiness:
+        """Validate exact installed settings, keeping physical acceptance pending."""
+        return evaluate_quest_slab(
+            self.read_slab_readbacks(),
+            frame_period_ns=frame_period_ns,
+            exposure_time_ns=exposure_time_ns,
+            safety_margin_ns=safety_margin_ns,
+            expected_settings_digest=expected_settings_digest,
+        )
 
     configuration_schema = {
         **HamamatsuBase.configuration_schema,

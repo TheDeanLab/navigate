@@ -47,6 +47,7 @@ class CameraReceiptState:
         self.capacity = 0
         self.count = 0
         self.observed_count = 0
+        self.latest_total = 0
         self.origin: int | None = None
         self.issue: FrameIssue | None = None
         self.blocked_reason: str | None = None
@@ -99,6 +100,7 @@ class CameraReceiptState:
             raise ValueError("Receipt capture requires a concrete ring capacity.")
         self.capacity = 0 if capacity is None else int(capacity)
         self.count = self.observed_count = 0
+        self.latest_total = 0
         self.origin = None
         self.issue = None
         self.running = True
@@ -120,7 +122,13 @@ class CameraReceiptState:
         )
 
     def observe(
-        self, total: int, newest: int, *, source: str, status: str = "ready"
+        self,
+        total: int,
+        newest: int,
+        *,
+        source: str,
+        status: str = "ready",
+        max_frames: int | None = None,
     ) -> FrameBatch:
         """Convert a completed-frame counter into ordered, non-renumbered receipts.
 
@@ -129,12 +137,19 @@ class CameraReceiptState:
         than assuming that transferred frames equal accepted trigger pulses.
         """
         stream = self.require_stream()
+        if max_frames is not None and (
+            isinstance(max_frames, bool)
+            or not isinstance(max_frames, int)
+            or max_frames < 1
+        ):
+            raise ValueError("Receipt batch limit must be a positive integer.")
         if self.issue is not None:
             return self.fail(self.issue.code, self.issue.detail)
-        if total < self.observed_count or total < 0:
+        if total < max(self.observed_count, self.latest_total) or total < 0:
             return self.fail(
                 "counter_regression", "Capture counter reset or unsupported rollover."
             )
+        self.latest_total = total
         if total == 0:
             if newest not in (-1, 0):
                 return self.fail(
@@ -153,6 +168,7 @@ class CameraReceiptState:
             )
         self.origin = origin
         first = max(self.observed_count, total - self.capacity)
+        stop = total if max_frames is None else min(total, first + max_frames)
         lost = first - self.observed_count
         issues = ()
         if lost:
@@ -176,9 +192,9 @@ class CameraReceiptState:
                 timestamp=timestamp,
                 sequence_source=source,
             )
-            for sequence in range(first, total)
+            for sequence in range(first, stop)
         )
-        self.observed_count = total
+        self.observed_count = stop
         return FrameBatch(
             receipts=receipts, issues=issues, camera_count=total, status=status
         )

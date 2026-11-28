@@ -2,7 +2,7 @@
 
 - Saved: 2026-11-27.
 - Repository baseline reviewed for this plan: `40834ba2e`.
-- Status: phases 1–4 complete on `codex/continuous-slab-planner`; phase 5 encoder-triggered NI software and phase 6 cyclic NI execution/encoder monitoring software are complete. Physical electrical qualification remains pending, so the physical acceptance gates for both timing backends remain open.
+- Status: phases 1–4 complete on `codex/continuous-slab-planner`; phase 5 encoder-triggered NI software and phase 6 cyclic NI execution/encoder monitoring software are complete. Phase 7 UI, persistent manifests, synthetic desktop integration and Quest readiness/copy support are implemented and software-validated. Physical testing is explicitly postponed until work moves to the acquisition computer; physical integration and acceptance gates remain open.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware assumptions: ASI stages with `ENC_INT_2`; current Hamamatsu ORCA-Quest 2 using full-chip CoaXPress normal area readout; future Prodrive Yooka 21F. Quoted DAQ components must be checked against the installed system before hardware work.
@@ -23,6 +23,21 @@ The detailed sections below define the acceptance gates. Check off a deliverable
 - [ ] 8. Composed reconstruction and calibrated BDV/export support.
 - [ ] 9. Serpentine/native raster optimizations and multiview scheduling.
 - [ ] 10. Yooka adapter and sustained high-throughput qualification.
+
+Phase 7 progress:
+
+- [x] Slow/height setup controls, calibrated role selection, geometry preview, and persisted experiment settings; 242 focused UI/legacy tests passed.
+- [x] Immutable full-plan manifest and separate attempt journal, durable progress, checked synthetic resume; 90 manifest/coordinator tests and two additional byte-limit tests passed.
+- [x] Connect the UI to cancellable model-worker jobs and acquisition ownership; 42 service tests and real UI-to-synthetic encoder/cyclic acquisition checks pass.
+- [x] Quest readback readiness and opt-in SDK-owned frame copying; 179 camera-focused tests pass, including overwrite and failed-stop/release boundaries. This is software validation only.
+- [x] Complete independent review and broad software regression: 5,125 passed / 14 skipped / 26 deselected; final affected-file recheck 453 passed / 4 deselected.
+- [ ] Installed Quest/ASI/NI electrical, single-sweep, bead, multi-height, and sustained qualification. User explicitly postponed physical-device testing on 2026-11-28 until a different computer is available.
+
+The phase-7 desktop execution path uses `SyntheticSweepBackend`. Quest readiness
+and SDK-owned copying are implemented as hardware-adapter primitives. Composing
+and enabling the physical sweep backend against the installed ASI ownership and
+qualified NI resource/waveform profiles remains within the open phase-7 gate;
+neither a software-ready camera report nor a configuration flag bypasses it.
 
 The first usable release includes deliverables 1–8: multiple slow-axis rows at multiple physical heights, validated raw sweeps, and calibrated reconstruction. Deliverables 9–10 are subsequent optimizations and camera expansion. Interfaces and their consumers may be developed together across these reviewable changes.
 
@@ -754,3 +769,10 @@ Use this table to record completed work, validation evidence, and the next actio
 | 2026-11-28 | Phase 6: finite NI execution and shared ownership | Added finite regenerated AO/DO, committed buffered encoder capture, stopped-buffer final drain, independent counts, and shared encoder/cyclic ownership; 57 cyclic executor and 34 cyclic ownership tests passed | Electrical timing, source alignment, and physical resource handoff remain separate qualification requirements |
 | 2026-11-28 | Phase 6: bench and failure artifacts | Added standalone validation/execution, full raw timestamp artifacts, exact completion checks, and cancellation/cleanup retention; 34 cyclic bench tests and the combined 558-test focused suite passed | Complete broad software regression; acquire and review physical cyclic captures on the NI host |
 | 2026-11-28 | Phase 6: software validation complete | 223 new tests; 558 focused tests passed; full regression 4,902 passed / 14 skipped / 26 deselected; independent review, formatting, lint, new-interface type checks, RST parsing, and whitespace checks passed | Installed-hardware cyclic timing and encoder alignment qualification remain pending; physical acquisition gates stay closed |
+| 2026-11-28 | Phase 7: durable manifests and resume | Added a full immutable plan manifest, atomic attempt journal, exclusive ownership, settings/metadata verification, safe incomplete-sweep retries, and worker progress; 90 manifest/coordinator tests passed after Windows and symbolic-path review fixes | Final UI integration and broad software regression; pixel content is not hashed |
+| 2026-11-28 | Phase 7: Quest software readiness and buffer ownership | Added exact installed-setting reports and opt-in SDK-owned MONO16 copying with checked transfer counts, frame stamps, overwrite guards, bounded receipts, retained post-stop draining and failed-cleanup ownership; 179 camera-focused tests passed | Physical copying throughput, trigger correspondence, image quality and sustained-run qualification remain pending |
+| 2026-11-28 | Phase 7: model worker and frozen setup | Added read-only calibration import, immutable previews, separate asynchronous acquisition/cancel/status commands, conservative ownership recovery, common exposure validation, and a synthetic demonstration calibration; 42 service/model-boundary tests passed and 146 focused model/coordinator regression tests passed before final UI additions | Finish UI bridge integration and broad software regression |
+| 2026-11-28 | Phase 7: physical test decision | User explicitly postponed physical-device testing until a different computer is available. Added `docs/QUEST_SLAB_QUALIFICATION.rst` and `docs/CONTINUOUS_SLAB_ACQUISITION.rst` with current software scope and commissioning steps | Keep physical execution blocked and the overall phase-7 acceptance gate open |
+| 2026-11-28 | Phase 7: desktop integration and independent review | Added separate acquisition-selector/menu setup, worker calibration loading, frozen preview/start, received/saved progress, Quest readiness display, safe cancellation/exit, explicit idle recovery and guards against configuration shortcuts; 242 focused UI/legacy tests and 276 combined phase-specific tests passed. Cross-review fixes cover worker startup, uncertain RPC outcomes, Windows journal flushing, symbolic output paths and Tk menu handling | Physical composition and acceptance remain pending |
+| 2026-11-28 | Phase 7: broad software regression | Full suite with this checkout on `PYTHONPATH`: 5,125 passed / 14 skipped / 26 deselected, 1,064 warnings, 577.90 seconds. A final 219-test targeted run also passed after explicit type declarations and two additional manifest byte-limit tests; new-module lint/types, repository hooks and both RST guides pass | Physical composition and acceptance remain pending |
+| 2026-11-28 | Phase 7: final software verification | Final legacy camera/model, manifest, service and UI recheck: 453 passed / 4 deselected (66.15 seconds). This includes both byte-limit cases added after broad collection, for 225 new tests in phase 7. New-module type checks and changed legacy interfaces have no new type errors; unchanged legacy typing debt remains. Restored the test-generated GUI configuration rewrite | Keep the overall phase-7 checkbox open for physical ASI/NI/Quest composition and installed-device qualification |

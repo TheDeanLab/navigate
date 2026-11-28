@@ -302,7 +302,10 @@ class SweepClock(Protocol):
 class SweepSession(Protocol):
     """One reserved attempt; cleanup methods must tolerate partial preparation."""
 
-    clock: SweepClock
+    @property
+    def clock(self) -> SweepClock:
+        """Return the session clock without allowing the coordinator to replace it."""
+        ...
 
     def prepare(self) -> None:
         """Snapshot changed settings and move to the planned height/row/approach."""

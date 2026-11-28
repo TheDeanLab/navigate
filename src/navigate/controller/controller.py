@@ -307,6 +307,11 @@ class Controller:
         #: AcquireBarController: Acquire Bar Sub-Controller.
         self.acquire_bar_controller = AcquireBarController(self.view.acquire_bar, self)
 
+        from navigate.controller.slab_acquisition import SlabCommandBridge
+
+        #: SlabCommandBridge: Separate slab lifecycle; no legacy image-pipe capture.
+        self.slab_command_bridge = SlabCommandBridge(self)
+
         #: ChannelsTabController: Channels Tab Sub-Controller.
         self.channels_tab_controller = ChannelsTabController(
             self.view.settings.channels_tab, self
@@ -935,6 +940,9 @@ class Controller:
             ``True`` when the microscope or zoom is updated successfully,
             otherwise ``False``.
         """
+        slab_bridge = getattr(self, "slab_command_bridge", None)
+        if slab_bridge is not None and slab_bridge.block_legacy("change_microscope"):
+            return False
         if self.configuration_controller.change_microscope(microscope_name):
             supported_zoom = list(
                 self.configuration_controller.get_zoom_value_list(microscope_name)
@@ -1062,6 +1070,9 @@ class Controller:
         -------
         None
         """
+        slab_bridge = getattr(self, "slab_command_bridge", None)
+        if slab_bridge is not None and slab_bridge.block_legacy("load_experiment"):
+            return
         # read the new file and update info of the configuration dict
         if not in_initialize:
             update_config_dict(
@@ -1123,6 +1134,9 @@ class Controller:
             Concatenated warning message if validation fails, otherwise an empty
             string.
         """
+        slab_bridge = getattr(self, "slab_command_bridge", None)
+        if slab_bridge is not None and slab_bridge.block_legacy("save_experiment"):
+            return "Cancel the active slab before updating experiment settings."
         microscope_name = self.configuration["experiment"]["MicroscopeState"][
             "microscope_name"
         ]
@@ -1313,6 +1327,18 @@ class Controller:
             Command-dependent return value. Most commands return ``None``; some, such
             as ``"get_stage_position"``, return structured data.
         """
+
+        slab_bridge = getattr(self, "slab_command_bridge", None)
+        if slab_bridge is not None:
+            if command in slab_bridge.COMMANDS:
+                return slab_bridge.dispatch(command, *args)
+            if slab_bridge.block_legacy(command):
+                return
+        if command in ("acquire", "acquire_and_save") and (
+            getattr(self.acquire_bar_controller, "mode", None) == "continuous-slab"
+        ):
+            self.menu_controller.popup_continuous_slab()
+            return
 
         if command == "camera_advanced_settings":
             self.dispatch_camera_advanced_settings(*args)

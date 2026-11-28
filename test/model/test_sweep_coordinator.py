@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from navigate.model.slab_manifest import load_slab_manifest
 from navigate.model.sweep_contract import CoordinatorOptions, SweepCapabilities
 from navigate.model.sweep_coordinator import SweepCoordinator
 from navigate.model.sweep_writer import ScheduledSweepWriter
@@ -26,6 +27,78 @@ CLEANUP_METHODS = (
     "restore_stage",
     "restore_polling",
 )
+
+
+def test_full_manifest_and_pending_stream_exist_before_prepare_or_motion(tmp_path):
+    plan = make_slab()
+    root = tmp_path / "durable"
+    backend = SyntheticSweepBackend()
+    create = backend.create_session
+    checked = []
+
+    def checked_create(spec, ring_capacity):
+        saved = load_slab_manifest(root)
+        assert saved.plan == plan
+        assert saved.requested_context == {"camera": {"exposure_ns": 1_000_000}}
+        assert saved.confirmed_context == {"simulation": True}
+        assert saved.attempts[-1].stream == spec.stream
+        assert saved.attempts[-1].result is None
+        checked.append(True)
+        return create(spec, ring_capacity)
+
+    backend.create_session = checked_create
+    result = SweepCoordinator(backend).run_slab(
+        plan,
+        root,
+        "durable",
+        requested_context={"camera": {"exposure_ns": 1_000_000}},
+        confirmed_context={"simulation": True},
+    )
+    assert result.complete and checked == [True]
+
+
+def test_progress_reports_height_row_and_received_saved_counts_after_durable_checkpoint(
+    tmp_path,
+):
+    plan = make_slab(multi=True)
+    root = tmp_path / "progress"
+    observations = []
+    durable_completions = []
+
+    def progress(value):
+        observations.append(value)
+        if value.status == "complete":
+            saved = load_slab_manifest(root)
+            durable_completions.append(saved.attempts[-1].execution_complete)
+
+    result = SweepCoordinator(SyntheticSweepBackend()).run_slab(
+        plan, root, "progress", progress=progress
+    )
+    assert result.complete
+    completed = [value for value in observations if value.status == "complete"]
+    assert len(completed) == len(plan.sweeps)
+    assert durable_completions == [True] * len(plan.sweeps)
+    for value, sweep in zip(completed, plan.sweeps):
+        assert value.height_index == sweep.height_index
+        assert value.row_index == sweep.row_index
+        assert value.sweep_id == str(sweep.sweep_id)
+        assert value.received_frames == value.saved_frames == sweep.frame_count
+        assert value.to_dict()["total_sweeps"] == len(plan.sweeps)
+    for value in observations:
+        assert value.saved_frames <= value.received_frames <= value.expected_frames
+
+
+def test_progress_observer_failure_does_not_interrupt_cleanup_or_completion(tmp_path):
+    def disconnected(_value):
+        raise BrokenPipeError("UI disconnected")
+
+    backend = SyntheticSweepBackend()
+    result = SweepCoordinator(backend).run_slab(
+        make_slab(), tmp_path / "no-observer", "observer", progress=disconnected
+    )
+    assert result.complete
+    for name in CLEANUP_METHODS:
+        assert any(event[1] == name for event in backend.trace)
 
 
 class PreflightOnlyBackend:

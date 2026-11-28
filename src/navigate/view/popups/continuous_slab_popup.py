@@ -1,0 +1,245 @@
+# Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
+# All rights reserved. See LICENSE.md for license terms.
+
+"""Separate setup and preview surface for calibrated continuous slab acquisition."""
+
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk
+
+from navigate.view.custom_widgets.popup import PopUp
+
+
+class ContinuousSlabPopup:
+    """Build Tk controls; planning, files, and hardware belong to the model worker."""
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.popup = PopUp(
+            root,
+            name="Continuous Slab",
+            size="900x740+120+80",
+            top=False,
+            transient=False,
+        )
+        self.popup.resizable(True, True)
+        self.variables: dict[str, tk.StringVar] = {}
+        self.inputs: dict[str, ttk.Entry] = {}
+        self.buttons: dict[str, ttk.Button] = {}
+        self._choice_fields: set[str] = set()
+        frame = self.popup.get_frame()
+        frame.columnconfigure(0, weight=1)
+        frame.rowconfigure(1, weight=1)
+
+        ttk.Label(
+            frame,
+            text="Synthetic acquisition is available. "
+            "Physical slab acquisition is not qualified.",
+            wraplength=850,
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=8)
+        self.notebook = ttk.Notebook(frame)
+        self.notebook.grid(row=1, column=0, sticky="nsew", padx=12)
+        tabs = {}
+        for title in (
+            "Calibration",
+            "Volume and heights",
+            "Acquisition",
+            "Preview",
+            "Readiness",
+        ):
+            tab = ttk.Frame(self.notebook, padding=12)
+            tab.columnconfigure(1, weight=1)
+            self.notebook.add(tab, text=title)
+            tabs[title] = tab
+
+        calibration = tabs["Calibration"]
+        self._field(calibration, 0, "calibration_path", "Calibration JSON")
+        self.buttons["browse_calibration"] = ttk.Button(calibration, text="Browse…")
+        self.buttons["browse_calibration"].grid(row=0, column=2, padx=6)
+        self.buttons["load_calibration"] = ttk.Button(calibration, text="Load")
+        self.buttons["load_calibration"].grid(row=0, column=3, padx=6)
+        ttk.Label(
+            calibration,
+            text="Load measured axes and views, choose their roles, then Preview.",
+            wraplength=780,
+        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=8)
+        for row, role in enumerate(("fast", "slow", "height", "focus"), 2):
+            self._field(calibration, row, role + "_axis", role.title() + " axis", ())
+        self.calibration_summary = tk.StringVar(
+            master=frame, value="No calibration loaded."
+        )
+        ttk.Label(
+            calibration, textvariable=self.calibration_summary, wraplength=800
+        ).grid(row=6, column=0, columnspan=4, sticky="nw", pady=12)
+
+        volume = tabs["Volume and heights"]
+        left, right = ttk.Frame(volume), ttk.Frame(volume)
+        left.grid(row=0, column=0, sticky="nw", padx=(0, 18))
+        right.grid(row=0, column=1, sticky="nw")
+        ttk.Label(left, text="Specimen bounds (not motor coordinates)").grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+        for index, axis in enumerate("xyz"):
+            for offset, end in enumerate(("min", "max")):
+                self._field(
+                    left,
+                    1 + index * 2 + offset,
+                    f"{axis}_{end}",
+                    f"Specimen {axis.upper()} {end} (µm)",
+                )
+        self._field(left, 7, "slow_overlap_percent", "Slow overlap (%)")
+        self._field(left, 8, "height_overlap_percent", "Height overlap (%)")
+        self._field(
+            right, 0, "height_mode", "Physical heights", ("auto", "list", "range")
+        )
+        self._field(
+            right, 1, "height_positions_um", "Height list (µm, comma-separated)"
+        )
+        self._field(right, 2, "height_start_um", "Range start (µm)")
+        self._field(right, 3, "height_end_um", "Range end (µm)")
+        self._field(right, 4, "height_step_um", "Range step (µm)")
+        self._field(
+            right, 5, "focus_positions_um", "Focus targets (µm, comma-separated)"
+        )
+        ttk.Label(
+            right,
+            text="Auto covers the specimen volume. Heights are absolute motor targets. "
+            "Focus: blank uses calibration, one value applies to all heights, "
+            "or provide one per height.",
+            wraplength=350,
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=12)
+
+        acquisition = tabs["Acquisition"]
+        fields = (
+            ("spacing_um", "Sampling pitch (µm)", None),
+            ("spacing_mode", "Pitch coordinate", ("normal", "mechanical")),
+            ("spacing_view", "Normal-pitch reference view", ()),
+            ("frame_rate_hz", "Requested frame rate (Hz)", None),
+            ("exposure_time_ms", "Common exposure for all channels (ms)", None),
+            ("timing_mode", "Timing", ("encoder", "cyclic")),
+            ("view_ids", "Views (comma-separated; blank = all)", None),
+            ("channels", "Channels (comma-separated)", None),
+            ("direction", "Unidirectional fast travel", ("+1", "-1")),
+            ("overscan_um", "Extra travel per end (µm)", None),
+            ("padding_frames", "Padding frames per end", None),
+            ("backend", "Execution", ("synthetic", "physical")),
+            ("output_directory", "Run folder (new, or existing for resume)", None),
+            ("resume", "Run action", ("new", "resume")),
+            ("acquisition_id", "Acquisition ID (blank = automatic)", None),
+        )
+        for row, (name, label, choices) in enumerate(fields):
+            self._field(acquisition, row, name, label, choices)
+        self.buttons["browse_output"] = ttk.Button(acquisition, text="Browse…")
+        self.buttons["browse_output"].grid(row=12, column=2, padx=6)
+
+        preview = tabs["Preview"]
+        preview.rowconfigure(1, weight=1)
+        preview.columnconfigure(0, weight=1)
+        self.preview_summary = tk.StringVar(
+            master=frame, value="Preview is required before acquisition."
+        )
+        ttk.Label(preview, textvariable=self.preview_summary, wraplength=820).grid(
+            row=0, column=0, sticky="w", pady=(0, 12)
+        )
+        columns = ("height", "row", "view", "channel", "frames", "imaging", "travel")
+        self.sweeps = ttk.Treeview(preview, columns=columns, show="headings", height=12)
+        labels = (
+            "Height",
+            "Row",
+            "View",
+            "Channel",
+            "Frames",
+            "Imaging fast (µm)",
+            "Travel fast (µm)",
+        )
+        for name, label in zip(columns, labels):
+            self.sweeps.heading(name, text=label)
+            self.sweeps.column(
+                name, width=90 if name not in ("imaging", "travel") else 160
+            )
+        self.sweeps.grid(row=1, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(preview, orient="vertical", command=self.sweeps.yview)
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        self.sweeps.configure(yscrollcommand=scrollbar.set)
+        self.preview_tab = preview
+
+        readiness = tabs["Readiness"]
+        readiness.rowconfigure(0, weight=1)
+        readiness.columnconfigure(0, weight=1)
+        self.readiness_text = tk.Text(readiness, wrap="word", state="disabled")
+        self.readiness_text.grid(row=0, column=0, sticky="nsew")
+        readiness_scroll = ttk.Scrollbar(
+            readiness, orient="vertical", command=self.readiness_text.yview
+        )
+        readiness_scroll.grid(row=0, column=1, sticky="ns")
+        self.readiness_text.configure(yscrollcommand=readiness_scroll.set)
+
+        footer = ttk.Frame(frame, padding=12)
+        footer.grid(row=2, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        self.status = tk.StringVar(
+            master=frame, value="Load a calibration and preview the slab."
+        )
+        ttk.Label(footer, textvariable=self.status, wraplength=820).grid(
+            row=0, column=0, columnspan=5, sticky="w", pady=(0, 8)
+        )
+        for column, (name, label) in enumerate(
+            (
+                ("preview", "Preview"),
+                ("acquire", "Acquire slab"),
+                ("cancel", "Cancel"),
+                ("status", "Refresh status"),
+                ("close", "Close"),
+            )
+        ):
+            self.buttons[name] = ttk.Button(footer, text=label)
+            self.buttons[name].grid(row=1, column=column, padx=4, sticky="e")
+
+    def _field(
+        self,
+        frame: ttk.Frame,
+        row: int,
+        name: str,
+        label: str,
+        choices: tuple[str, ...] | None = None,
+    ) -> None:
+        """Create a labelled string entry or constrained choice."""
+        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
+        variable = tk.StringVar(master=self.popup)
+        self.variables[name] = variable
+        if choices is None:
+            widget = ttk.Entry(frame, textvariable=variable, width=26)
+        else:
+            widget = ttk.Combobox(
+                frame, textvariable=variable, values=choices, state="readonly", width=24
+            )
+            self._choice_fields.add(name)
+        widget.grid(row=row, column=1, sticky="ew", padx=(10, 0), pady=4)
+        self.inputs[name] = widget
+
+    def set_busy(self, busy: bool) -> None:
+        """Disable editable settings while a frozen acquisition is active."""
+        for name, widget in self.inputs.items():
+            widget.configure(
+                state="disabled"
+                if busy
+                else "readonly"
+                if name in self._choice_fields
+                else "normal"
+            )
+        for name in ("browse_calibration", "load_calibration", "browse_output"):
+            self.buttons[name].configure(state="disabled" if busy else "normal")
+
+    def show_sweeps(self, rows: list[tuple[object, ...]]) -> None:
+        """Replace the bounded preview table on the Tk thread."""
+        self.sweeps.delete(*self.sweeps.get_children())
+        for row in rows:
+            self.sweeps.insert("", "end", values=row)
+        self.notebook.select(self.preview_tab)
+
+    def show_readiness(self, text: str) -> None:
+        """Show checked settings and all blockers without hiding long reports."""
+        self.readiness_text.configure(state="normal")
+        self.readiness_text.delete("1.0", "end")
+        self.readiness_text.insert("1.0", text)
+        self.readiness_text.configure(state="disabled")

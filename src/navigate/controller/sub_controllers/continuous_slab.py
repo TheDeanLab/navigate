@@ -1,0 +1,640 @@
+# Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
+# All rights reserved. See LICENSE.md for license terms.
+
+"""Main-thread slab setup with frozen worker requests and stale-result rejection."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from collections.abc import Mapping
+from tkinter import filedialog
+from typing import Any
+from uuid import uuid4
+
+from navigate.tools.slab_geometry import Bounds3D, SlabRequest
+
+DEFAULT_VALUES = {
+    "calibration_path": "",
+    "fast_axis": "",
+    "slow_axis": "",
+    "height_axis": "",
+    "focus_axis": "",
+    "x_min": "0",
+    "x_max": "100",
+    "y_min": "0",
+    "y_max": "100",
+    "z_min": "0",
+    "z_max": "100",
+    "spacing_um": "1",
+    "spacing_mode": "normal",
+    "spacing_view": "",
+    "frame_rate_hz": "120",
+    "timing_mode": "encoder",
+    "view_ids": "",
+    "channels": "channel_1",
+    "slow_overlap_percent": "10",
+    "height_overlap_percent": "10",
+    "height_mode": "auto",
+    "height_positions_um": "",
+    "height_start_um": "0",
+    "height_end_um": "100",
+    "height_step_um": "50",
+    "focus_positions_um": "",
+    "direction": "+1",
+    "overscan_um": "0",
+    "padding_frames": "0",
+    "backend": "synthetic",
+    "output_directory": "",
+    "resume": "new",
+    "acquisition_id": "",
+    "exposure_time_ms": "1.0",
+}
+
+
+def _plain(value: Any) -> Any:
+    """Detach manager-backed mappings and sequences without touching Tk."""
+    if isinstance(value, Mapping) or hasattr(value, "items"):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)) or type(value).__name__ == "ListProxy":
+        return [_plain(item) for item in value]
+    return value
+
+
+def _snapshot(value: Any) -> Any:
+    """Make an independent, finite JSON snapshot for the worker boundary."""
+    return json.loads(json.dumps(_plain(value), allow_nan=False))
+
+
+class ContinuousSlabController:
+    """Manage only setup and rendering; the parent schedules model/file work.
+
+    Parameters
+    ----------
+    view : ContinuousSlabPopup
+        Main-thread Tk surface.
+    parent_controller : Controller
+        Command router and main-thread dispatcher. It forwards ``slab_status``
+        events to :meth:`handle_status` and owns acquisition lifecycle state.
+    """
+
+    def __init__(self, view: Any, parent_controller: Any) -> None:
+        self.view = view
+        self.parent_controller = parent_controller
+        self._updating = False
+        self._closed = False
+        self._busy = False
+        self._terminal_received = False
+        self._request_id: str | None = None
+        self._preview_settings: dict[str, Any] | None = None
+        self._execution_allowed = False
+        self._calibration: dict[str, Any] | None = None
+        self._calibration_path = ""
+        self._traces: list[tuple[Any, str]] = []
+        settings = _plain(
+            parent_controller.configuration["experiment"].get("ContinuousSlab", {})
+        )
+        self._populate(settings)
+        for variable in self.view.variables.values():
+            self._traces.append((variable, variable.trace_add("write", self._changed)))
+        for name, action in (
+            ("preview", self.preview),
+            ("acquire", self.acquire),
+            ("cancel", self.cancel),
+            ("status", self.refresh_status),
+            ("close", self.close_popup),
+            ("browse_calibration", self.browse_calibration),
+            ("load_calibration", self.import_calibration),
+            ("browse_output", self.browse_output),
+        ):
+            self.view.buttons[name].configure(command=action)
+        self.view.popup.protocol("WM_DELETE_WINDOW", self.close_popup)
+        self.view.popup.bind("<Escape>", lambda event: self.close_popup())
+        self._update_buttons()
+
+    def _populate(self, settings: dict[str, Any]) -> None:
+        values = dict(DEFAULT_VALUES)
+        request = settings.get("request", {})
+        bounds = request.get("bounds", {})
+        for index, axis in enumerate("xyz"):
+            for end, key in (("min", "lower"), ("max", "upper")):
+                if key in bounds:
+                    values[f"{axis}_{end}"] = str(bounds[key][index])
+        for name in (
+            "spacing_um",
+            "spacing_mode",
+            "frame_rate_hz",
+            "timing_mode",
+            "overscan_um",
+            "padding_frames",
+        ):
+            if name in request:
+                values[name] = str(request[name])
+        values["spacing_view"] = request.get("spacing_view") or ""
+        values["direction"] = "+1" if request.get("direction", 1) == 1 else "-1"
+        for name in (
+            "view_ids",
+            "channels",
+            "height_positions_um",
+            "focus_positions_um",
+        ):
+            if name in request:
+                values[name] = ", ".join(str(item) for item in request[name])
+        for role in ("slow", "height"):
+            values[role + "_overlap_percent"] = str(
+                float(request.get(role + "_overlap", 0.1)) * 100
+            )
+        for name in (
+            "calibration_path",
+            "output_directory",
+            "backend",
+            "acquisition_id",
+            "height_mode",
+            "exposure_time_ms",
+        ):
+            if settings.get(name) is not None:
+                values[name] = str(settings[name])
+        values["resume"] = "resume" if settings.get("resume", False) else "new"
+        height_range = settings.get("height_range_um")
+        if height_range:
+            for name, value in zip(
+                ("height_start_um", "height_end_um", "height_step_um"), height_range
+            ):
+                values[name] = str(value)
+        calibration = settings.get("calibration")
+        roles = settings.get("axis_roles") or (calibration or {}).get("roles", {})
+        for role in ("fast", "slow", "height", "focus"):
+            values[role + "_axis"] = roles.get(role) or ""
+        if not settings:
+            channels = (
+                self.parent_controller.configuration["experiment"]
+                .get("MicroscopeState", {})
+                .get("channels", {})
+            )
+            selected = [
+                key for key, item in channels.items() if item.get("is_selected")
+            ]
+            if selected:
+                values["channels"] = ", ".join(selected)
+        self._updating = True
+        try:
+            for name, value in values.items():
+                self.view.variables[name].set(value)
+            self._calibration = _snapshot(calibration) if calibration else None
+            self._calibration_path = values["calibration_path"]
+            self._show_calibration()
+        finally:
+            self._updating = False
+
+    def _show_calibration(self) -> None:
+        calibration = self._calibration or {}
+        axes = calibration.get("axes", ())
+        names = tuple(axis["name"] for axis in axes)
+        for role in ("fast", "slow", "height", "focus"):
+            self.view.inputs[role + "_axis"].configure(
+                values=(("",) + names if role == "focus" else names)
+            )
+        views = tuple(view["view_id"] for view in calibration.get("views", ()))
+        self.view.inputs["spacing_view"].configure(values=("",) + views)
+        if not calibration:
+            self.view.calibration_summary.set(
+                "No calibration loaded. Load measured axes and views first."
+            )
+            return
+        details = [f"Calibration: {calibration.get('calibration_id', '')}"]
+        for axis in axes:
+            details.append(
+                f"{axis['name']}: {axis.get('controller', '')}/"
+                f"{axis.get('hardware_axis', '')}; limits {axis['limits_um']} µm; "
+                f"specimen direction {axis['direction']}"
+            )
+        details.append("Views: " + ", ".join(views))
+        self.view.calibration_summary.set("\n".join(details))
+
+    def _collect_settings(self) -> dict[str, Any]:
+        values = {
+            name: variable.get().strip()
+            for name, variable in self.view.variables.items()
+        }
+
+        def number(name: str) -> float:
+            value = float(values[name])
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+            return value
+
+        def names(name: str) -> list[str]:
+            return [item.strip() for item in values[name].split(",") if item.strip()]
+
+        def numbers(name: str) -> list[float]:
+            result = [float(item) for item in names(name)]
+            if not all(math.isfinite(item) for item in result):
+                raise ValueError(f"{name} must contain finite values")
+            return result
+
+        lower = [number(axis + "_min") for axis in "xyz"]
+        upper = [number(axis + "_max") for axis in "xyz"]
+        height_mode = values["height_mode"]
+        if height_mode not in ("auto", "list", "range"):
+            raise ValueError("Choose automatic, list, or range heights")
+        request: dict[str, Any] = {
+            "bounds": {"lower": lower, "upper": upper},
+            "spacing_um": number("spacing_um"),
+            "frame_rate_hz": number("frame_rate_hz"),
+            "spacing_mode": values["spacing_mode"],
+            "spacing_view": values["spacing_view"] or None,
+            "timing_mode": values["timing_mode"],
+            "view_ids": names("view_ids"),
+            "channels": names("channels"),
+            "slow_overlap": number("slow_overlap_percent") / 100,
+            "height_overlap": number("height_overlap_percent") / 100,
+            "height_positions_um": numbers("height_positions_um")
+            if height_mode == "list"
+            else [],
+            "focus_positions_um": numbers("focus_positions_um"),
+            "direction": int(values["direction"]),
+            "overscan_um": number("overscan_um"),
+            "padding_frames": int(values["padding_frames"]),
+            "max_sweeps": 100000,
+        }
+        # Constant-size intent validation only. Planning/range expansion/file I/O
+        # remain on the model worker, including all calibrated coverage checks.
+        checked: dict[str, Any] = dict(request)
+        checked["bounds"] = Bounds3D(
+            (lower[0], lower[1], lower[2]), (upper[0], upper[1], upper[2])
+        )
+        SlabRequest(**checked)
+        roles = {
+            role: values[role + "_axis"] or None
+            for role in ("fast", "slow", "height", "focus")
+        }
+        if any(roles.values()) and not all(
+            roles[role] for role in ("fast", "slow", "height")
+        ):
+            raise ValueError("Select fast, slow, and height axes from the calibration")
+        exposure = number("exposure_time_ms")
+        if exposure <= 0:
+            raise ValueError("Common exposure must be positive")
+        return {
+            "schema_version": 1,
+            "calibration_path": values["calibration_path"],
+            "calibration": _snapshot(self._calibration) if self._calibration else None,
+            "axis_roles": roles if any(roles.values()) else None,
+            "request": request,
+            "height_mode": height_mode,
+            "height_range_um": [
+                number(name)
+                for name in ("height_start_um", "height_end_um", "height_step_um")
+            ]
+            if height_mode == "range"
+            else None,
+            "output_directory": values["output_directory"],
+            "resume": values["resume"] == "resume",
+            "backend": values["backend"],
+            "acquisition_id": values["acquisition_id"],
+            "exposure_time_ms": exposure,
+        }
+
+    def _persist(self, settings: dict[str, Any]) -> None:
+        self.parent_controller.configuration["experiment"][
+            "ContinuousSlab"
+        ] = _snapshot(settings)
+
+    def _changed(self, *_: Any) -> None:
+        if self._updating or self._closed or self._busy:
+            return
+        self._preview_settings = None
+        self._execution_allowed = False
+        self._request_id = None
+        path = self.view.variables["calibration_path"].get().strip()
+        if path != self._calibration_path:
+            self._calibration = None
+            self._calibration_path = path
+            self._updating = True
+            try:
+                for role in ("fast", "slow", "height", "focus"):
+                    self.view.variables[role + "_axis"].set("")
+                self.view.variables["view_ids"].set("")
+                self.view.variables["spacing_view"].set("")
+                self._show_calibration()
+            finally:
+                self._updating = False
+        try:
+            self._persist(self._collect_settings())
+        except (ValueError, TypeError):
+            pass  # Keep the previous valid settings while an entry is incomplete.
+        self.view.status.set("Settings changed. Preview again before acquisition.")
+        self.view.preview_summary.set(
+            "Preview is stale. Preview the current settings again."
+        )
+        self._update_buttons()
+
+    def _update_buttons(self) -> None:
+        self.view.set_busy(self._busy)
+        self.view.buttons["preview"].configure(
+            state="disabled" if self._busy else "normal"
+        )
+        can_acquire = (
+            not self._busy
+            and self._preview_settings is not None
+            and self._execution_allowed
+            and bool(self._preview_settings.get("output_directory"))
+            and self._preview_settings.get("backend") == "synthetic"
+        )
+        self.view.buttons["acquire"].configure(
+            state="normal" if can_acquire else "disabled"
+        )
+        self.view.buttons["cancel"].configure(
+            state="normal" if self._busy else "disabled"
+        )
+        self.view.buttons["status"].configure(
+            state="normal" if self._busy else "disabled"
+        )
+
+    def preview(self) -> bool:
+        """Freeze setup and ask the worker to load calibration and plan coverage."""
+        if self._busy or self._closed:
+            return False
+        try:
+            settings = self._collect_settings()
+            if not settings["calibration_path"] and not settings["calibration"]:
+                raise ValueError("Choose a calibration JSON file first")
+            token = uuid4().hex
+            settings.update(request_id=token, preview_id=token)
+            self._request_id = token
+            self._terminal_received = False
+            self._preview_settings = None
+            self._execution_allowed = False
+            self._persist(settings)
+            self.view.status.set("Preparing calibrated preview…")
+            self._update_buttons()
+            self.parent_controller.execute("slab_preview", _snapshot(settings))
+            return True
+        except (ValueError, TypeError, RuntimeError) as error:
+            self.view.status.set(str(error))
+            self._update_buttons()
+            return False
+
+    def acquire(self) -> bool:
+        """Submit the exact normalized preview snapshot, never mutable Tk state."""
+        if (
+            self._closed
+            or self._busy
+            or self._preview_settings is None
+            or not self._execution_allowed
+            or not self._preview_settings.get("output_directory")
+        ):
+            return False
+        if self._preview_settings.get("backend") != "synthetic":
+            self.view.status.set("Physical slab acquisition remains unqualified.")
+            return False
+        self._busy = True
+        self._update_buttons()
+        self.view.status.set("Starting the frozen slab plan…")
+        try:
+            self.parent_controller.execute(
+                "slab_acquire", _snapshot(self._preview_settings)
+            )
+            return True
+        except (ValueError, TypeError, RuntimeError) as error:
+            self._busy = False
+            self.view.status.set(str(error))
+            self._update_buttons()
+            return False
+
+    def cancel(self) -> None:
+        """Request cancellation; keep the active state until cleanup is reported."""
+        if self._busy:
+            self.parent_controller.execute("slab_cancel")
+            self.view.status.set("Cancellation requested. Waiting for cleanup…")
+
+    def handle_status(self, payload: dict[str, Any]) -> None:
+        """Marshal detached status data before reading or updating any Tk state."""
+        self.parent_controller._run_on_main_thread(
+            self._apply_status, _snapshot(payload)
+        )
+
+    def refresh_status(self) -> None:
+        """Query the model after a delayed response or uncertain cleanup."""
+        if self._busy:
+            self.parent_controller.execute("slab_status")
+
+    def import_calibration(self) -> bool:
+        """Read measured geometry on the worker independently of volume validity."""
+        if self._busy or self._closed:
+            return False
+        path = self.view.variables["calibration_path"].get().strip()
+        if not path:
+            self.view.status.set("Choose a calibration JSON file first.")
+            return False
+        self._request_id = uuid4().hex
+        self._preview_settings = None
+        self._execution_allowed = False
+        self._terminal_received = False
+        self.view.status.set("Loading measured calibration…")
+        self._update_buttons()
+        try:
+            self.parent_controller.execute(
+                "slab_calibration",
+                {"calibration_path": path, "request_id": self._request_id},
+            )
+        except (ValueError, TypeError, RuntimeError) as error:
+            self.view.status.set(str(error))
+            return False
+        return True
+
+    def _apply_status(self, payload: dict[str, Any]) -> None:
+        if self._closed or payload.get("request_id") != self._request_id:
+            return
+        if self._terminal_received:
+            return
+        status = payload.get("status")
+        if status == "calibration":
+            if self._busy or not isinstance(payload.get("calibration"), dict):
+                return
+            calibration: dict[str, Any] = _snapshot(payload["calibration"])
+            self._calibration = calibration
+            self._calibration_path = (
+                self.view.variables["calibration_path"].get().strip()
+            )
+            self._updating = True
+            try:
+                for role, axis in calibration["roles"].items():
+                    self.view.variables[role + "_axis"].set(axis or "")
+                views = calibration.get("views", [])
+                self.view.variables["spacing_view"].set(
+                    views[0]["view_id"] if views else ""
+                )
+                self._show_calibration()
+            finally:
+                self._updating = False
+            try:
+                self._persist(self._collect_settings())
+            except (ValueError, TypeError):
+                pass
+            self.view.status.set(
+                "Calibration loaded. Review roles and preview the slab."
+            )
+        elif status == "preview":
+            if self._busy:
+                return
+            preview = payload.get("preview", {})
+            settings = preview.get(
+                "normalized_settings", payload.get("normalized_settings")
+            )
+            if not isinstance(settings, dict):
+                self.view.status.set(
+                    "Preview did not return frozen settings. Preview again."
+                )
+                return
+            frozen: dict[str, Any] = _snapshot(settings)
+            self._preview_settings = frozen
+            self._execution_allowed = preview.get("execution_allowed") is True
+            self._populate(frozen)
+            self._persist(frozen)
+            self._render_preview(preview)
+            self.view.status.set(
+                "Preview ready. Acquisition uses this frozen plan."
+                if self._execution_allowed and settings.get("output_directory")
+                else "Choose a run folder and preview again before acquisition."
+                if self._execution_allowed
+                else "; ".join(preview.get("blockers", [])[:2]) + " See Readiness."
+                or "Physical acquisition remains unqualified."
+            )
+        elif status == "cancelling":
+            self._busy = True
+            self.view.status.set("Cancellation requested. Waiting for cleanup…")
+        elif status in ("running", "progress"):
+            self._busy = True
+            parts = [str(payload.get("message") or "Acquiring slab")]
+            for key, label in (
+                ("height_index", "height"),
+                ("row_index", "row"),
+                ("sweep_index", "sweep"),
+            ):
+                if payload.get(key) is not None:
+                    parts.append(f"{label} {payload[key] + 1}")
+            if payload.get("saved_frames") is not None:
+                parts.append(
+                    f"received {payload.get('received_frames', '?')}, "
+                    f"saved {payload['saved_frames']}/"
+                    f"{payload.get('expected_frames', '?')} frames"
+                )
+            self.view.status.set(" · ".join(parts))
+        elif status in ("complete", "failed", "cancelled"):
+            unsafe = (
+                payload.get("cleanup_safe") is False
+                or payload.get("recovery_required") is True
+            )
+            self._busy = unsafe
+            self._terminal_received = not unsafe
+            self._preview_settings = None
+            self.view.status.set(
+                str(
+                    payload.get("error")
+                    or payload.get("message")
+                    or {
+                        "complete": "Slab complete.",
+                        "failed": "Slab failed.",
+                        "cancelled": "Slab cancelled; partial results retained.",
+                    }[status]
+                )
+            )
+        self._update_buttons()
+
+    def _render_preview(self, preview: dict[str, Any]) -> None:
+        summary = preview.get("summary", preview)
+        count = summary.get("sweep_count", summary.get("total_sweeps", "?"))
+        self.view.preview_summary.set(
+            f"{count} sweeps · {summary.get('total_frames', '?')} frames · "
+            f"{summary.get('imaging_seconds', '?')} s imaging time · "
+            f"{summary.get('total_bytes', '?')} uncompressed bytes\n"
+            "Imaging time excludes returns, moves, draining, and storage. "
+            "Travel includes overscan; imaging includes padding.\n"
+            "Calibrated fast/slow/height bounds: "
+            f"{summary.get('role_bounds', 'See sweep table')}\n"
+            f"{len(preview.get('blockers', []))} execution blockers; "
+            "checked camera settings and qualification details are in Readiness."
+        )
+        readiness = [
+            "Synthetic preview: no physical hardware qualification."
+            if preview.get("simulation")
+            else "Physical acquisition remains unqualified.",
+            "",
+            "Execution blockers:",
+            *["• " + item for item in preview.get("blockers", [])],
+        ]
+        report = preview.get("quest_readiness")
+        if isinstance(report, dict):
+            readiness.extend(
+                (
+                    "",
+                    "Quest checked settings (camera timing values are seconds):",
+                    json.dumps(report, indent=2, ensure_ascii=False),
+                )
+            )
+        else:
+            readiness.append("No physical camera readback was requested or available.")
+        self.view.show_readiness("\n".join(readiness))
+        rows = []
+        for sweep in preview.get("sweeps", summary.get("sweeps", []))[:200]:
+            rows.append(
+                (
+                    sweep.get("height_index", ""),
+                    sweep.get("row_index", ""),
+                    sweep.get("view_id", sweep.get("view", "")),
+                    sweep.get("channel", ""),
+                    sweep.get("frame_count", ""),
+                    (
+                        f"{sweep.get('fast_start_um', '?')} → "
+                        f"{sweep.get('fast_end_um', '?')}"
+                    ),
+                    (
+                        f"{sweep.get('approach_um', '?')} → "
+                        f"{sweep.get('departure_um', '?')}"
+                    ),
+                )
+            )
+        self.view.show_sweeps(rows)
+
+    def browse_calibration(self) -> None:
+        """Choose a path; calibration file reading remains on the worker."""
+        path = filedialog.askopenfilename(
+            parent=self.view.popup,
+            title="Slab calibration",
+            filetypes=[("Calibration JSON", "*.json")],
+        )
+        if path:
+            self._calibration_path = ""  # Reload even when the same file was revised.
+            self.view.variables["calibration_path"].set(path)
+            self.import_calibration()
+
+    def browse_output(self) -> None:
+        """Choose a run folder; the model checks new-versus-resume semantics."""
+        resume = self.view.variables["resume"].get() == "resume"
+        path = filedialog.askdirectory(
+            parent=self.view.popup,
+            title="Existing run folder" if resume else "Parent folder for a new run",
+        )
+        if path:
+            if not resume:
+                path = os.path.join(path, "slab_" + uuid4().hex[:8])
+            self.view.variables["output_directory"].set(path)
+
+    def showup(self) -> None:
+        """Restore this setup window without replacing an active frozen plan."""
+        self.view.popup.deiconify()
+        self.view.popup.lift()
+
+    def close_popup(self) -> None:
+        """Hide active acquisitions; otherwise release traces and the popup."""
+        if self._busy:
+            self.view.popup.withdraw()
+            return
+        self._closed = True
+        for variable, trace in self._traces:
+            variable.trace_remove("write", trace)
+        self.view.popup.dismiss()
+        if getattr(self.parent_controller, "continuous_slab_controller", None) is self:
+            del self.parent_controller.continuous_slab_controller

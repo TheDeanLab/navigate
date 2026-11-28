@@ -2,7 +2,7 @@
 
 - Saved: 2026-11-27.
 - Repository baseline reviewed for this plan: `40834ba2e`.
-- Status: phases 1–3 complete on `codex/continuous-slab-planner`. Next: phase 4, sweep coordination and deterministic synthetic acquisition. Hardware qualification remains pending.
+- Status: phases 1–4 complete on `codex/continuous-slab-planner`. Next: phase 5, encoder-triggered NI execution and electrical qualification. Hardware qualification remains pending.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware assumptions: ASI stages with `ENC_INT_2`; current Hamamatsu ORCA-Quest 2 using full-chip CoaXPress normal area readout; future Prodrive Yooka 21F. Quoted DAQ components must be checked against the installed system before hardware work.
@@ -16,7 +16,7 @@ The detailed sections below define the acceptance gates. Check off a deliverable
 - [x] 1. Axis roles, calibration schema, immutable slab planner, and coverage tests.
 - [x] 2. ASI scan capability discovery and corrected command interfaces.
 - [x] 3. Frame identities, loss reporting, buffer ownership, and explicit writer indexing.
-- [ ] 4. Sweep coordinator and deterministic synthetic end-to-end acquisition.
+- [x] 4. Sweep coordinator and deterministic synthetic end-to-end acquisition.
 - [ ] 5. Encoder-triggered NI execution and electrical qualification.
 - [ ] 6. Cyclic NI execution with encoder monitoring.
 - [ ] 7. Slow-axis/height UI, persistent manifests, and validated Quest slab acquisition.
@@ -274,6 +274,50 @@ Native ASI multi-line raster scanning can follow once line boundaries and timing
 *Acceptance gate:* emulator tests verify exact commands, logical-to-physical mappings, controller differences, full travel limits, and restoration after errors.
 
 ## 5. Introduce an acquisition path that prepares and arms a complete sweep.
+
+Phase 4 progress:
+
+- [x] Define immutable execution settings, sweep specifications, observations, writer acknowledgements, and attempt/run results with explicit backend and writer contracts.
+- [x] Validate the complete frozen plan, timing support, stable camera copying, image format, and buffer budget before output creation or motion.
+- [x] Implement preparation, ordered arming, readiness checks, motion start, bounded receipt collection, final readout/write draining, reconciliation, and checkpointing.
+- [x] Traverse the planned fast sweeps, slow rows, physical heights, views, channels, and focus positions in their frozen order; isolate every retry in a new attempt directory.
+- [x] Add bounded writer workers and deterministic simulated write delays, retaining image ownership through active writes and bounded shutdown.
+- [x] Add virtual-clock stage, encoder, preloaded DAQ, and camera behavior for encoder and cyclic timing, including rolling rows, camera busy intervals, transfer loss, source overwrite, and motion faults.
+- [x] Exercise lifecycle faults, cancellation, whole-sweep retries, multi-height/row acquisition, reverse scans, and reopening explicitly indexed raw data.
+- [x] Complete final independent review, broad compatibility regression, formatting, lint, type checks, and whitespace checks.
+
+Implemented interfaces:
+
+- [sweep_contract.py](src/navigate/model/sweep_contract.py): `CoordinatorOptions`, `SweepSpec`, `SweepObservation`, `SweepAttemptResult`, `SlabRunResult`, and backend/session/clock/writer protocols.
+- [sweep_coordinator.py](src/navigate/model/sweep_coordinator.py): `SweepCoordinator.preflight()` and `run_slab()` are opt-in worker-facing entry points. The coordinator uses the phase-3 ledger and owned staging pool; the ordinary model's per-frame acquisition path is not entered.
+- [sweep_writer.py](src/navigate/model/sweep_writer.py): `ThreadedSweepWriter` performs storage writes on a dedicated worker; `ScheduledSweepWriter` supplies deterministic virtual write delay while writing real local test data.
+- [synthetic_sweep.py](src/navigate/model/synthetic_sweep.py): `VirtualClock`, `SyntheticSweepConfig`, and `SyntheticSweepBackend` model one complete sweep without sleeps or random timing. Existing synthetic device behavior remains unchanged.
+
+Phase 4 boundaries to retain during later integration:
+
+- Physical backends are explicitly rejected until their timing, endpoints, and stable camera-buffer copying are qualified. No automatic conversion from a slab sweep to an ASI `ScanProgram` is introduced: simulated encoder crossings include both endpoint planes, while physical pulse phase/count conventions remain a bench qualification requirement.
+- One planned view/channel is acquired per sweep. Slow/height/focus moves and view/channel changes occur between sweeps. Simultaneous camera groups, native raster operation, and hardware interleaving remain later work.
+- The simulator uses constant velocity with instantaneous transitions at approach/departure. It records virtual exposure/row times and simulated positions; these are neither measured hardware telemetry nor a mechanical acceleration model. Frame coordinates derived from camera transfer order retain their provisional timing-quality label.
+- Position events, accepted DAQ launches, and completed camera transfers are counted independently. Final completion requires matching counts, no sticky integrity faults, all owned images released, and a matching writer checkpoint. Final camera batches are drained until empty, even after camera completion is reported.
+- Fault cleanup inhibits outputs before stopping motion, drains already accepted images within a deadline, and independently attempts every restoration step. Camera polling failure does not prevent already owned writes from draining. Cleanup or bounded writer-close failure prevents another attempt or sweep; cancellation never retries.
+- Every attempt saves its sweep specification, raw pixels, validity mask, frame records, and execution result. `attempt_result.json` and `run_result.json` report execution/cleanup success separately from the raw-data checkpoint; a later close failure can leave complete raw data in a failed execution. Full restart/resume manifests and calibrated exports remain phases 7–8.
+- Writer submissions and image buffers are bounded. A blocked writer retains its active lease until its worker exits; those resources must not be reused after a close timeout. Simulated write delay is a reproducible fault model, not a throughput benchmark. Physical runs will need worker-backed storage and sustained-load qualification.
+- The new API is not yet registered as a GUI acquisition mode and does not alter legacy acquisition behavior. Phase 7 supplies the user-facing integration.
+
+Phase 4 validation (2026-11-28):
+
+- **181 new tests passed**: 65 contract-validation tests, 32 writer ownership/shutdown tests, 31 deterministic backend tests, and 53 coordinator/end-to-end tests.
+- **557 earlier-phase regression tests passed**, covering calibration/planning, ASI scan contracts, camera receipts, frame accounting, ownership, and indexed storage.
+- The combined acquisition tests check both timing modes, two views with different image vectors/centers, rows, heights, channels, focus settings, both scan directions, exact saved pixels/identities, readout draining, loss/busy/overrun faults, writer stalls, cancellation, and isolated retries.
+- Independent review caught and fixed bounded final-batch draining, camera-fault preservation of owned writer jobs, cleanup after clock failure, strict readiness/shutdown confirmation, and bounded retry of a failed writer close.
+- **4,385 passed, 14 skipped, 26 deselected** in the broad non-hardware/non-integration suite, with this checkout forced onto `PYTHONPATH` (568.60 seconds; 1,086 warnings). The test-generated GUI configuration rewrite was restored after verification.
+- Black, repository pre-commit hooks, current Ruff, Python 3.9-targeted type error checks on the four new production modules, and whitespace checks passed. These results establish software behavior only; physical timing, copy ownership, and sustained throughput remain unqualified.
+
+Reproduce the broad check from the repository environment:
+
+```bash
+PYTHONPATH=src uv run --no-sync python -m pytest -p no:cov -o addopts= -q -o log_cli=false -m 'not hardware and not integration'
+```
 
 The existing [model acquisition path](src/navigate/model/model.py) runs signal features, records stage position, operates the DAQ, and advances bookkeeping for each frame. A continuous sweep should bypass that path.
 
@@ -622,3 +666,6 @@ Use this table to record completed work, validation evidence, and the next actio
 | 2026-11-28 | Phase 3: camera receipts | Added opt-in synthetic receipt/copy support and checked Hamamatsu transfer metadata; unknown hardware copy ownership remains unsupported explicitly | Qualify a DCAM stable-copy or lease path before physical sweep acquisition |
 | 2026-11-28 | Phase 3: indexed writer | Added attempt-isolated raw Zarr storage, explicit destinations, frame metadata and validity masks, and checkpoint acknowledgements | Full plan manifests and calibrated export remain later phases |
 | 2026-11-28 | Phase 3: validation complete | 135 new tests passed; focused regression 818 passed; affected compatibility targets 52 passed; final broad run 4,204 passed / 14 skipped / 26 deselected; independent review, formatting, lint, new-module type checks, and whitespace checks passed | Begin phase 4: sweep coordinator and deterministic synthetic end-to-end acquisition |
+| 2026-11-28 | Phase 4: coordinator and writer ownership | Added validated sweep contracts, full-plan preflight, ordered lifecycle, bounded receipt/write draining, isolated retries, cancellation, restoration, and persistent execution outcomes | Physical adapters remain gated pending qualification |
+| 2026-11-28 | Phase 4: deterministic synthetic acquisition | Added a virtual clock and continuous stage/encoder, finite DAQ, camera/readout and writer-delay models; combined tests reopen multi-row/height/view/channel raw sweeps and retain failed attempts | Physical ASI/NI/camera activation and qualification remain later phases |
+| 2026-11-28 | Phase 4: validation complete | 181 new tests passed; 557 earlier-phase regression tests passed; final broad run 4,385 passed / 14 skipped / 26 deselected; independent review, pre-commit, current Ruff, new-module type error checks, and whitespace checks passed | Begin phase 5: encoder-triggered NI execution and electrical qualification |

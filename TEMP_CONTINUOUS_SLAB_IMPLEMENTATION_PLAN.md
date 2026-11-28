@@ -1,0 +1,527 @@
+# Continuous Slab acquisition — temporary implementation plan
+
+- Saved: 2026-11-27.
+- Repository baseline reviewed for this plan: `40834ba2e`.
+- Status: phase 1 complete on `codex/continuous-slab-planner`; later phases and hardware qualification remain pending.
+- Purpose: preserve the implementation plan from the discussion and track incremental delivery.
+- Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
+- Hardware assumptions: ASI stages with `ENC_INT_2`; current Hamamatsu ORCA-Quest 2 using full-chip CoaXPress normal area readout; future Prodrive Yooka 21F. Quoted DAQ components must be checked against the installed system before hardware work.
+
+This is a temporary working document at the repository root, outside the published Sphinx documentation. Code references describe the reviewed baseline and must be checked again when implementation begins.
+
+## Incremental delivery checklist
+
+The detailed sections below define the acceptance gates. Check off a deliverable only after its relevant software validation and, where required, hardware qualification are recorded.
+
+- [x] 1. Axis roles, calibration schema, immutable slab planner, and coverage tests.
+- [ ] 2. ASI scan capability discovery and corrected command interfaces.
+- [ ] 3. Frame identities, loss reporting, buffer ownership, and explicit writer indexing.
+- [ ] 4. Sweep coordinator and deterministic synthetic end-to-end acquisition.
+- [ ] 5. Encoder-triggered NI execution and electrical qualification.
+- [ ] 6. Cyclic NI execution with encoder monitoring.
+- [ ] 7. Slow-axis/height UI, persistent manifests, and validated Quest slab acquisition.
+- [ ] 8. Composed reconstruction and calibrated BDV/export support.
+- [ ] 9. Serpentine/native raster optimizations and multiview scheduling.
+- [ ] 10. Yooka adapter and sustained high-throughput qualification.
+
+The first usable release includes deliverables 1–8: multiple slow-axis rows at multiple physical heights, validated raw sweeps, and calibrated reconstruction. Deliverables 9–10 are subsequent optimizations and camera expansion. Interfaces and their consumers may be developed together across these reviewable changes.
+
+## Decisions to resolve during implementation
+
+- [ ] Confirm the physical fast, slow, height, and focus axis mappings and controller/card ownership.
+- [ ] Confirm whether the requested 1 µm sampling means mechanical travel or spacing normal to the detection plane.
+- [ ] Record installed DAQ hardware, routing, firmware, and supported camera timing readbacks.
+- [ ] Establish per-view calibration, usable field/depth coverage, overlap, and depth-dependent focus behavior.
+- [ ] Select channel/illumination-view groups and determine which cameras can acquire simultaneously.
+- [ ] Record measured timing margins, acceptable motion blur, spatial error, and sustained storage requirements.
+
+## Detailed implementation plan
+
+I would add a separate **Continuous Slab** acquisition mode built around complete hardware-timed sweeps. It would support both encoder-triggered frames and cyclic DAQ playback, with slow-axis tiling and physical height changes managed around those sweeps.
+
+The central design decision is to make **one fast sweep the unit of acquisition, validation, saving, and recovery**. A slab becomes a collection of sweeps with known spatial relationships.
+
+I reviewed the current Navigate implementation. This requires changes beyond the old constant-velocity plugin: the model currently advances acquisition one frame at a time, camera receipts primarily identify reusable buffer slots, and tiling assumes particular relationships between camera and stage axes.
+
+The following plan keeps the physical axes configurable. X/Y/Z below are examples, not assumptions about your hardware.
+
+| Role | Purpose | Behavior during a fast sweep |
+|---|---|---|
+| Fast axis | Moves the specimen through the imaging plane | Continuous, approximately constant velocity |
+| Slow axis | Moves to the next overlapping strip across the slab | Stationary |
+| Height axis | Moves the specimen vertically to another depth band | Stationary |
+| Focus adjustment | Compensates optical alignment or depth-dependent focus | Fixed initially; synchronized following only if explicitly supported |
+| Camera/view | Defines image-plane orientation, pixel scale, and row timing | Acquires continuously |
+
+**Physical height must be separate from Navigate’s logical “Z-stack” and focus roles.** In fact, the current ASI defaults map logical axes to differently named controller axes, so relying on axis letters would be particularly risky.
+
+## 1. Build a calibrated slab planner before changing acquisition timing.
+
+Phase 1 progress:
+
+- [x] Configurable fast/slow/height/focus roles with explicit logical-to-hardware identities and signed specimen directions.
+- [x] Immutable, versioned calibration schema with validation and JSON round-trip support.
+- [x] Pure immutable planner with mechanical/optical spacing, encoder quantization, explicit endpoints, padding, overscan, and travel-limit validation.
+- [x] Conservative oblique coverage planning for slow rows and automatic or explicit physical heights; fixed or per-height focus targets.
+- [x] Independent geometry and coverage tests, including misleading bounding-box overlap, pixel flips, nonorthogonal stage directions, and missing-height coverage.
+- [x] Final review, broad non-hardware regression tests, formatting, lint, and type validation.
+
+Implemented interfaces:
+
+- [slab_calibration.py](src/navigate/tools/slab_calibration.py): `AxisCalibration`, `AxisRoles`, `ViewCalibration`, and schema-versioned `SlabCalibration.to_dict()` / `from_dict()`.
+- [slab_geometry.py](src/navigate/tools/slab_geometry.py): `Bounds3D`, `SlabRequest`, `SamplingPlan`, `SweepPlan`, `SlabPlan`, `plan_slab()`, and an inclusive `height_positions()` range helper.
+- [Calibration tests](test/tools/test_slab_calibration.py) and [geometry/coverage tests](test/tools/test_slab_geometry.py) exercise the public interfaces without hardware or GUI dependencies.
+
+Phase 1 conventions and limits:
+
+- All physical distances are micrometers. Axis references and travel limits use absolute device coordinates; calibrated axis and pixel vectors use one common specimen coordinate system.
+- An axis direction specifies how the **sampled imaging origin in specimen coordinates** changes per positive commanded micrometer. Calibration must include the sign inversion between physical sample motion and the coordinates being sampled; copying controller axis signs alone is insufficient.
+- The planner accepts a specimen-space box, transforms it into the stage-role basis, and conservatively covers that enclosing box. It intersects the selected views' actual projected polygons and tiles a rectangle inscribed in the intersection. This can acquire extra volume or reject a plan when views lack a common projected field; it never substitutes bounding-box overlap for coverage.
+- `SlabPlan.role_origin_um` anchors role-space coverage cells in specimen coordinates. Translating every view and the requested volume together preserves physical stage targets.
+- Encoder sampling rounds the mechanical spacing down to the supported encoder divider, then reports actual normal spacing for every selected view. Cyclic sampling retains the requested spacing. A normal-spacing request involving multiple views must name its reference view.
+- First and last acquired planes are inclusive, with the far endpoint extended to the next sample when needed for coverage. `valid_frame_stop` is exclusive. Reconstruction padding is acquired outside the valid interval; overscan adds non-imaging travel outside the acquired planes. All are checked against stage limits.
+- Heights can be automatic, an explicit ordered tuple of physical stage coordinates, or an inclusive range from `height_positions()`. Explicit heights must cover the volume at the requested overlap. Focus is a separate fixed or per-height target.
+- View/channel combinations are separate sweeps, ordered by height, channel, view, then slow row. All sweeps use the requested direction; serpentine and simultaneous views remain later work.
+- The immutable plan stores one record per sweep, not per frame. Frame coordinates are calculated on demand. Time estimates include frame periods only; storage estimates include uncompressed full-image payload only.
+- Camera rate, encoder identity, speed fidelity, acceleration margins, row timing, and device routing still require later integration and hardware qualification. This phase does not register a GUI mode or initiate motion.
+
+Phase 1 validation (2026-11-27):
+
+- Final focused run: **199 passed**, including 165 new calibration/geometry tests and existing stack geometry/progress tests.
+- Broad regression run: **3,792 passed, 14 skipped, 26 deselected** using `-m "not hardware and not integration"`; physical hardware and external integrations were excluded.
+- Repository pre-commit hooks passed (end-of-file, trailing whitespace, pinned Black, pinned Ruff); current Ruff and Python 3.9-targeted basedpyright error checks also passed. `git diff --check` passed.
+- An illustrative 45-degree diSPIM configuration produced three slow rows at two physical heights (six sweeps), with 1.41 µm mechanical pitch and approximately 0.997 µm normal pitch after encoder quantization. This was a pure planning check, not a hardware measurement.
+
+Reproduce the focused checks with:
+
+```bash
+PYTHONPATH=src uv run --no-sync python -m pytest -p no:cov -o addopts= \
+    test/tools/test_slab_calibration.py test/tools/test_slab_geometry.py \
+    test/tools/test_stack_geometry.py test/tools/test_stack_progress.py
+```
+
+Reproduce the broad regression check with:
+
+```bash
+PYTHONPATH=src uv run --no-sync python -m pytest -p no:cov -o addopts= \
+    -m "not hardware and not integration"
+```
+
+Introduce a pure planning module, such as `navigate.tools.slab_geometry`, with immutable records for:
+
+| Proposed record | Contents |
+|---|---|
+| `SlabCalibration` | Stage-axis mappings, specimen coordinate system, per-view image geometry, focus calibration, calibration identifier |
+| `SlabRequest` | Requested volume, sampling, overlaps, heights, channels, views, timing mode |
+| `SweepPlan` | Height/row/segment identifiers, direction, endpoints, speed, spacing, frame count, overscan, camera schedule |
+| `SlabPlan` | Ordered sweeps, total frames, coverage, output layout, estimated duration and storage |
+
+Follow the frozen-plan approach already used by [stack_acquisition.py](src/navigate/model/stack_acquisition.py). Reuse the conventions and pure-function style of [stack_geometry.py](src/navigate/tools/stack_geometry.py), while giving the slab planner its own three-dimensional geometry.
+
+The planner should distinguish:
+
+- Mechanical travel along the fast axis.
+- Separation between successive detection planes.
+- Physical specimen height.
+- Coordinates in the reconstructed volume.
+
+For example, if the requested spacing is normal to the detection plane:
+
+\[
+\Delta s_{\mathrm{mechanical}}
+=
+\frac{\Delta z_{\mathrm{normal}}}
+{|\hat n_{\mathrm{view}}\cdot\hat b_{\mathrm{fast}}|}
+\]
+
+At a 45° angle, **1 µm normal spacing requires approximately 1.414 µm of mechanical travel**. At approximately 120 frames/s, that means approximately 170 µm/s mechanical velocity. Our earlier 120 µm/s example applies when the motion projected onto the sampled coordinate is 120 µm/s.
+
+The UI must therefore identify what “1 µm spacing” means and display both requested optical spacing and realized mechanical spacing.
+
+After encoder quantization, recompute the actual spacing, speed, frame count, and coverage. Define endpoint inclusion explicitly rather than independently rounding counts in the stage, DAQ, and writer.
+
+*Acceptance gate:* geometry tests cover arbitrary axis mappings, non-45° views, negative scan directions, encoder quantization, and consistent frame counts.
+
+## 2. Plan slow-axis coverage and vertical depth bands from the actual imaged volume.
+
+Each sweep captures a three-dimensional region: the camera’s image plane swept through the fast-axis range. Its useful footprint depends on view orientation, illumination coverage, rolling-shutter correction, and reconstruction cropping.
+
+The planner should:
+
+- Determine the useful footprint of each sweep in specimen coordinates.
+- Choose slow-axis spacing from the useful strip width and requested overlap.
+- Choose height spacing from useful depth coverage and requested vertical overlap.
+- Verify that the resulting sweeps cover the requested slab, including edges.
+- Include extra acquisition margins where reconstruction needs neighboring planes.
+
+For simple aligned geometry, the familiar calculation remains useful:
+
+\[
+\text{tile pitch}=\text{usable extent}\,(1-\text{overlap fraction})
+\]
+
+For oblique geometry, however, coverage must be checked using the transformed footprint. Overlapping axis-aligned bounding boxes alone do not guarantee that the actual imaged regions overlap.
+
+The current [tiling controller](src/navigate/controller/sub_controllers/tiling.py) assumes particular camera-to-stage axis relationships. Its table handling can be reused, but its FOV calculations should not drive this mode unchanged.
+
+Height selection should support:
+
+- An explicit list of physical stage heights.
+- Start, end, and height spacing.
+- Automatically calculated heights from requested specimen coverage and overlap.
+
+At each height, calculate the corresponding per-view origin and any required lateral repositioning. **A vertical specimen move can produce both depth and lateral displacement in an oblique view.**
+
+Keep focus compensation separate. Initially support a fixed focus value per height or a calibrated offset table. Autofocus must have a defined depth-relative target; it should not simply return to the original surface after the user deliberately moves deeper.
+
+*Acceptance gate:* simulated landmarks remain correctly positioned across neighboring rows and heights, with verified coverage after cropping.
+
+## 3. Add the user-facing acquisition mode and freeze its settings before motion.
+
+Add **Continuous Slab** to acquisition-mode selection and a dedicated configuration panel containing:
+
+| Controls | Information shown |
+|---|---|
+| Axis roles | Fast, slow, physical height, optional focus |
+| Fast range | Start/end or specimen bounds |
+| Sampling | Definition of spacing, requested value, realized value |
+| Slow coverage | Bounds, overlap, number of rows |
+| Height coverage | Explicit heights or range/overlap |
+| Timing | Encoder-triggered or cyclic |
+| Traversal | Unidirectional initially; serpentine when qualified |
+| Cameras/channels | View groups, exposure, illumination settings |
+| Preview | Coverage, travel envelope, frame count, duration, data volume |
+
+The preview should distinguish **imaged travel** from acceleration, overscan, and return travel.
+
+On Acquire, the model should resolve a stopped-stage reference, validate every planned move, and freeze the plan. Subsequent GUI edits must not change an acquisition already in progress.
+
+Show progress by height, row, sweep, received frames, and saved frames. Use the existing event-dispatch and progress patterns; keep Tk work on its main thread and avoid acquisition-time serial polling for animation.
+
+*Acceptance gate:* UI tests cover setting persistence, axis changes, invalid plans, and thread-safe progress updates.
+
+## 4. Repair and extend the ASI scan interface.
+
+The existing [ASI scan helpers](src/navigate/model/devices/APIs/asi/asi_tiger_controller.py) need qualification before they can support this mode reliably. Current gaps include card addressing, axis selection, command construction, and controller-specific behavior.
+
+Introduce an explicit scan-capability description containing:
+
+- Controller family, card address, and physical axis identifiers.
+- Which axis actually has the encoder-output modification.
+- Encoder counts per distance and supported divider/count limits.
+- Firmware modules and available synchronization outputs.
+- Supported scan patterns, state queries, and stop behavior.
+
+Then implement a controller-specific scan program:
+
+- Select the actual fast axis.
+- Set axis-specific speed and read it back.
+- Set scan boundaries and encoder subdivision.
+- Configure acceleration and overscan.
+- Start and stop the intended scan/card.
+- Preserve and restore modified settings.
+
+Keep `SCANR`, `SCANV`, and `SCAN` responsibilities explicit. `SCANV` configures slow-axis lines and overshoot; its overshoot semantics differ between Tiger and MS2000. ASI also documents special single-axis configuration for `ENC_INT_2` Z-stage scans. [ASI scan documentation](https://docs.asiimaging.com/scan_module), [command reference](https://docs.asiimaging.com/products/serial_commands).
+
+For the first implementation, let Navigate move the slow and height axes **between individual fast sweeps**. This supports separate controllers and provides a clean boundary for channel changes, data draining, and retries.
+
+Native ASI multi-line raster scanning can follow once line boundaries and timing are qualified. It is an optimization, not a prerequisite for eliminating per-plane settling.
+
+*Acceptance gate:* emulator tests verify exact commands, logical-to-physical mappings, controller differences, full travel limits, and restoration after errors.
+
+## 5. Introduce an acquisition path that prepares and arms a complete sweep.
+
+The existing [model acquisition path](src/navigate/model/model.py) runs signal features, records stage position, operates the DAQ, and advances bookkeeping for each frame. A continuous sweep should bypass that path.
+
+Add a sweep coordinator, with interfaces along these lines:
+
+- `prepare_sweep(plan)` — construct outputs and allocate resources.
+- `arm_sweep()` — arm cameras, DAQ, counters, and receiver.
+- `start_scan()` — initiate stage motion after readiness is confirmed.
+- `collect_status()` — obtain bounded batches of hardware/data events.
+- `finish_sweep()` — drain and reconcile.
+- `abort_sweep(reason)` — stop illumination and motion, preserve failure information.
+
+The execution lifecycle should be:
+
+```text
+Validate plan
+    → Move to height/row/start approach
+    → Apply channel, view, and focus settings
+    → Prepare and arm camera/DAQ/counters/receiver
+    → Confirm readiness
+    → Start stage sweep
+    → Complete planned hardware sequence
+    → Drain every selected camera
+    → Reconcile counts and finish saving
+    → Commit sweep as complete
+    → Advance to next sweep
+```
+
+No per-frame stage query, DAQ task restart, waveform upload, or Python laser toggle should be required during the sweep.
+
+A useful initial traversal order is:
+
+```text
+For each physical height:
+    For each channel / illumination-view group:
+        For each slow-axis row:
+            Acquire and validate the fast sweep
+```
+
+That reduces filter changes. The plan should retain explicit ordering so alternative schedules can be introduced later.
+
+*Acceptance gate:* mocked acquisition verifies that all receivers are ready before motion, the last camera frame is drained, and the ordinary per-frame path is never entered.
+
+## 6. Implement both hardware timing backends behind the same sweep contract.
+
+The [NI DAQ implementation](src/navigate/model/devices/daq/ni.py) currently uses software restart behavior in its external-trigger path. The new backend should have explicit hardware timing capabilities rather than simply setting `external_trigger`.
+
+| Backend | Required behavior |
+|---|---|
+| Encoder-triggered | Every accepted position event launches one preloaded finite frame waveform |
+| Cyclic | One scan-start event launches a periodic waveform for a predetermined number of complete frame cycles |
+
+For **encoder triggering**:
+
+- Use hardware retriggering.
+- Preserve a fixed internal sample clock for the waveform.
+- Include delays, illumination, scanner return, and rearm time in the minimum event interval.
+- Ensure camera triggers and analog outputs cannot silently accept different event sets.
+- Count position events and actual frame launches separately.
+
+For **cyclic playback**:
+
+- Use regenerated waveform data and a shared hardware timing reference.
+- Finish after the planned number of frames.
+- Continue recording encoder timing to check motion and establish coordinate quality.
+- Detect disagreement between the expected motion interval and the acquisition sequence.
+
+For both:
+
+- Make camera-trigger width configurable; the current 4 ms pulse is unsuitable for 1 kHz.
+- Audit onboard memory, output-channel allocation, and counter/routing resources.
+- Prefer onboard-only regeneration when the waveform fits.
+- Define laser-off output states for completion and fault paths.
+- Test the shortest actual trigger interval, not just the nominal average.
+
+Use the quoted PXIe-6612 for timing measurements where its routing permits. If the available NI routing cannot guarantee a required shared acceptance or fault-gating behavior, identify that as a hardware requirement; do not substitute software timing.
+
+*Acceptance gate:* a standalone electrical test demonstrates matching event sets, waveform fidelity, correct first/last frames, and reliable stopping under host load.
+
+## 7. Make frame identity and buffer ownership reliable before enabling long slab scans.
+
+This is essential to your “no missed frames” requirement.
+
+The current [Hamamatsu frame API](src/navigate/model/devices/APIs/hamamatsu/HamamatsuAPI.py) returns circular-buffer slots and can log an overrun while returning the most recent available frames. A reused buffer slot is not a persistent image identity.
+
+Add a receipt interface that exposes, when supported:
+
+- Absolute camera frame sequence/count.
+- Buffer slot and generation.
+- Camera or frame-grabber timestamp.
+- Explicit overrun/loss information.
+- Acquisition and sweep identifiers.
+
+Associate each image with an explicit `FrameRecord`:
+
+```text
+acquisition_id, sweep_id, attempt_id
+height_index, row_index, segment_index
+camera/view, channel, frame_ordinal
+camera_sequence, buffer_slot, buffer_generation
+timestamps and their clock/provenance
+planned coordinates, measured timing quality
+explicit destination indices
+```
+
+Validate receipts **before assigning coordinates and passing frames to the writer**. The current model saves batches before running some data-feature validation, so this ordering needs a dedicated path.
+
+The receiver and writer need bounded queues and explicit buffer ownership. A buffer must not be reused while an outstanding write still references it. Preview and MIP updates may skip frames; saved acquisition data may not.
+
+Reconcile, according to the configured schedule:
+
+- Expected position events.
+- Accepted frame launches.
+- Per-camera frame events.
+- Received unique frames.
+- Successfully written frames.
+
+Handle hardware counter rollover and clock synchronization explicitly.
+
+If a frame is missing, do not renumber subsequent frames to close the gap. Mark that sweep attempt incomplete.
+
+*Acceptance gate:* injected drops, duplicates, buffer wrapping, overwritten slots, and writer stalls are detected without silently corrupting spatial indexing.
+
+## 8. Save raw sweeps with enough metadata to reconstruct all heights and views.
+
+Extend [ImageWriter](src/navigate/model/features/image_writer.py) to accept explicit frame destinations for this mode. Its current sequential indexing is insufficient for retries, reverse scans, and independently identified height bands.
+
+Keep raw sweeps independently identifiable. For compatibility, a position ID can represent:
+
+\[
+(\text{height},\text{slow row},\text{fast segment})
+\]
+
+Preserve those structured fields separately in metadata. The within-sweep frame index is a scan coordinate; it is not automatically physical vertical height.
+
+Save:
+
+- Frozen acquisition plan and calibration identifiers.
+- Requested and confirmed camera settings.
+- Actual encoder spacing and commanded/read-back speed.
+- Motion direction, trigger delays, row timing, illumination timing.
+- Per-view spatial transforms.
+- Event counts, missing-frame status, and timing quality.
+- Valid reconstruction region and padding.
+- Sweep attempt and completion status.
+
+Write data incrementally while a sweep is running, but mark the sweep **complete only after validation and a writer checkpoint**. This avoids holding an entire sweep in memory while still distinguishing valid data from a partial attempt.
+
+Current export paths need explicit work:
+
+- [General metadata](src/navigate/model/metadata_sources/metadata.py) must receive plan-derived shapes; an unfamiliar mode currently risks being treated as a single-plane acquisition.
+- [BDV metadata](src/navigate/model/metadata_sources/bdv_metadata.py) needs calibrated per-sweep transforms, with its axis ordering handled correctly.
+- [Zarr metadata](src/navigate/model/metadata_sources/zarr_metadata.py) currently emits scale and translation. Preserve the full transform in a versioned acquisition manifest until an appropriate affine export/consumer path is implemented and verified.
+
+*Acceptance gate:* reopening saved data recovers the original frame identities, sweep placement, height offsets, and incomplete-attempt status.
+
+## 9. Implement optical deskew and rolling-shutter correction as one reconstruction.
+
+Use a coordinate model of the form:
+
+\[
+\mathbf p =
+\mathbf o_{\text{height,row,view,channel}}
++\mathbf a_u u
++\mathbf a_r r
++\mathbf b_{\text{fast}}s_k
++\mathbf v_{\text{sample}}\tau_{\text{view}}(r)
+\]
+
+The terms represent:
+
+- Sweep origin, including height and slow-axis placement.
+- Camera column and row coordinates.
+- Fast-axis position at frame \(k\).
+- Motion during the row’s acquisition-time offset.
+
+Include trigger latency and the illumination/exposure midpoint in the timing convention.
+
+For constant velocity and linear row timing, this becomes one affine transform per sweep/view/channel/direction. Preserve the Quest’s paired-row timing for an optional exact correction.
+
+Compose:
+
+- Optical geometry.
+- Rolling-shutter correction.
+- Scan-direction handling.
+- Height and row placement.
+- Per-view registration.
+
+Apply them in **one resampling operation**. Also account for image flips applied before saving; native sensor row order and saved image row order may differ.
+
+If measured motion departs materially from the affine model, use trajectory-based reconstruction or flag the sweep as unsuitable for affine correction. Never label assumed motion as measured position.
+
+Full-resolution reconstruction should run outside the acquisition timing path. An asynchronous reduced-resolution preview can show coverage and alignment during acquisition.
+
+*Acceptance gate:* synthetic landmarks reconstruct correctly across directions, views, rows, and heights; moving-bead measurements establish residual registration error and PSF broadening.
+
+## 10. Add channel/view scheduling and serpentine operation in controlled increments.
+
+A diSPIM-like orientation does not necessarily imply simultaneous dual-view acquisition, so represent views explicitly and support a single view cleanly.
+
+Initially:
+
+- Acquire one channel/illumination-view group per sweep.
+- Perform filter, exposure, and focus changes between completed sweeps.
+- Arm all cameras participating in a group together.
+- Drain and validate each camera independently before advancing.
+
+Later, hardware-interleaved channels or alternating views can reduce overhead. However, successive exposures occur at different specimen positions during continuous motion. Their metadata must retain those offsets; they must not be assigned the same nominal plane without correction.
+
+Start with unidirectional sweeps and a dark return. Add serpentine acquisition after qualifying:
+
+- Reverse-direction encoder behavior and endpoint inclusion.
+- Mechanical take-up and constant-velocity margins.
+- Reverse-direction rolling shear.
+- Explicit frame-to-position indexing.
+- Alignment between forward and reverse strips.
+
+Keep native ASI multi-line scanning as a subsequent optimization. It requires reliable line identification and enough buffering to handle hardware-controlled turnarounds.
+
+*Acceptance gate:* overlapping forward/reverse acquisitions and multiview data register within the chosen tolerance.
+
+## 11. Define interruption, retry, and restart behavior.
+
+Separate normal completion, user cancellation, and acquisition faults.
+
+For normal completion, let the last intended exposure and readout finish. For a fault, inhibit illumination and new exposures promptly, stop motion safely, and preserve whatever valid data can still be drained.
+
+Examples requiring an incomplete sweep include:
+
+- Camera or DAQ rejected an event.
+- Camera buffer overflow.
+- Missing scan-start signal.
+- Stage motion inconsistent with the acquisition plan.
+- Writer backlog exceeding available buffer capacity.
+- Failure to receive the expected final frames.
+
+Retry the **whole affected sweep** with a new attempt identifier. Do not silently overwrite the original attempt.
+
+A resumable manifest should identify completed sweeps and their calibration/settings. On restart, validate the current setup and reacquire incomplete sweeps from their planned beginnings.
+
+Cleanup must attempt every relevant device even if one operation fails, and restore the settings changed by this mode: speeds, scan settings, camera trigger configuration, DAQ state, and polling state.
+
+*Acceptance gate:* cancellation and faults injected at every lifecycle state leave the system recoverable and the saved dataset unambiguous.
+
+## 12. Qualify the implementation in stages, including the future camera.
+
+Expand SyntheticDAQ, SyntheticStage, and SyntheticCamera into a deterministic sweep simulator. Use a virtual clock to model continuous trajectories, encoder crossings, rolling rows, camera busy intervals, frame loss, and delayed saving. The current sleep-based synthetic behavior is insufficient for these tests.
+
+The qualification sequence should be:
+
+| Stage | What it establishes |
+|---|---|
+| Pure geometry tests | Correct coordinates, overlap, height placement, endpoint conventions |
+| Synthetic integration | Correct lifecycle, identities, retries, metadata, reconstruction |
+| Mock device tests | Correct ASI commands and NI task configuration |
+| Electrical bench test | Actual trigger acceptance, waveform timing, first/last-frame behavior |
+| Single Quest sweep | Full-frame acquisition at a validated rate and exposure |
+| Bead volume | Spatial accuracy and blur against a stationary reference |
+| Multi-row, multi-height specimen | Coverage, stitching, depth placement, and focus behavior |
+| Sustained slab acquisition | No frame loss or buffer overwrite over representative run duration |
+| Yooka qualification | Camera adapter, timing, data transport, and storage at its selected bit depth |
+
+For the Quest, use the existing confirmed timing readbacks to determine the allowable rate. An 800 µs exposure is a reasonable commissioning candidate, with signal quality deciding the final value.
+
+For the Yooka, define the common timing and frame-receipt interfaces now, but treat its driver and sustained acquisition qualification as separate work. I did not find a Yooka/Prodrive adapter in the current camera directories. Handling 1 kHz trigger signals does not establish that the image pipeline can sustain approximately 21 GB/s.
+
+Run targeted tests first, format changed Python with Black, run relevant lint/type checks, then the broadest practical non-hardware suite with `PYTHONPATH=src`. Hardware qualification remains separately reported.
+
+I would split delivery into these reviewable changes:
+
+| Change | Deliverable |
+|---|---|
+| 1 | Axis roles, calibration schema, immutable slab planner, coverage tests |
+| 2 | ASI scan capability discovery and corrected command interfaces |
+| 3 | Frame identities, loss reporting, buffer ownership, explicit writer indexing |
+| 4 | Sweep coordinator and deterministic synthetic end-to-end acquisition |
+| 5 | Encoder-triggered NI execution and electrical qualification |
+| 6 | Cyclic NI execution with encoder monitoring |
+| 7 | Slow-axis/height UI, persistent manifests, validated Quest slab acquisition |
+| 8 | Composed reconstruction and calibrated BDV/export support |
+| 9 | Serpentine/native raster optimizations and multiview scheduling |
+| 10 | Yooka adapter and sustained high-throughput qualification |
+
+The first usable release should already acquire **multiple slow-axis rows at multiple physical heights**, save validated raw sweeps, and provide calibrated reconstruction. Serpentine scanning, native multi-line rastering, and high-speed channel interleaving can then improve throughput without changing the underlying acquisition and coordinate model.
+
+## Implementation log
+
+Use this table to record completed work, validation evidence, and the next action. Preserve hardware qualification separately from synthetic or mocked results.
+
+| Date | Deliverable / decision | Change or evidence | Remaining work |
+|---|---|---|---|
+| 2026-11-27 | Plan saved | Discussion preserved; no implementation completed | Begin axis roles, calibration schema, and pure slab planner |
+| 2026-11-27 | Phase 1: schema | Added immutable axis/view records, configurable roles, schema version 1, JSON round-trip validation, and physical-axis alias checks | Integration with installed-device discovery remains phase 2 |
+| 2026-11-27 | Phase 1: planner | Added frozen sampling/sweep/slab records, calibrated polygon coverage, rows/heights/focus planning, explicit endpoints, and full travel-limit checks | Hardware-backed sweep preparation remains later work |
+| 2026-11-27 | Phase 1: validation complete | 199 focused tests passed; broad run 3,792 passed / 14 skipped / 26 deselected; pre-commit, Ruff, type error checks, and whitespace validation passed | Begin phase 2: ASI capability discovery and command interfaces |

@@ -169,7 +169,8 @@ class MCLStage(StageBase, IntegratedDevice):
         abs_pos : float
             Absolute position value
         wait_until_done : bool
-            Block until stage has moved to its new spot.
+            Poll the mapped device axis up to ten times, waiting 10 ms between
+            unsuccessful readbacks, until it is within 0.01 micrometers of target.
 
         Returns
         -------
@@ -186,13 +187,14 @@ class MCLStage(StageBase, IntegratedDevice):
         )
 
         if wait_until_done:
-            stage_pos, n_tries, i = -1e50, 10, 0
-            while (abs(stage_pos - abs_pos) < 0.01) and (i < n_tries):
-                stage_pos = self.mcl_controller.MCL_SingleReadN(axis, self.handle)
-                i += 1
+            for _ in range(10):
+                stage_pos = self.mcl_controller.MCL_SingleReadN(
+                    self.axes_mapping[axis], self.handle
+                )
+                if abs(stage_pos - axis_abs) <= 0.01:
+                    return True
                 time.sleep(0.01)
-            if abs(stage_pos - abs_pos) > 0.01:
-                return False
+            return False
         return True
 
     def move_absolute(

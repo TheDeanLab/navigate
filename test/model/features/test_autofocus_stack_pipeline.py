@@ -248,3 +248,137 @@ def test_failed_fitted_move_releases_workers_without_starting_stack(
     assert any(
         event == "warning" and "could not move" in text for event, text in received
     )
+
+
+def inline_model(monkeypatch: pytest.MonkeyPatch, scan_range: float) -> tuple:
+    """Use the production inline camera-data path with realistic frame batching."""
+    model, state, stage, events = worker_model(monkeypatch)
+    state["channels"]["channel_2"]["defocus"] = 3.0
+    model.configuration["experiment"]["AutoFocusParameters"]["scope"]["stage"]["f"][
+        "coarse_range"
+    ] = scan_range
+    model.is_data_thread_on = False
+    model.grab_image = MethodType(Model.grab_image, model)
+    model.active_microscope.daq.wait_acquisition_done = Mock()
+    get_one = model.active_microscope.camera.get_new_frame
+
+    def get_batch() -> list[int]:
+        frames = []
+        while True:
+            available = get_one()
+            if not available:
+                return frames
+            frames.extend(available)
+
+    model.active_microscope.camera.get_new_frame = get_batch
+    return model, state, stage, events
+
+
+def run_inline(model) -> None:
+    """Bound the lone worker so an autofocus self-wait produces a test failure."""
+    failures = []
+
+    def run() -> None:
+        try:
+            model.run_acquisition()
+        except BaseException as error:
+            failures.append(error)
+
+    worker = threading.Thread(target=run, daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout=5)
+        assert (
+            not worker.is_alive()
+        ), "Inline autofocus waited for its own pending frame"
+        assert not failures, failures
+    finally:
+        model.stop_acquisition = True
+        worker.join(timeout=1)
+
+
+@pytest.mark.parametrize(
+    "scan_range,scan_frames,fine",
+    [(5.0, 6, False), (6.0, 7, False), (5.0, 9, True), (6.0, 10, True)],
+    ids=["even-coarse", "odd-coarse", "even-coarse-fine", "odd-coarse-fine"],
+)
+def test_inline_autofocus_processes_final_frames_before_following_stack(
+    monkeypatch: pytest.MonkeyPatch, scan_range: float, scan_frames: int, fine: bool
+) -> None:
+    """Both scan parities complete analysis without a separate camera-data worker."""
+    model, _, stage, events = inline_model(monkeypatch, scan_range)
+    settings = model.configuration["experiment"]["AutoFocusParameters"]["scope"][
+        "stage"
+    ]["f"]
+    settings["spline_fit"] = True
+    settings["fine_selected"] = fine
+    monkeypatch.setattr(Autofocus, "spline_autofocus", lambda self: ([], 100.25, 1.0))
+    model.signal_container, model.data_container = load_features(
+        model,
+        [
+            {"name": Autofocus, "args": ("stage", "f", "channel_1")},
+            {"name": ZStackAcquisition, "args": (True,)},
+        ],
+    )
+    run_inline(model)
+    camera = [event for event in events if event[0] == "camera"]
+    assert len(camera) == scan_frames + 1 + 8
+    stack = [event for event in camera if event[1] == "ZStackAcquisition"]
+    assert [(event[3], event[4]) for event in stack] == [
+        (1, 99.25),
+        (2, 102.25),
+        (1, 100.25),
+        (2, 103.25),
+        (1, 101.25),
+        (2, 104.25),
+        (1, 102.25),
+        (2, 105.25),
+    ]
+    assert stage.actual_positions["f"] == 100.25
+    assert model.active_microscope.autofocus_stage_reference == AutofocusStageReference(
+        "scope", "f", "channel_1", 100.25
+    )
+
+
+@pytest.mark.parametrize("cancel", [False, True], ids=["camera-timeout", "user-stop"])
+def test_inline_autofocus_timeout_or_stop_releases_pending_analysis(
+    monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    """A missing final frame or stop must release the lone worker without a handoff."""
+    model, _, _, events = inline_model(monkeypatch, 5.0)
+    model.camera_wait_iterations = 1
+    get_frames = model.active_microscope.camera.get_new_frame
+
+    def final_frame() -> list[int]:
+        # Six scan images succeeded. The seventh image is the final focus image
+        # on which completion analysis depends.
+        if len([event for event in events if event[0] == "camera"]) >= 7:
+            if cancel:
+                model.stop_acquisition = True
+            return []
+        return get_frames()
+
+    model.active_microscope.camera.get_new_frame = final_frame
+    model.signal_container, model.data_container = load_features(
+        model,
+        [
+            {"name": Autofocus, "args": ("stage", "f", "channel_1")},
+            {"name": ZStackAcquisition, "args": (True,)},
+        ],
+    )
+    run_inline(model)
+    assert model.stop_acquisition
+    assert not any(
+        event[0] == "camera" and event[1] == "ZStackAcquisition" for event in events
+    )
+    assert model.active_microscope.autofocus_stage_reference is None
+    received = []
+    while not model.event_queue.empty():
+        received.append(model.event_queue.get_nowait())
+    assert not any(event == "autofocus_complete" for event, _ in received)
+    if not cancel:
+        assert any(
+            event == "warning" and "time out" in text for event, text in received
+        )
+    else:
+        assert not any(event == "warning" for event, _ in received)

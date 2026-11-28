@@ -728,11 +728,29 @@ class Autofocus(FeatureBase):
             Calculated focus position, or ``None`` after a stop request.
         """
         while not self.model.stop_acquisition:
+            self._process_inline_frames()
+            if self.model.stop_acquisition:
+                return None
             try:
                 return self.autofocus_pos_queue.get(timeout=0.1)
             except Empty:
                 pass
         return None
+
+    def _process_inline_frames(self) -> None:
+        """Process pending camera frames when this acquisition has no data worker.
+
+        Inline acquisitions leave the newest triggered frame pending until the
+        following signal iteration. Autofocus must consume that frame before
+        waiting for analysis that only this worker can perform.
+        """
+        if (
+            not getattr(self.model, "is_data_thread_on", True)
+            and getattr(self.model, "available_image_count", 0) > 0
+        ):
+            self.model.grab_image(
+                getattr(getattr(self.model, "image_writer", None), "save_image", None)
+            )
 
     def in_func_signal(self):
         """Run the autofocus routine."""
@@ -819,9 +837,11 @@ class Autofocus(FeatureBase):
         """Wait cooperatively for analysis, then complete the stage handoff."""
         if self._result_published:
             return True
-        while not self._result_ready.wait(timeout=0.1):
+        while not self._result_ready.is_set():
+            self._process_inline_frames()
             if self.model.stop_acquisition:
                 return True
+            self._result_ready.wait(timeout=0.1)
         if self.model.stop_acquisition:
             return True
         if not self._result_accepted:

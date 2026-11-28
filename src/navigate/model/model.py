@@ -2088,6 +2088,8 @@ class Model:
             self.logger.info(f"Running data process, getting frames {frame_ids}")
             # if there is at least one frame available
             if not frame_ids:
+                if self.stop_acquisition:
+                    break
                 self.logger.debug(
                     f"Frame not received. Waiting {wait_num}"
                     f"/{self.camera_wait_iterations} iterations"
@@ -2102,6 +2104,8 @@ class Model:
 
                     self.logger.debug(error_statement)
                     print(error_statement)
+                    self.stop_acquisition = True
+                    self.event_queue.put(("warning", error_statement))
                     break
                 continue
 

@@ -7,6 +7,7 @@ from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from navigate.tools.stack_geometry import StackGeometry, StackReference
+from navigate.model.autofocus_reference import resolve_autofocus_focus
 
 if TYPE_CHECKING:
     from navigate.model.model import Model
@@ -85,6 +86,13 @@ def freeze_relative_stack(model: Model) -> RelativeStackPlan:
         raise ValueError("Cannot read the relative stack reference position") from error
     if not all(isfinite(v) for v in (reference.z, reference.focus)):
         raise ValueError("Relative stack reference positions must be finite")
+    if not state["is_multiposition"]:
+        reference = StackReference(
+            reference.z,
+            resolve_autofocus_focus(
+                microscope, f_axis, reference.focus, state["channels"]
+            ),
+        )
     try:
         if not all(
             isfinite(float(current[f"{axis}_pos"])) for axis in microscope.stages

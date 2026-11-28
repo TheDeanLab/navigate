@@ -32,7 +32,59 @@
 
 import pytest
 import random
+from typing import Optional
 from unittest.mock import MagicMock
+
+
+@pytest.mark.parametrize("method", ["prepare_channel", "prepare_next_channel"])
+@pytest.mark.parametrize("reference", [None, 100.0])
+def test_stack_channel_preparation_skips_only_automatic_focus(
+    method: str, reference: Optional[float]
+) -> None:
+    """Stack ownership retains channel hardware setup without deriving focus."""
+    from test.model.features.test_stack_channel_focus import make_acquisition
+
+    model, _, stage, events = make_acquisition()
+    microscope = model.active_microscope
+    microscope.current_channel = 1
+    microscope.zero_defocus_focus = reference
+    initial = dict(stage.actual_positions)
+
+    if method == "prepare_channel":
+        microscope.prepare_channel("channel_2", apply_defocus=False)
+    else:
+        microscope.prepare_next_channel(apply_defocus=False)
+
+    assert microscope.current_channel == 2
+    assert microscope.zero_defocus_focus == reference
+    assert microscope.acquisition_focus_restore_position is None
+    assert stage.actual_positions == initial
+    assert stage.read_count == 0
+    assert not any(event[0] == "move" for event in events)
+    microscope.camera.set_exposure_time.assert_called_once_with(0.012)
+    microscope.filter_wheel["filter_wheel_0"].set_filter.assert_called_once_with(2)
+    microscope.laser["488"].set_power.assert_called_once_with(12)
+    microscope.daq.stop_acquisition.assert_called_once_with()
+    microscope.daq.prepare_acquisition.assert_called_once_with("channel_2")
+
+
+@pytest.mark.parametrize("method", ["prepare_channel", "prepare_next_channel"])
+def test_channel_preparation_default_still_applies_calibrated_offsets(
+    method: str,
+) -> None:
+    """Autofocus and live callers keep automatic defocus without opting in."""
+    from test.model.features.test_stack_channel_focus import make_acquisition
+
+    model, _, stage, _ = make_acquisition(offsets=(3.0, -1.5))
+    microscope = model.active_microscope
+    initial_focus = stage.actual_positions["f"]
+    microscope.prepare_channel("channel_1")
+    if method == "prepare_channel":
+        microscope.prepare_channel("channel_2")
+    else:
+        microscope.prepare_next_channel()
+    assert microscope.zero_defocus_focus == initial_focus - 3.0
+    assert stage.actual_positions["f"] == initial_focus - 4.5
 
 
 @pytest.fixture(scope="module")

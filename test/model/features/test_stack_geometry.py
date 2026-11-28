@@ -163,6 +163,13 @@ def test_generic_trajectory_matches_legacy(
         }
     )
     assert stack_moves == expected_moves
+    focus_only_moves = [target for target, _ in moves if set(target) == {f_key}]
+    assert focus_only_moves == (
+        [{f_key: f} for _, c, _, _, f in expected if c != 0]
+        if cycling == "per_z"
+        else []
+    )
+    assert all(wait for target, wait in moves[:-1] if f_key in target)
     model.get_stage_position.assert_called_once_with()
     assert model.mark_saving_flags.call_count == len(expected)
 

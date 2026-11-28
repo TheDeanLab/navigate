@@ -39,16 +39,25 @@ class AutofocusCalibrationController:
             self._notify_reference()
 
             channels = self._channels
-            reference_defocus = channels[payload["channel"]]["defocus"]
-            for channel_key in channels.keys():
-                self.write_channel_defocus(
-                    channel_key,
-                    channels[channel_key]["defocus"] - reference_defocus,
-                )
+            if payload.get("calibration_applied", False):
+                for channel_key in channels.keys():
+                    self._notify_channel_defocus(channel_key)
+            else:
+                reference_defocus = channels[payload["channel"]]["defocus"]
+                for channel_key in channels.keys():
+                    self.write_channel_defocus(
+                        channel_key,
+                        channels[channel_key]["defocus"] - reference_defocus,
+                    )
             self._refresh_open_popup()
             return
 
         if action == "populate_defocus":
+            if payload.get("calibration_applied", False):
+                self._notify_channel_defocus(payload["channel"])
+                self._notify_reference()
+                self._refresh_open_popup()
+                return
             if self.reference is None:
                 messagebox.showwarning(
                     title="Navigate",
@@ -68,9 +77,9 @@ class AutofocusCalibrationController:
     @property
     def _channels(self) -> dict:
         """Return configured acquisition channels."""
-        return self.parent_controller.configuration["experiment"][
-            "MicroscopeState"
-        ]["channels"]
+        return self.parent_controller.configuration["experiment"]["MicroscopeState"][
+            "channels"
+        ]
 
     def _persist_reference(self, payload: dict) -> None:
         """Persist reference metadata when the originating settings are known."""
@@ -94,11 +103,15 @@ class AutofocusCalibrationController:
     def write_channel_defocus(self, channel_key: str, defocus: float) -> None:
         """Write one defocus value and notify the channels controller."""
         self._channels[channel_key]["defocus"] = defocus
+        self._notify_channel_defocus(channel_key)
+
+    def _notify_channel_defocus(self, channel_key: str) -> None:
+        """Refresh the GUI from current settings without replaying calibration."""
         handler = getattr(self.parent_controller, "event_listeners", {}).get(
             "channel_defocus"
         )
         if handler is not None:
-            handler((channel_key, defocus))
+            handler((channel_key, self._channels[channel_key]["defocus"]))
 
     def _notify_reference(self) -> None:
         """Notify the channels controller of the active reference, if any."""
@@ -112,8 +125,6 @@ class AutofocusCalibrationController:
 
     def _refresh_open_popup(self) -> None:
         """Refresh reference text only while a live popup exists."""
-        popup_controller = getattr(
-            self.parent_controller, "af_popup_controller", None
-        )
+        popup_controller = getattr(self.parent_controller, "af_popup_controller", None)
         if popup_controller is not None:
             popup_controller._update_reference_status()

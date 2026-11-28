@@ -230,6 +230,8 @@ class Model:
         self.is_acquiring = False
         #: Optional[RelativeStackPlan]: References frozen for a relative acquisition.
         self._relative_stack_plan: RelativeStackPlan | None = None
+        #: Optional[threading.Event]: Final autofocus motion completed by its worker.
+        self._autofocus_finalization_event: Optional[threading.Event] = None
 
         #: float: Current focus position.
         self.f_position = None
@@ -1105,10 +1107,16 @@ class Model:
             Active microscope.
         """
 
+        former_microscope = self.active_microscope
         self.active_microscope_name = self.configuration["experiment"][
             "MicroscopeState"
         ]["microscope_name"]
         self.active_microscope = self.microscopes[self.active_microscope_name]
+        if former_microscope is not self.active_microscope:
+            for microscope in (former_microscope, self.active_microscope):
+                if microscope is not None:
+                    microscope.autofocus_stage_reference = None
+                    microscope._autofocus_calibration_reference = None
         return self.active_microscope
 
     def get_offset_variance_maps(self) -> Tuple[np.ndarray, np.ndarray]:
@@ -1724,6 +1732,7 @@ class Model:
                     )
                     self.event_queue.put(("warning", error_statement))
                     self.logger.debug(error_statement)
+                    self.stop_acquisition = True
                     break
                 continue
 
@@ -1780,6 +1789,11 @@ class Model:
             self.show_img_pipe.send(frame_ids[-1])
 
             if count_frame and acquired_frame_num >= num_of_frames:
+                finalization = getattr(self, "_autofocus_finalization_event", None)
+                if isinstance(finalization, threading.Event):
+                    while not finalization.wait(timeout=0.1):
+                        if self.stop_acquisition:
+                            break
                 self.logger.info("Loop stop condition met.")
                 self.stop_acquisition = True
 
@@ -1917,6 +1931,7 @@ class Model:
         relative_prepared = False
         if turn_off_flags:
             self._relative_stack_plan = None
+            self._autofocus_finalization_event = None
             state = (
                 self.configuration["experiment"]["MicroscopeState"]
                 if self.configuration is not None
@@ -2516,6 +2531,8 @@ class Model:
     ) -> bool:
         """Apply microscope and stage changes with cooperative cancellation."""
         self.active_microscope.central_focus = None
+        self.active_microscope.autofocus_stage_reference = None
+        self.active_microscope._autofocus_calibration_reference = None
 
         former_microscope = (
             task.former_microscope_name

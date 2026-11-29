@@ -1141,16 +1141,14 @@ class Model:
             def active_changed(active: bool) -> None:
                 self.is_acquiring = active
 
-            def quest_readiness(period_ns: int, exposure_ns: int) -> dict[str, Any]:
+            def camera_readiness(period_ns: int, exposure_ns: int) -> dict[str, Any]:
                 camera = getattr(self.active_microscope, "camera", None)
                 read = getattr(camera, "get_slab_readiness", None)
                 if read is None:
                     return {
                         "software_ready": False,
                         "physical_ready": False,
-                        "blockers": [
-                            "Active camera does not provide Quest slab readbacks"
-                        ],
+                        "blockers": ["Active camera does not provide slab readbacks"],
                     }
                 return read(
                     frame_period_ns=period_ns, exposure_time_ns=exposure_ns
@@ -1159,7 +1157,7 @@ class Model:
             service = SlabAcquisitionService(
                 emit=emit,
                 active_changed=active_changed,
-                quest_readiness=quest_readiness,
+                camera_readiness=camera_readiness,
             )
             self._slab_service = service
         if command in ("slab_preview", "slab_acquire", "slab_calibration"):

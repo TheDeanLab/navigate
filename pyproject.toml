@@ -47,6 +47,10 @@ dependencies = [
 navigate = "navigate.main:main"
 
 [project.optional-dependencies]
+prodrive = [
+    "harvesters==1.4.3"
+    ]
+
 photometrics = [
     "PyVCAM==2.3.2"
     ]

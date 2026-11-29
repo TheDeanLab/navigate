@@ -623,12 +623,15 @@ class ContinuousSlabController:
                     ),
                 )
             )
-        report = preview.get("quest_readiness")
+        report = preview.get("camera_readiness", preview.get("quest_readiness"))
         if isinstance(report, dict):
             readiness.extend(
                 (
                     "",
-                    "Quest checked settings (camera timing values are seconds):",
+                    (
+                        "Camera checked settings "
+                        "(timing units are recorded by the adapter):"
+                    ),
                     json.dumps(report, indent=2, ensure_ascii=False),
                 )
             )

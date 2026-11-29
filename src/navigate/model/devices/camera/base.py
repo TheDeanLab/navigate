@@ -69,6 +69,9 @@ class CameraBase(ABC):
     #: bool: Whether acquisition must confirm exposure timing before planning.
     requires_exposure_confirmation = False
 
+    #: bool: Whether capture must use one exposure configured before camera start.
+    requires_idle_exposure = False
+
     configuration_schema = {
         "flip_x": SettingSpec(
             bool,

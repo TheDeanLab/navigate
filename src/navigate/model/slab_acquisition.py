@@ -201,8 +201,10 @@ class SlabAcquisitionService:
         Nonblocking event-queue publisher. Observer failures never abort saving.
     active_changed : callable, optional
         Updates model acquisition ownership, including unresolved cleanup.
+    camera_readiness : callable, optional
+        Idle camera report taking frame period and exposure in ns.
     quest_readiness : callable, optional
-        Idle, read-only camera report taking frame period and exposure in ns.
+        Backward-compatible alias for the camera readiness provider.
     backend_factory : callable, optional
         Constructs a fresh deterministic backend; injectable for fault tests.
     """
@@ -213,13 +215,16 @@ class SlabAcquisitionService:
         emit: Callable[[dict[str, Any]], None] | None = None,
         active_changed: Callable[[bool], None] | None = None,
         quest_readiness: Callable[[int, int], dict[str, Any]] | None = None,
+        camera_readiness: Callable[[int, int], dict[str, Any]] | None = None,
         backend_factory: Callable[
             [SyntheticSweepConfig], SyntheticSweepBackend
         ] = SyntheticSweepBackend,
     ) -> None:
         self._emit = emit
         self._active_changed = active_changed
-        self._quest_readiness = quest_readiness
+        if quest_readiness is not None and camera_readiness is not None:
+            raise ValueError("Provide only one camera readiness provider")
+        self._camera_readiness = camera_readiness or quest_readiness
         self._backend_factory = backend_factory
         self._lock = threading.RLock()
         self._cancel = threading.Event()
@@ -320,17 +325,33 @@ class SlabAcquisitionService:
                 del backend
             else:
                 blockers.append(
-                    "Physical ASI/NI/Quest slab execution requires electrical, buffer, "
-                    "spatial and sustained-acquisition qualification on the instrument"
+                    "Physical ASI/NI/camera slab execution requires electrical, "
+                    "buffer, spatial and sustained-acquisition qualification "
+                    "on the instrument"
                 )
-                if self._quest_readiness is not None:
-                    readiness = self._quest_readiness(
-                        round(1e9 / plan.sampling.frame_rate_hz),
-                        round(normalized["exposure_time_ms"] * 1e6),
-                    )
+                if self._camera_readiness is not None:
+                    try:
+                        readiness = self._camera_readiness(
+                            round(1e9 / plan.sampling.frame_rate_hz),
+                            round(normalized["exposure_time_ms"] * 1e6),
+                        )
+                    except Exception as error:
+                        if getattr(error, "recovery_required", False) is True:
+                            self._recovery_required = True
+                            self._payload(
+                                "preview",
+                                "failed",
+                                request_id=normalized["request_id"],
+                                error=str(error),
+                                cleanup_safe=False,
+                                recovery_required=True,
+                            )
+                            if self._active_changed is not None:
+                                self._active_changed(True)
+                        raise
                     blockers.extend(readiness.get("blockers", []))
                 else:
-                    blockers.append("No active Quest camera readback provider")
+                    blockers.append("No active camera readback provider")
             self._settings = normalized
             self._plan = plan
             preview = _summary(plan)
@@ -338,6 +359,8 @@ class SlabAcquisitionService:
                 normalized_settings=_snapshot(normalized),
                 execution_allowed=not blockers,
                 blockers=blockers,
+                camera_readiness=readiness,
+                # Preserve the phase-7 preview field for older consumers.
                 quest_readiness=readiness,
                 simulation=normalized["backend"] == "synthetic",
             )

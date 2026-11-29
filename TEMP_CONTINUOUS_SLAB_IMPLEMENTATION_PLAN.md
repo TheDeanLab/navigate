@@ -2,9 +2,9 @@
 
 - Saved: 2026-11-27.
 - Repository baseline reviewed for this plan: `40834ba2e`.
-- Status: phases 1–4 complete on `codex/continuous-slab-planner`; phase 5 encoder-triggered NI software and phase 6 cyclic NI execution/encoder monitoring software are complete. Phase 7 UI, persistent manifests, synthetic desktop integration and Quest readiness/copy support are implemented and software-validated. Phase 8 composed geometry, bounded reconstruction, checked source reading and calibrated BDV/Zarr export software are complete. Phase 9 serpentine/grouped scheduling, synthetic acquisition, atomic persistence, per-view reconstruction and guarded native raster tooling are implemented; 244 new focused tests and 5,702 broad regression tests pass. Native pixel-saving execution remains unimplemented. Physical testing is explicitly postponed until work moves to the acquisition computer; physical integration, image-quality and actual Fiji/BDV viewer acceptance gates remain open.
+- Status: phases 1–4 complete on `codex/continuous-slab-planner`; phase 5 encoder-triggered NI software and phase 6 cyclic NI execution/encoder monitoring software are complete. Phase 7 UI, persistent manifests, synthetic desktop integration and Quest readiness/copy support are implemented and software-validated. Phase 8 composed geometry, bounded reconstruction, checked source reading and calibrated BDV/Zarr export software are complete. Phase 9 serpentine/grouped scheduling, synthetic acquisition, atomic persistence, per-view reconstruction and guarded native raster tooling are implemented. Phase 10 adds a CameraBase-compatible Yooka 21F adapter, optional GenTL transport, checked readiness and throughput accounting; 302 new tests and 6,004 broad regression tests pass. Native pixel-saving execution remains unimplemented. Physical testing is explicitly postponed until work moves to the acquisition computer; physical integration, image-quality and actual Fiji/BDV viewer acceptance gates remain open.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
-- Next acceptance work: integrate the native line-event receiver, DAQ scheduling and indexed writer, then qualify reverse motion, simultaneous cameras and native raster execution on the acquisition computer. Current native physical execution remains unavailable.
+- Current work: phase 10 camera/transport support, checked readiness and throughput accounting are implemented and software-validated. Native line-event/DAQ/writer integration and all physical acceptance work remain open; physical testing is postponed.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware assumptions: ASI stages with `ENC_INT_2`; current Hamamatsu ORCA-Quest 2 using full-chip CoaXPress normal area readout; future Prodrive Yooka 21F. Quoted DAQ components must be checked against the installed system before hardware work.
 
@@ -114,6 +114,36 @@ PYTHONPATH=src uv run --no-sync python -m pytest -p no:cov -o addopts= \
     test/model/test_raster_monitor.py test/model/test_synthetic_raster.py \
     test/model/test_slab_group_acquisition.py \
     test/controller/sub_controllers/test_slab_scheduling.py
+```
+
+Phase 10 progress:
+
+- [x] Inspect the supplied Yooka camera manual v5.0.0 and vendor FocalPoint SDK 5.0.0 source/bindings. Confirm global-shutter full-chip geometry, standard trigger selectors, supported PFNC formats and explicit/implicit arming. The SDK relies on the producer for a complete logical stream; no consumer-side dual-Apollo aggregation is assumed. Vendor packages remain outside the repository and were not installed or executed.
+- [x] Implement a lazy optional GenTL transport with strict complete-image validation, bounded producer-buffer ownership, loss reporting and checked cleanup. **53 tests pass**; includes incomplete/underrun detection, raw DMA stop confirmation and retained failed-open cleanup handles. Harvesters/GenICam APIs were checked against official source without loading vendor binaries.
+- [x] Add the Yooka camera wrapper and shared connection lifecycle, configurable settings and exact readbacks, preserving `CameraBase`, Virtual Devices and existing camera drivers. **49 camera/factory tests pass**. Idle-only exposure is an opt-in camera capability: the existing microscope prepares a common confirmed exposure before arming, and Yooka accepts identical active-channel settings without writes. Five lifecycle regressions cover this addition; different selected channel exposures fail before capture.
+- [x] Add camera-neutral slab readiness integration and exact-format throughput/buffer budgeting with bounded sustained-run evidence checks. **67 readiness/UI tests and 121 throughput tests pass**. Both trigger banks enter readiness provenance; failed selector restoration retains model/UI ownership. External-trigger minimum interval remains unknown and physical readiness is always false.
+- [x] Add mocked acquisition/writer integration, lifecycle and failure tests; document installation and physical qualification. **Seven complete transport-to-writer tests pass**, preserving 8/10/12-bit intensities and signed destinations after producer-buffer reuse, and retaining gaps in failed volumes. **428 focused and related regression tests pass**. New-file typing, formatting, lint, repository hooks and both new RST guides pass.
+- [x] Complete the broad non-hardware regression with source frozen. **6,004 passed, 14 skipped, 26 deselected**, 1,080 warnings, 594.78 seconds. This includes all **302 new tests**: 297 in new files and five existing-lifecycle regressions. Restored the test-generated GUI configuration rewrite.
+- [ ] Validate the installed dual-Apollo producer topology, electrical trigger acceptance, full-frame pixel integrity, sustained host/storage throughput and moving-sample image quality on the acquisition computer. Physical testing remains postponed by the user.
+
+Initial capture support is unpacked Mono8/Mono10/Mono12, 1x1 binning, normal
+global-shutter area acquisition and supported centered vertical ROI. Packed
+formats are represented in throughput calculations but rejected by capture.
+FocalPoint SDK 5.0.0 was inspected as a vendor reference; this implementation
+uses the optional Harvesters consumer and an explicitly configured installed
+GenTL producer. Neither SDK presence nor one logical image proves that the
+dual-Apollo host can sustain the selected full-frame rate.
+
+Reproduce the phase-10 focused checks with:
+
+```bash
+PYTHONPATH=src uv run --no-sync python -m pytest -p no:cov -o addopts= \
+    test/model/devices/APIs/prodrive \
+    test/model/devices/camera/test_prodrive.py \
+    test/model/devices/camera/test_shared_camera_connection.py \
+    test/model/devices/camera/test_yooka_slab.py \
+    test/tools/test_yooka_throughput.py test/model/test_yooka_pipeline.py \
+    test/model/test_confirmed_exposure_timing.py
 ```
 
 ## Decisions to resolve during implementation
@@ -868,3 +898,8 @@ Use this table to record completed work, validation evidence, and the next actio
 | 2026-11-28 | Phase 9: guarded native raster tooling | Added same-card XY eligibility and reversible ASI multiline staging, independently identified line/frame reconciliation, bounded control simulation and qualification guide. 73 new native tests and 82 existing ASI tests pass | Native pixel-saving ASI/NI/camera backend and physical line-event receiver remain unimplemented; native physical start is blocked |
 | 2026-11-28 | Phase 9: independent software review | All 244 new tests pass together in 5.61 seconds. Review fixes cover sequential per-view timing provenance, representable native timing, linear-time candidate checks and preservation of shared stage/DAQ fault injection. Formatting, lint, Python 3.9 typing, repository hooks and all three updated guides pass | Complete the broad regression with source frozen |
 | 2026-11-28 | Phase 9: final software verification | Full non-hardware/non-integration suite: 5,702 passed / 14 skipped / 26 deselected, 1,068 warnings, 600.40 seconds. Includes all 244 new phase-9 tests. Restored the test-generated GUI configuration rewrite; final repository hooks and whitespace checks pass | Serpentine and simultaneous-view synthetic acquisition are complete. Keep the overall phase-9 checkbox open for native pixel-saving backend integration and physical reverse/multiview/native qualification |
+| 2026-11-29 | Phase 10: vendor interface research | Read the supplied Yooka v5.0.0 manual, inspected vendor FocalPoint SDK 5.0.0 bindings/source, and verified Harvesters 1.4.3 and compatible GenICam public interfaces. SDK archives stayed outside the repository; no binaries or devices were operated | Installed two-Apollo logical-stream assembly and version compatibility require acquisition-host validation |
+| 2026-11-29 | Phase 10: transport and camera interfaces | Added optional GenTL consumer, checked full-image leases, loss/underrun reporting and confirmed DMA shutdown, plus counted shared camera startup and a CameraBase-compatible Yooka adapter. 53 transport and 49 camera/factory tests pass; Virtual Devices does not load the SDK | Initial scope is unpacked 8/10/12-bit, 1x1 binning, normal area acquisition and one common legacy exposure |
+| 2026-11-29 | Phase 10: readiness and throughput | Added both-bank readback fingerprints, camera-neutral slab/UI reports, exact-format payload/host/storage/memory budgeting and bounded sustained-run evidence checks. 67 readiness/UI and 121 throughput tests pass; selector cleanup faults retain application ownership | External trigger acceptance, actual throughput and physical readiness remain unqualified |
+| 2026-11-29 | Phase 10: interface and saved-data integration | Added five idle-exposure lifecycle regressions and seven tests using the real adapter/transport contracts through owned copies and reopened indexed Zarr. Combined focused/related run: 428 passed, 22 warnings, 4.75 seconds. New-file Python 3.9 types, formatting, lint, repository hooks and both new RST guides pass | Broad regression running with source frozen; physical testing remains postponed |
+| 2026-11-29 | Phase 10: final software regression | Source-frozen broad run with this checkout on PYTHONPATH and hardware/integration markers excluded: 6,004 passed, 14 skipped, 26 deselected, 1,080 warnings in 594.78 seconds. Includes all 302 new tests. Independent interface/readiness/transport reviews completed; restored the test-generated GUI configuration rewrite | Physical Yooka/dual-Apollo, electrical, sustained storage and image-quality qualification remains postponed; physical slab execution is disabled |

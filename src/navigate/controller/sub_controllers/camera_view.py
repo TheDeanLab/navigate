@@ -56,6 +56,7 @@ from navigate.tools.file_functions import get_ram_info
 from navigate.config import get_navigate_path, update_config_dict
 from navigate.tools.decorators import performance_monitor
 from navigate.view.theme import get_theme_color, get_theme_font
+from navigate.view.custom_widgets.mouse_wheel import wheel_steps
 
 # Logger Setup
 p = __name__.split(".")[1]
@@ -222,7 +223,11 @@ class BaseViewController(GUIController, ABaseViewController):
 
         #: Optional[np.ndarray]: latest queued frame waiting to render.
         self._pending_display_image = None
-        #: Optional[str]: after_idle callback id for coalesced display updates.
+        #: Optional[tuple[int, int, int]]: identity of the queued camera frame.
+        self._pending_frame_context = None
+        #: Optional[tuple[int, int, int]]: identity of the frame being rendered.
+        self._display_frame_context = None
+        #: Optional[str]: Tk callback id for coalesced display updates.
         self._display_after_id = None
 
         #: int: The maximum counts of the image.
@@ -967,28 +972,30 @@ class BaseViewController(GUIController, ABaseViewController):
             logger.info("Autoscale Disabled")
             self.update_min_max_counts(display=display)
 
-    def try_to_display_image(self, image: np.ndarray) -> None:
-        """Try to display an image using a coalesced main-thread callback.
+    def try_to_display_image(
+        self, image: np.ndarray, *, frame_context: Optional[tuple[int, int, int]] = None
+    ) -> None:
+        """Queue the latest frame and its identity for a rate-limited Tk redraw.
 
-        The latest frame wins if multiple arrive before the next GUI idle cycle.
-        Also rate-limits enqueues to `self.max_fps` (default 20 Hz).
+        Parameters
+        ----------
+        image : np.ndarray
+            Incoming image.
+        frame_context : tuple[int, int, int], optional
+            Channel index, slice index, and revision belonging to this image.
         """
-
-        # Throttle to max_fps (0 disables throttle)
-        now = time.perf_counter()
-        if (
-            self._min_frame_interval > 0.0
-            and (now - self._last_enqueue_time) < self._min_frame_interval
-        ):
-            # If we are receiving frames faster than the max_fps, drop this frame.
-            return
-        self._last_enqueue_time = now
-
-        # Keep only the most recent image until the next idle cycle.
         self._pending_display_image = image
-        if not self._is_display_visible():
+        self._pending_frame_context = frame_context
+        if not self._is_display_visible() or self._display_after_id is not None:
             return
-        if self._display_after_id is None:
+        remaining = self._min_frame_interval - (
+            time.perf_counter() - self._last_enqueue_time
+        )
+        if remaining > 0:
+            self._display_after_id = self.view.after(
+                max(1, int(np.ceil(remaining * 1000))), self._flush_pending_display
+            )
+        else:
             self._display_after_id = self.view.after_idle(self._flush_pending_display)
 
     def _flush_pending_display(self) -> None:
@@ -997,9 +1004,11 @@ class BaseViewController(GUIController, ABaseViewController):
         if not self._is_display_visible():
             return
         image = self._pending_display_image
+        self._display_frame_context = self._pending_frame_context
         self._pending_display_image = None
         if image is None:
             return
+        self._last_enqueue_time = time.perf_counter()
         try:
             self.display_image(image)
         except Exception as e:
@@ -1111,6 +1120,12 @@ class BaseViewController(GUIController, ABaseViewController):
         camera_parameters : dict
             Camera parameters.
         """
+        if self._display_after_id is not None:
+            self.view.after_cancel(self._display_after_id)
+            self._display_after_id = None
+        self._pending_display_image = None
+        self._pending_frame_context = None
+        self._display_frame_context = None
         self.image_count = 0  # was image_counter
         self.slice_index = 0
         self.image_mode = microscope_state["image_mode"]
@@ -1713,40 +1728,36 @@ class BaseViewController(GUIController, ABaseViewController):
             f"Min and Max counts scaled to, {self.min_counts}, {self.max_counts}"
         )
 
-    def mouse_wheel(self, event: tk.Event) -> None:
-        """Digitally zooms in or out on the image upon scroll wheel event.
-
-        Sets the self.zoom_value between 0.05 and 1 in .05 unit steps.
+    def mouse_wheel(self, event: tk.Event) -> str:
+        """Zoom at the pointer; wheel up zooms in and wheel down zooms out.
 
         Parameters
         ----------
         event : tk.Event
-            num = 4 is zoom out.
-            num = 5 is zoom in.
-            x, y location.  0,0 is top left corner.
+            MouseWheel or X11 Button-4/Button-5 event in canvas coordinates.
+
+        Returns
+        -------
+        str
+            Stop the event from also scrolling the enclosing window.
         """
-        if event.x >= self.canvas_width or event.y >= self.canvas_height:
-            return
+        steps = wheel_steps(event)
+        if not steps or not (
+            0 <= event.x < self.canvas_width and 0 <= event.y < self.canvas_height
+        ):
+            return "break"
+        factor = 1.05 if steps > 0 else 1 / 1.05
+        width, height = self.zoom_width / factor, self.zoom_height / factor
+        if min(width, height) < 5:
+            return "break"
         self.zoom_offset = np.array([[int(event.x)], [int(event.y)]])
-        delta = 120 if platform.system() != "Darwin" else 1
-        threshold = event.delta / delta
-        if (event.num == 4) or (threshold > 0):
-            # Zoom out event.
-            self.zoom_value = 0.95
-        if (event.num == 5) or (threshold < 0):
-            # Zoom in event.
-            self.zoom_value = 1.05
-
-        self.zoom_scale *= self.zoom_value
-        self.zoom_width /= self.zoom_value
-        self.zoom_height /= self.zoom_value
-
-        if self.zoom_width > self.canvas_width or self.zoom_height > self.canvas_height:
+        self.zoom_value = factor
+        self.zoom_scale *= factor
+        self.zoom_width, self.zoom_height = width, height
+        if width > self.canvas_width or height > self.canvas_height:
             self.reset_display(display_flag=False, reset_crosshair=False)
-        elif self.zoom_width < 5 or self.zoom_height < 5:
-            return
-
         self._redraw_current_view()
+        return "break"
 
 
 class CameraViewController(BaseViewController):
@@ -1873,7 +1884,7 @@ class CameraViewController(BaseViewController):
         """Disable single-channel selectors while overlay mode is active."""
         if self.display_state != "Slice":
             return
-        if self._has_selected_channels():
+        if self._should_use_overlay_mode():
             self.view.live_frame.channel.configure(state="disabled")
         else:
             self.view.live_frame.channel.state(["!disabled", "readonly"])
@@ -1891,6 +1902,13 @@ class CameraViewController(BaseViewController):
                 slice_index=int(getattr(self, "_latest_slice_idx", 0)),
             )
             if latest_image is not None:
+                channel = int(getattr(self, "_latest_channel_idx", 0))
+                plane = int(getattr(self, "_latest_slice_idx", 0))
+                self._display_frame_context = (
+                    channel,
+                    plane,
+                    self._channel_slice_revision.get((channel, plane), 0),
+                )
                 self.display_image(latest_image)
 
     def _get_overlay_target_slice(self) -> int:
@@ -1995,44 +2013,25 @@ class CameraViewController(BaseViewController):
         self._latest_slice_idx = slice_idx
         key = (channel_idx, slice_idx)
         self._channel_slice_revision[key] = self._channel_slice_revision.get(key, 0) + 1
-        self.image_metrics["Channel"].set(int(self.selected_channels[channel_idx][2:]))
 
         # Save the image to the spooled image loader.
         self.spooled_images.save_image(
             image=image, channel=channel_idx, slice_index=slice_idx
         )
 
-        # Update image according to the display state.
+        # Keep the channel identity with the pixels through delayed/coalesced draws.
+        context = (channel_idx, slice_idx, self._channel_slice_revision[key])
         self.display_state = self.view.live_frame.live.get()
         if self.display_state == "Live":
-            if self._should_use_overlay_mode():
-                super().try_to_display_image(image)
-            elif self._has_selected_channels():
-                active_channel = self._get_multichannel_active_channel()
-                if (
-                    active_channel in self.selected_channels
-                    and channel_idx == self.selected_channels.index(active_channel)
-                ):
-                    super().try_to_display_image(image)
-            else:
-                super().try_to_display_image(image)
-
+            super().try_to_display_image(image, frame_context=context)
         elif self.display_state == "Slice":
             requested_slice = self.view.slider.get()
-            if self._should_use_overlay_mode():
-                if slice_idx == requested_slice:
-                    super().try_to_display_image(image)
-            else:
-                if self._has_selected_channels():
-                    active_channel = self._get_multichannel_active_channel()
-                    if active_channel not in self.selected_channels:
-                        return
-                    requested_channel = self.selected_channels.index(active_channel)
-                else:
-                    requested_channel = self.view.live_frame.channel.get()
-                    requested_channel = int(requested_channel[-1]) - 1
-                if slice_idx == requested_slice and channel_idx == requested_channel:
-                    super().try_to_display_image(image)
+            requested_channel = self.view.live_frame.channel.get()
+            if slice_idx == requested_slice and (
+                self._should_use_overlay_mode()
+                or self.selected_channels[channel_idx] == requested_channel
+            ):
+                super().try_to_display_image(image, frame_context=context)
 
     def initialize_non_live_display(
         self, microscope_state: dict, camera_parameters: dict
@@ -2070,6 +2069,12 @@ class CameraViewController(BaseViewController):
     def slider_update(self, *_) -> None:
         """Updates the image when the slider is moved."""
 
+        # An explicit slice/channel choice supersedes any delayed live redraw.
+        if self._display_after_id is not None:
+            self.view.after_cancel(self._display_after_id)
+            self._display_after_id = None
+        self._pending_display_image = None
+        self._pending_frame_context = None
         slider_index = self.view.slider.get()
         if self._should_use_overlay_mode():
             (
@@ -2090,14 +2095,10 @@ class CameraViewController(BaseViewController):
             self.update_max_counts()
             return
 
-        if self._has_selected_channels():
-            active_channel = self._get_multichannel_active_channel()
-            if active_channel not in self.selected_channels:
-                return
-            channel_index = self.selected_channels.index(active_channel)
-        else:
-            channel_index = self.view.live_frame.channel.get()
-            channel_index = self.selected_channels.index(channel_index)
+        active_channel = self.view.live_frame.channel.get()
+        if active_channel not in self.selected_channels:
+            return
+        channel_index = self.selected_channels.index(active_channel)
         image = self.spooled_images.load_image(
             channel=channel_index, slice_index=slider_index
         )
@@ -2107,9 +2108,7 @@ class CameraViewController(BaseViewController):
 
         self.image = self.flip_image(image)
         if self._has_selected_channels():
-            active_channel = self._get_multichannel_active_channel()
-            if active_channel not in self.selected_channels:
-                return
+            self.image_metrics["Channel"].set(int(active_channel[2:]))
             channel_signature = self._build_camera_channel_signature(
                 channel_index=channel_index,
                 slice_index=slider_index,
@@ -2134,13 +2133,15 @@ class CameraViewController(BaseViewController):
         if self.number_of_slices == 0:
             return
 
+        previous_state = self.display_state
         self.display_state = self.view.live_frame.live.get()
         if self.display_state == "Live":
             self.view.slider.configure(state="disabled")
             self.view.slider.grid_remove()
             self.view.live_frame.channel.configure(state="disabled")
         else:
-            self.view.slider.set(1)
+            if previous_state != "Slice":
+                self.view.slider.set(1)
             self.view.slider.configure(
                 from_=1,
                 to=self.number_of_slices,
@@ -2148,7 +2149,7 @@ class CameraViewController(BaseViewController):
             )
             self.view.slider.configure(state="normal")
             self.view.slider.grid()
-            if self._has_selected_channels():
+            if self._should_use_overlay_mode():
                 self.view.live_frame.channel.configure(state="disabled")
             else:
                 self.view.live_frame.channel.state(["!disabled", "readonly"])
@@ -2220,9 +2221,9 @@ class CameraViewController(BaseViewController):
         acquired data.
         """
         # record the max without rescanning the full frame
-        self.max_intensity_history[
-            self._max_intensity_history_idx
-        ] = self._last_frame_display_max
+        self.max_intensity_history[self._max_intensity_history_idx] = (
+            self._last_frame_display_max
+        )
         self._max_intensity_history_idx = (self._max_intensity_history_idx + 1) % 32
 
         # Get the number of frames to average from the VIEW
@@ -2269,6 +2270,19 @@ class CameraViewController(BaseViewController):
         image : np.ndarray
             Image data.
         """
+        active_channel = None
+        channel_signature = None
+        if self._has_selected_channels():
+            context = self._display_frame_context
+            if context is None:
+                channel_index = int(getattr(self, "_latest_channel_idx", 0))
+                plane = int(getattr(self, "_latest_slice_idx", 0))
+                revision = self._channel_slice_revision.get((channel_index, plane), 0)
+            else:
+                channel_index, plane, revision = context
+            active_channel = self.selected_channels[channel_index]
+            self.image_metrics["Channel"].set(int(active_channel[2:]))
+            channel_signature = ("camera", channel_index, plane, revision)
         if self._should_use_overlay_mode():
             self._sync_overlay_cache_from_controls()
             (
@@ -2290,16 +2304,8 @@ class CameraViewController(BaseViewController):
 
         self.image = self.flip_image(image)
 
-        if self._has_selected_channels():
+        if active_channel is not None:
             self._sync_overlay_cache_from_controls()
-            active_channel = self._get_multichannel_active_channel()
-            if active_channel not in self.selected_channels:
-                return
-            channel_index = self.selected_channels.index(active_channel)
-            channel_signature = self._build_camera_channel_signature(
-                channel_index=channel_index,
-                slice_index=int(getattr(self, "_latest_slice_idx", 0)),
-            )
             img_out = self._render_single_multichannel_frame(
                 active_channel,
                 self.image,
@@ -2594,9 +2600,7 @@ class MIPViewController(BaseViewController):
         image_dtype = (
             frame.dtype
             if frame.dtype in (np.dtype("uint8"), np.dtype("uint16"))
-            else xy_mip.dtype
-            if xy_mip is not None
-            else np.dtype("uint16")
+            else xy_mip.dtype if xy_mip is not None else np.dtype("uint16")
         )
         needs_realloc = (
             xy_mip is None

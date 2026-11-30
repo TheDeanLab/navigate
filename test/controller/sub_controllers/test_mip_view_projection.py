@@ -586,6 +586,9 @@ def test_collect_camera_overlay_channels_requires_all_selected_channels():
 
 def test_camera_display_image_overlay_skips_partial_channel_frames():
     controller = CameraViewController.__new__(CameraViewController)
+    controller.selected_channels = ["CH1", "CH2"]
+    controller._display_frame_context = (0, 0, 1)
+    controller.image_metrics = {"Channel": MagicMock()}
     controller._should_use_overlay_mode = lambda: True
     controller._sync_overlay_cache_from_controls = lambda *_args, **_kwargs: None
     controller._collect_camera_overlay_channels = lambda image: (

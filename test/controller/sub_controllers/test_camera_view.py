@@ -347,14 +347,14 @@ class TestCameraViewController:
         self.camera_view.apply_lut.assert_called()
         self.camera_view.populate_image.assert_called()
 
-    @pytest.mark.parametrize("num,value", [(4, 0.95), (5, 1.05)])
+    @pytest.mark.parametrize("num,value", [(4, 1.05), (5, 1 / 1.05)])
     def test_mouse_wheel(self, num, value):
         # Test zoom in and out
         event = MagicMock()
         event.num = num
         event.x = 10
         event.y = 10
-        event.delta = 120
+        event.delta = 0
         self.camera_view.canvas_width = 100
         self.camera_view.canvas_height = 80
         self.camera_view.view.canvas_width = 100

@@ -42,6 +42,7 @@ from typing import Any
 from navigate.controller.sub_controllers.gui import GUIController
 from navigate.view.custom_widgets.validation import ValidatedEntry, ValidatedSpinbox
 from navigate.view.main_application_window import MainApp
+from navigate.view.custom_widgets.mouse_wheel import WHEEL_EVENTS
 
 # Logger Setup
 p = __name__.split(".")[1]
@@ -81,7 +82,8 @@ class KeystrokeController(GUIController):
         """Keystrokes for Main View"""
         #: tk.Tk: Main view
         self.main_view = main_view.root
-        self.view.root.bind("<MouseWheel>", self.view.scroll_frame.mouse_wheel)
+        for sequence in WHEEL_EVENTS:
+            self.view.root.bind(sequence, self.view.scroll_frame.mouse_wheel)
         self.main_view.bind(
             "<Control-KeyRelease-j>", self.stage_controller.joystick_button_handler
         )
@@ -96,12 +98,8 @@ class KeystrokeController(GUIController):
         #: CameraTab: Camera View
         self.camera_view = main_view.camera_waveform.camera_tab
         self.camera_view.canvas.bind("<Button-1>", self.camera_controller.left_click)
-        self.camera_view.canvas.bind(
-            "<Enter>", self.camera_controller_mouse_wheel_enter
-        )
-        self.camera_view.canvas.bind(
-            "<Leave>", self.camera_controller_mouse_wheel_leave
-        )
+        for sequence in WHEEL_EVENTS:
+            self.camera_view.canvas.bind(sequence, self.camera_controller.mouse_wheel)
         if platform.system() == "Darwin":
             self.camera_view.canvas.bind(
                 "<Button-2>", self.camera_controller.popup_menu
@@ -115,8 +113,8 @@ class KeystrokeController(GUIController):
         #: MIPTab: MIP View
         self.mip_view = main_view.camera_waveform.mip_tab
         self.mip_view.canvas.bind("<Button-1>", self.mip_controller.left_click)
-        self.mip_view.canvas.bind("<Enter>", self.mip_controller_mouse_wheel_enter)
-        self.mip_view.canvas.bind("<Leave>", self.mip_controller_mouse_wheel_leave)
+        for sequence in WHEEL_EVENTS:
+            self.mip_view.canvas.bind(sequence, self.mip_controller.mouse_wheel)
         if platform.system() == "Darwin":
             self.mip_view.canvas.bind("<Button-2>", self.mip_controller.popup_menu)
         else:
@@ -130,76 +128,6 @@ class KeystrokeController(GUIController):
         self.multi_table.rowheader.bind(
             "<Double-Button-1>", self.multi_controller.handle_double_click
         )
-
-    def camera_controller_mouse_wheel_enter(self, event: tkinter.Event) -> None:
-        """Mouse wheel binding for camera view
-
-        Parameters
-        ----------
-        event : tkinter.Event
-            Mouse wheel event
-        """
-        self.view.root.unbind("<MouseWheel>")  # get rid of scrollbar mousewheel
-        if platform.system() != "Linux":
-            self.camera_view.canvas.bind(
-                "<MouseWheel>", self.camera_controller.mouse_wheel
-            )
-        else:
-            self.camera_view.canvas.bind(
-                "<Button-4>", self.camera_controller.mouse_wheel
-            )
-            self.camera_view.canvas.bind(
-                "<Button-5>", self.camera_controller.mouse_wheel
-            )
-
-    def mip_controller_mouse_wheel_enter(self, event: tkinter.Event) -> None:
-        """Mouse wheel binding for MIP view
-
-        Parameters
-        ----------
-        event : tkinter.Event
-            Mouse wheel event
-        """
-        self.view.root.unbind("<MouseWheel>")
-        if platform.system() != "Linux":
-            self.mip_view.canvas.bind("<MouseWheel>", self.mip_controller.mouse_wheel)
-        else:
-            self.mip_view.canvas.bind("<Button-4>", self.mip_controller.mouse_wheel)
-            self.mip_view.canvas.bind("<Button-5>", self.mip_controller.mouse_wheel)
-
-    def camera_controller_mouse_wheel_leave(self, event: tkinter.Event) -> None:
-        """Mouse wheel binding for camera view
-
-        Parameters
-        ----------
-        event : tKinter.Event
-            Mouse wheel event
-        """
-
-        if platform.system() != "Linux":
-            self.camera_view.canvas.unbind("<MouseWheel>")
-        else:
-            self.camera_view.canvas.unbind("<Button-4>")
-            self.camera_view.canvas.unbind("<Button-5>")
-        self.view.root.bind(
-            "<MouseWheel>", self.view.scroll_frame.mouse_wheel
-        )  # reinstate scrollbar mousewheel
-
-    def mip_controller_mouse_wheel_leave(self, event: tkinter.Event) -> None:
-        """Mouse wheel binding for MIP view
-
-        Parameters
-        ----------
-        event : tkinter.Event
-            Mouse wheel event
-        """
-
-        if platform.system() != "Linux":
-            self.mip_view.canvas.unbind("<MouseWheel>")
-        else:
-            self.mip_view.canvas.unbind("<Button-4>")
-            self.mip_view.canvas.unbind("<Button-5>")
-        self.view.root.bind("<MouseWheel>", self.view.scroll_frame.mouse_wheel)
 
     def switch_tab(self, event: tkinter.Event) -> None:
         """Switches between tabs

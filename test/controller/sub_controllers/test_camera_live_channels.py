@@ -1,0 +1,171 @@
+"""Incoming channels retain their pixels and identity through Tk redraws."""
+
+from unittest.mock import MagicMock
+import tkinter as tk
+
+from navigate.view.main_application_window import MainApp
+from test.model.dummy import DummyController
+
+import numpy as np
+import pytest
+
+from navigate.controller.sub_controllers.camera_view import CameraViewController
+
+
+@pytest.fixture
+def camera(tk_root):
+    top = tk.Toplevel(tk_root)
+    dummy_controller = DummyController(MainApp(top))
+    top.update()
+    model = MagicMock()
+    model.get_offset_variance_maps.return_value = (None, None)
+    dummy_controller.model = model
+    c = CameraViewController(
+        dummy_controller.view.camera_waveform.camera_tab, dummy_controller
+    )
+    c.view.master.select(c.view)
+    c.view.live_frame.live.set("Live")
+    state = {
+        "channels": {
+            "channel_1": {"is_selected": True},
+            "channel_3": {"is_selected": True},
+        },
+        "number_z_steps": 3,
+        "stack_cycling_mode": "per_stack",
+        "image_mode": "z-stack",
+    }
+    c.initialize_non_live_display(state, {"img_x_pixels": 32, "img_y_pixels": 32})
+    c._min_frame_interval = 0
+    c.display_mode_widgets["mode"].set("Single")
+    c._on_display_mode_changed()
+    c.populate_image = MagicMock()
+    c._render_single_multichannel_frame = MagicMock(
+        wraps=c._render_single_multichannel_frame
+    )
+    yield c
+    if c._display_after_id is not None:
+        c.view.after_cancel(c._display_after_id)
+    c.view.update_idletasks()
+    top.destroy()
+
+
+def frame(value):
+    return np.full((32, 32), value, dtype=np.uint16)
+
+
+@pytest.mark.parametrize("mode", ["per_z", "per_stack"])
+def test_single_live_renders_every_incoming_channel(camera, mode):
+    camera.stack_cycling_mode = mode
+    channels = ["CH1", "CH3"] * 3 if mode == "per_z" else ["CH1"] * 3 + ["CH3"] * 3
+    for i, channel in enumerate(channels):
+        incoming = frame(100 + i)
+        camera.try_to_display_image(incoming)
+        camera.view.update()
+        args, kwargs = camera._render_single_multichannel_frame.call_args
+        assert args[0] == channel
+        np.testing.assert_array_equal(args[1], incoming)
+        assert camera.image_metrics["Channel"].get() == int(channel[2:])
+        assert kwargs["channel_signature"][1] == camera.selected_channels.index(channel)
+    assert camera._render_single_multichannel_frame.call_count == 6
+
+
+@pytest.mark.parametrize("mode", ["per_z", "per_stack"])
+def test_coalesced_last_frame_keeps_channel_and_pixels(camera, mode):
+    camera.stack_cycling_mode = mode
+    for i in range(6):
+        camera.try_to_display_image(frame(100 + i))
+    camera.view.update()
+    assert camera._render_single_multichannel_frame.call_count == 1
+    args, kwargs = camera._render_single_multichannel_frame.call_args
+    assert args[0] == "CH3"
+    np.testing.assert_array_equal(args[1], frame(105))
+    assert kwargs["channel_signature"] == ("camera", 1, 2, 1)
+
+
+def test_rate_limit_delivers_final_frame_without_another_arrival(camera):
+    camera.stack_cycling_mode = "per_z"
+    camera.try_to_display_image(frame(100))
+    camera.view.update()
+    camera._min_frame_interval = 0.02
+    camera.try_to_display_image(frame(200))
+    root = camera.view.winfo_toplevel()
+    root.after(40, root.quit)
+    root.mainloop()
+    assert camera._render_single_multichannel_frame.call_count == 2
+    args, _ = camera._render_single_multichannel_frame.call_args
+    assert args[0] == "CH3"
+    np.testing.assert_array_equal(args[1], frame(200))
+
+
+def test_slice_channel_selection_and_zoom_preserve_selected_frame(camera):
+    for i in range(6):
+        camera.try_to_display_image(frame(100 + i))
+    camera.view.update()
+    camera.view.live_frame.live.set("Slice")
+    camera.update_display_state()
+    assert not camera.view.live_frame.channel.instate(["disabled"])
+    camera.view.live_frame.channel.set("CH3")
+    camera.view.slider.set(2)
+    camera.slider_update()
+    args, _ = camera._render_single_multichannel_frame.call_args
+    assert args[0] == "CH3"
+    np.testing.assert_array_equal(args[1], frame(105))
+    camera._redraw_current_view()
+    assert camera._render_single_multichannel_frame.call_args.args[0] == "CH3"
+    assert camera.view.slider.get() == 2
+
+
+def test_overlay_still_collects_both_channels(camera):
+    camera.display_mode_widgets["mode"].set("Overlay")
+    camera._on_display_mode_changed()
+    camera._compose_overlay_from_channels = MagicMock(
+        wraps=camera._compose_overlay_from_channels
+    )
+    for i in range(6):
+        camera.try_to_display_image(frame(100 + i))
+        camera.view.update()
+    assert camera.image_metrics["Channel"].get() == 3
+    images = camera._compose_overlay_from_channels.call_args.args[0]
+    np.testing.assert_array_equal(images["CH1"], frame(102))
+    np.testing.assert_array_equal(images["CH3"], frame(105))
+
+
+def test_linux_wheel_changes_rendered_camera_pixels(camera):
+    from navigate.controller.sub_controllers.keystrokes import KeystrokeController
+    from test.controller.sub_controllers.test_keystrokes import (
+        build_keystroke_test_context,
+    )
+    from test.controller.sub_controllers.test_linux_mouse_wheel import emit_wheel
+
+    if camera.view.tk.call("tk", "windowingsystem") != "x11":
+        pytest.skip("X11 event integration")
+    _, parent = build_keystroke_test_context()
+    parent.camera_view_controller = camera
+    KeystrokeController(camera.parent_controller.view, parent)
+    camera.try_to_display_image(np.arange(1024, dtype=np.uint16).reshape(32, 32))
+    camera.view.update()
+    before = camera.populate_image.call_args.args[0].copy()
+    x, y = camera.canvas_width // 2, camera.canvas_height // 2
+    emit_wheel(camera.canvas, 1, x=x, y=y)
+    camera.view.update()
+    after = camera.populate_image.call_args.args[0]
+    assert camera.zoom_scale > 1
+    assert not np.array_equal(before, after)
+    emit_wheel(camera.canvas, -1, x=x, y=y)
+    camera.view.update()
+    assert camera.zoom_scale == pytest.approx(1)
+    np.testing.assert_array_equal(camera.populate_image.call_args.args[0], before)
+
+
+def test_slice_selection_supersedes_queued_live_frame(camera):
+    for i in range(6):
+        camera.try_to_display_image(frame(100 + i))
+    # CH3 is still queued when the user selects a CH1 slice.
+    camera.view.live_frame.live.set("Slice")
+    camera.update_display_state()
+    camera.view.live_frame.channel.set("CH1")
+    camera.slider_update()
+    camera.view.update()
+    args, _ = camera._render_single_multichannel_frame.call_args
+    assert args[0] == "CH1"
+    np.testing.assert_array_equal(args[1], frame(101))

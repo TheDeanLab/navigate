@@ -563,7 +563,11 @@ def test_collect_camera_overlay_channels_requires_all_selected_channels():
     controller.display_state = "Live"
     controller._latest_channel_idx = 0
     controller._latest_slice_idx = 0
-    controller._channel_slice_revision = {(0, 0): 1}
+    controller._channel_slice_revision = {(0, 0): 1, (1, 0): 1}
+    controller._display_frame_context = (0, 0, 1)
+    controller._overlay_volume_planes = [{0}, {0}]
+    controller.image_mode = "z-stack"
+    controller.stack_cycling_mode = "per_z"
     controller._get_overlay_target_slice = lambda: 0
     controller.flip_image = lambda image: image
 

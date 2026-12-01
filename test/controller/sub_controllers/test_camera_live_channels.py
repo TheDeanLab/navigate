@@ -130,6 +130,84 @@ def test_overlay_still_collects_both_channels(camera):
     np.testing.assert_array_equal(images["CH3"], frame(105))
 
 
+def _enable_overlay(camera, mode):
+    camera.stack_cycling_mode = mode
+    camera.display_mode_widgets["mode"].set("Overlay")
+    camera._on_display_mode_changed()
+    camera._compose_overlay_from_channels = MagicMock(
+        wraps=camera._compose_overlay_from_channels
+    )
+    camera.populate_image.reset_mock()
+
+
+def _feed(camera, values):
+    """Deliver frames one at a time and return the draw count after each."""
+    draws = []
+    for value in values:
+        before = camera.populate_image.call_count
+        camera.try_to_display_image(frame(value))
+        camera.view.update()
+        draws.append(camera.populate_image.call_count - before)
+    return draws
+
+
+def _composed_values(camera):
+    images = camera._compose_overlay_from_channels.call_args.args[0]
+    return {name: int(image[0, 0]) for name, image in images.items()}
+
+
+def test_overlay_per_stack_updates_during_first_channel_stack(camera):
+    _enable_overlay(camera, "per_stack")
+    # CH1 z0..z2 then CH3 z0..z2: every frame must reach the canvas.
+    assert _feed(camera, [100, 101, 102]) == [1, 1, 1]
+    assert _composed_values(camera) == {"CH1": 102}
+    assert _feed(camera, [103, 104, 105]) == [1, 1, 1]
+    assert _composed_values(camera) == {"CH1": 102, "CH3": 105}
+
+
+def test_overlay_per_z_draws_once_per_completed_plane(camera):
+    _enable_overlay(camera, "per_z")
+    assert _feed(camera, range(100, 106)) == [0, 1, 0, 1, 0, 1]
+    assert _composed_values(camera) == {"CH1": 104, "CH3": 105}
+
+
+@pytest.mark.parametrize("mode", ["per_z", "per_stack"])
+def test_overlay_never_composites_previous_volume(camera, mode):
+    _enable_overlay(camera, mode)
+    _feed(camera, range(100, 106))
+    # The next position starts with CH1 at z0; the spool still holds the
+    # previous position's CH3 for every plane.
+    draws = _feed(camera, [900])
+    if mode == "per_z":
+        assert draws == [0]
+        _feed(camera, [901])
+        assert _composed_values(camera) == {"CH1": 900, "CH3": 901}
+    else:
+        assert draws == [1]
+        assert _composed_values(camera) == {"CH1": 900}
+
+
+def test_overlay_coalescing_keeps_last_drawable_plane(camera):
+    _enable_overlay(camera, "per_z")
+    # CH1/CH3 at z0 complete a plane; CH1 at z1 arrives before the redraw.
+    for value in (100, 101, 102):
+        camera.try_to_display_image(frame(value))
+    camera.view.update()
+    assert camera.populate_image.call_count == 1
+    assert _composed_values(camera) == {"CH1": 100, "CH3": 101}
+    assert camera.image_metrics["Channel"].get() == 3
+
+
+def test_overlay_redraw_uses_last_drawn_plane(camera):
+    _enable_overlay(camera, "per_z")
+    _feed(camera, [100, 101, 102])  # z1 is incomplete
+    camera.populate_image.reset_mock()
+    camera._redraw_current_view()
+    camera.view.update()
+    assert camera.populate_image.call_count == 1
+    assert _composed_values(camera) == {"CH1": 100, "CH3": 101}
+
+
 def test_linux_wheel_changes_rendered_camera_pixels(camera):
     from navigate.controller.sub_controllers.keystrokes import KeystrokeController
     from test.controller.sub_controllers.test_keystrokes import (

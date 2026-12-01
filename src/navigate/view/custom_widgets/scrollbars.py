@@ -31,13 +31,14 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 # Standard Library Imports
+from __future__ import annotations
 import tkinter as tk
 import tkinter.ttk as ttk
-import platform
 
 # Third Party Imports
 
 # Local Imports
+from navigate.view.custom_widgets.mouse_wheel import WHEEL_EVENTS, wheel_steps
 
 
 class ScrolledFrame(ttk.Frame):
@@ -127,18 +128,33 @@ class ScrolledFrame(ttk.Frame):
         self.canvas.config(height=height)
         self.canvas.itemconfig(self.interior_window, width=width, height=height)
 
-    def mouse_wheel(self, event):
-        """Handle the mouse wheel event for scrolling.
+    def mouse_wheel(self, event: tk.Event) -> str | None:
+        """Scroll vertically, or horizontally with Shift, unless a child owns it.
 
         Parameters
         ----------
-        event : Tkinter Event
-            The mouse wheel event.
+        event : tk.Event
+            MouseWheel or X11 button event routed through the top-level binding.
+
+        Returns
+        -------
+        str or None
+            ``"break"`` when the enclosing frame consumes the event.
         """
-        delta = 120 if platform.system() != "Darwin" else 1
-        shift = -1 * int(event.delta / delta)
-        # TODO: event.state may only work on Mac (Darwin). Investigate for Windows.
-        if event.state == 0:
-            self.canvas.yview_scroll(shift, "units")
-        elif event.state == 1:
-            self.canvas.xview_scroll(shift, "units")
+        # Widget/class bindings run before the top-level binding. Leave tables,
+        # listboxes, spinboxes, and other independently scrolling widgets alone.
+        widget = event.widget
+        for tag in widget.bindtags():
+            if tag == str(widget.winfo_toplevel()):
+                break
+            if any(widget.tk.call("bind", tag, seq) for seq in WHEEL_EVENTS):
+                return None
+        steps = wheel_steps(event)
+        if not steps:
+            return None
+        # Shift; Num Lock/Caps Lock must not disable scrolling.
+        if event.state & 0x0001:
+            self.canvas.xview_scroll(-steps, "units")
+        else:
+            self.canvas.yview_scroll(-steps, "units")
+        return "break"

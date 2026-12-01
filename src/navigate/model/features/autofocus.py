@@ -33,6 +33,7 @@
 # Standard Library Imports
 from queue import Empty, Full, Queue
 import threading
+from typing import Optional
 
 # Third Party Imports
 import numpy as np
@@ -46,6 +47,10 @@ from navigate.model.features.feature_container import load_features
 from navigate.config.configuration_schema import CollectionSpec, SettingSpec
 from navigate.model.analysis.image_contrast import fast_normalized_dct_shannon_entropy
 from navigate.model.utils.exceptions import UserVisibleException
+from navigate.model.autofocus_reference import (
+    AutofocusStageReference,
+    record_autofocus_calibration,
+)
 
 
 def plan_autofocus_positions(center, scan_range, step_size):
@@ -378,6 +383,24 @@ class Autofocus(FeatureBase):
 
         #: bool: Whether scan settings have been frozen for this acquisition.
         self._scan_settings_frozen = False
+        #: threading.Event: Final analysis is ready for the signal worker.
+        self._result_ready = threading.Event()
+        #: threading.Event: Signal-side final motion/publication has finished.
+        self._finalization_done = threading.Event()
+        #: bool: Whether final analysis accepted a focus estimate.
+        self._result_accepted = False
+        #: Optional[float]: Accepted focus estimate from the data worker.
+        self._result_focus = None
+        #: Optional[float]: Last completed final focus move on the signal worker.
+        self._final_move_position = None
+        #: bool: Whether the completed result has been applied and published.
+        self._result_published = False
+        #: bool: Stage calibration offsets already applied on the model worker.
+        self._calibration_applied = False
+        #: Optional[str]: Channel actually selected at the beginning of this scan.
+        self._focused_channel = None
+        #: Optional[Microscope]: Microscope that supplied the autofocus images.
+        self._focused_microscope = None
         if scan_settings is not None:
             self._apply_scan_settings(scan_settings)
 
@@ -616,14 +639,14 @@ class Autofocus(FeatureBase):
         pos_offset = (steps // 2) * step_size + step_size
         return steps, pos_offset
 
-    def prepare_selected_channel(self):
+    def prepare_selected_channel(self) -> None:
         """Prepare the requested autofocus channel or advance to the next channel."""
         if self.target_channel:
             self.model.active_microscope.prepare_channel(self.target_channel)
         else:
             self.model.active_microscope.prepare_next_channel()
 
-    def _move_stage_or_raise(self, position):
+    def _move_stage_or_raise(self, position: float) -> None:
         """Move the selected autofocus stage or fail before frame queueing."""
         moved = self.model.move_stage(
             {f"{self.device_ref}_abs": position}, wait_until_done=True
@@ -640,9 +663,25 @@ class Autofocus(FeatureBase):
             f"*** Autofocus move stage: ({self.device_ref}, {position})"
         )
 
-    def pre_func_signal(self):
+    def pre_func_signal(self) -> None:
         """Prepare the autofocus routine."""
+        self._result_ready.clear()
+        self._finalization_done.clear()
+        self.model._autofocus_finalization_event = self._finalization_done
+        self._result_accepted = False
+        self._result_focus = None
+        self._final_move_position = None
+        self._result_published = False
+        self._calibration_applied = False
+        self._focused_microscope = self.model.active_microscope
+        self._focused_microscope.autofocus_stage_reference = None
+        if self.calibration_action == "capture_reference":
+            self._focused_microscope._autofocus_calibration_reference = None
         self.prepare_selected_channel()
+        channel_id = self._focused_microscope.current_channel
+        self._focused_channel = self.target_channel or (
+            f"channel_{channel_id}" if channel_id else None
+        )
         self._freeze_scan_settings()
         if self.device == "stage":
             self.focus_pos = self.model.configuration["experiment"]["StageParameters"][
@@ -689,11 +728,29 @@ class Autofocus(FeatureBase):
             Calculated focus position, or ``None`` after a stop request.
         """
         while not self.model.stop_acquisition:
+            self._process_inline_frames()
+            if self.model.stop_acquisition:
+                return None
             try:
                 return self.autofocus_pos_queue.get(timeout=0.1)
             except Empty:
                 pass
         return None
+
+    def _process_inline_frames(self) -> None:
+        """Process pending camera frames when this acquisition has no data worker.
+
+        Inline acquisitions leave the newest triggered frame pending until the
+        following signal iteration. Autofocus must consume that frame before
+        waiting for analysis that only this worker can perform.
+        """
+        if (
+            not getattr(self.model, "is_data_thread_on", True)
+            and getattr(self.model, "available_image_count", 0) > 0
+        ):
+            self.model.grab_image(
+                getattr(getattr(self.model, "image_writer", None), "save_image", None)
+            )
 
     def in_func_signal(self):
         """Run the autofocus routine."""
@@ -755,14 +812,82 @@ class Autofocus(FeatureBase):
                 self.model.logger.debug(
                     f"*** Autofocus move remote focus: {self.init_pos}"
                 )
+            self._final_move_position = self.init_pos
 
         self.signal_id += 1
         return self.init_pos if self.signal_id > self.total_frame_num else None
 
-    def end_func_signal(self):
-        """End the autofocus routine."""
+    def end_func_signal(self) -> bool:
+        """Apply the accepted result before a following feature can use its origin.
 
-        return self.signal_id > self.total_frame_num
+        The final camera frame has already been triggered when this method runs.
+        Waiting here keeps analysis and calibration metadata ordered without
+        performing hardware I/O on the data or Tk thread.
+        """
+        if self.signal_id <= self.total_frame_num:
+            return False
+        try:
+            return self._finish_signal_result()
+        finally:
+            if not self._result_published:
+                self._focused_microscope.autofocus_stage_reference = None
+            self._finalization_done.set()
+
+    def _finish_signal_result(self) -> bool:
+        """Wait cooperatively for analysis, then complete the stage handoff."""
+        if self._result_published:
+            return True
+        while not self._result_ready.is_set():
+            self._process_inline_frames()
+            if self.model.stop_acquisition:
+                return True
+            self._result_ready.wait(timeout=0.1)
+        if self.model.stop_acquisition:
+            return True
+        if not self._result_accepted:
+            raise UserVisibleException(
+                "Autofocus did not produce an accepted focus position. "
+                "The acquisition was stopped."
+            )
+        if self.model.active_microscope is not self._focused_microscope:
+            raise UserVisibleException("The microscope changed during autofocus")
+        focus_position = self._result_focus
+        if focus_position is None or not np.isfinite(focus_position):
+            raise UserVisibleException("Autofocus returned a nonfinite focus position")
+        if self.device == "stage":
+            bounds_error = self._stage_scan_bounds_error("final", (focus_position,))
+            if bounds_error:
+                raise UserVisibleException(bounds_error)
+        if focus_position != self._final_move_position:
+            if self.device == "stage":
+                self._move_stage_or_raise(focus_position)
+            elif self.device == "remote_focus":
+                self.model.active_microscope.move_remote_focus(focus_position)
+            self._final_move_position = focus_position
+        if self.model.stop_acquisition:
+            return True
+        if self.device == "stage" and self._focused_channel is not None:
+            reference = AutofocusStageReference(
+                self._focused_microscope.microscope_name,
+                self.device_ref,
+                self._focused_channel,
+                focus_position,
+            )
+            try:
+                self._calibration_applied = record_autofocus_calibration(
+                    self._focused_microscope,
+                    reference,
+                    self.calibration_action,
+                    self.model.configuration["experiment"]["MicroscopeState"][
+                        "channels"
+                    ],
+                )
+            except ValueError as error:
+                raise UserVisibleException(str(error)) from error
+            self._focused_microscope.autofocus_stage_reference = reference
+        self._publish_completed_result(focus_position)
+        self._result_published = True
+        return True
 
     def pre_func_data(self):
         """Prepare the autofocus routine."""
@@ -867,8 +992,8 @@ class Autofocus(FeatureBase):
         if self.get_frames_num > self.total_frame_num:
             return frame_ids
 
-    def end_func_data(self):
-        """End the autofocus routine.
+    def end_func_data(self) -> bool:
+        """Make the accepted analysis result available to the signal worker.
 
         Returns
         -------
@@ -877,6 +1002,18 @@ class Autofocus(FeatureBase):
         """
         if self.get_frames_num <= self.total_frame_num:
             return False
+        if self._result_ready.is_set():
+            return True
+        try:
+            self._result_focus = self._analyze_completed_data()
+            self._result_accepted = self._result_focus is not None
+        finally:
+            # Unblock the signal worker on an analysis failure as well as success.
+            self._result_ready.set()
+        return True
+
+    def _analyze_completed_data(self) -> Optional[float]:
+        """Return the accepted final focus estimate, or reject a weak peak."""
 
         # Send the data for plotting via the event queue
         self.model.event_queue.put(("autofocus", [self.plot_data, False, True]))
@@ -926,13 +1063,24 @@ class Autofocus(FeatureBase):
                     f"Autofocus significance test failed: peak {peak:.3f} <= "
                     f"mean+2σ {mu+2*sigma:.3f}"
                 )
-                return True
+                return None
+
+        return float(self.focus_pos)
+
+    def _publish_completed_result(self, focus_position: float) -> None:
+        """Publish settings and calibration metadata after successful final motion.
+
+        Parameters
+        ----------
+        focus_position : float
+            Accepted focus coordinate reached by the signal worker.
+        """
 
         # Update the configuration with the new focus position
         if self.device == "stage":
             self.model.configuration["experiment"]["StageParameters"][
                 self.device_ref
-            ] = self.focus_pos
+            ] = focus_position
 
             # Tell the controller to update the view
             stage_position = dict(
@@ -954,7 +1102,7 @@ class Autofocus(FeatureBase):
             ][self.model.active_microscope_name][zoom]
             for laser in remote_focus_constants.keys():
                 remote_focus_constants[laser]["offset"] = (
-                    float(remote_focus_constants[laser]["offset"]) + self.focus_pos
+                    float(remote_focus_constants[laser]["offset"]) + focus_position
                 )
 
         if self.target_channel:
@@ -963,17 +1111,16 @@ class Autofocus(FeatureBase):
                     "autofocus_complete",
                     {
                         "channel": self.target_channel,
-                        "focus_position": self.focus_pos,
+                        "focus_position": focus_position,
                         "device": self.device,
                         "device_ref": self.device_ref,
                         "calibration_action": self.calibration_action,
                         "reference_channel": self.reference_channel,
                         "set_defocus_for_all_flag": self.set_defocus_for_all_flag,
+                        "calibration_applied": self._calibration_applied,
                     },
                 )
             )
-
-        return self.get_frames_num > self.total_frame_num
 
     def robust_autofocus(self):
         """Robust autofocus routine.

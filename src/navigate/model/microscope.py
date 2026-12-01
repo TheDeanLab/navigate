@@ -46,6 +46,7 @@ import numpy as np
 
 # Local application imports
 from navigate.model.devices.camera.format import CameraImageFormat
+from navigate.model.autofocus_reference import AutofocusStageReference
 from navigate.model.devices.laser.software import (
     SoftwareControlledLaser,
     blank_laser_illumination,
@@ -167,6 +168,8 @@ class Microscope:
 
         #: float: Focus position at the start of acquisition.
         self.acquisition_focus_restore_position = None
+        #: Last successful stage autofocus result, invalidated by later motion.
+        self.autofocus_stage_reference: Optional[AutofocusStageReference] = None
 
         #: Bool: Is a synthetic microscope.
         self.is_synthetic = is_synthetic
@@ -973,7 +976,9 @@ class Microscope:
         """
         return self.exposure_times, self.sweep_times
 
-    def prepare_next_channel(self, update_daq_task_flag: bool = True) -> None:
+    def prepare_next_channel(
+        self, update_daq_task_flag: bool = True, *, apply_defocus: bool = True
+    ) -> None:
         """Prepare the next channel.
 
         This function, `prepare_next_channel`, is responsible for configuring various
@@ -988,6 +993,9 @@ class Microscope:
         ----------
         update_daq_task_flag : bool
             whether to override waveforms in the DAQ (create new tasks)
+        apply_defocus : bool, optional
+            Apply automatic channel defocus. Disable when an acquisition feature
+            supplies the absolute focus target before each exposure.
         """
         curr_channel = self.current_channel
         if self.current_channel == 0:
@@ -1001,7 +1009,9 @@ class Microscope:
             return
 
         channel_key = f"channel_{self.current_channel}"
-        self.prepare_channel(channel_key, update_daq_task_flag)
+        self.prepare_channel(
+            channel_key, update_daq_task_flag, apply_defocus=apply_defocus
+        )
 
     def _publish_defocus_reference(self, channel_key: str = None) -> None:
         """Publish the active zero-defocus reference to the GUI."""
@@ -1048,9 +1058,24 @@ class Microscope:
         self._publish_defocus_reference(channel_key)
 
     def prepare_channel(
-        self, channel_key: str, update_daq_task_flag: bool = True
+        self,
+        channel_key: str,
+        update_daq_task_flag: bool = True,
+        *,
+        apply_defocus: bool = True,
     ) -> None:
-        """Prepare a specific channel independent of selected-channel order."""
+        """Prepare a specific channel independent of selected-channel order.
+
+        Parameters
+        ----------
+        channel_key : str
+            Configured acquisition channel to prepare.
+        update_daq_task_flag : bool, optional
+            Stop and recreate the DAQ tasks for this channel.
+        apply_defocus : bool, optional
+            Infer a focus reference and apply the channel offset. Acquisition
+            features that own absolute focus coordinates disable this step.
+        """
         if self.channels is None:
             self.get_available_channels()
         self.current_channel = int(channel_key[len("channel_") :])
@@ -1085,8 +1110,9 @@ class Microscope:
         if update_daq_task_flag:
             self.daq.prepare_acquisition(channel_key)
 
-        self._ensure_zero_defocus_focus(channel_key, channel)
-        if self.zero_defocus_focus is not None:
+        if apply_defocus:
+            self._ensure_zero_defocus_focus(channel_key, channel)
+        if apply_defocus and self.zero_defocus_focus is not None:
             self.move_stage(
                 {"f_abs": self.zero_defocus_focus + float(channel["defocus"])},
                 wait_until_done=True,
@@ -1331,6 +1357,11 @@ class Microscope:
 
         if _is_movement_cancelled(cancel_event):
             return False
+
+        if pos_dict:
+            # An autofocus result belongs to the sample position at which it was
+            # measured. Autofocus republishes it after its final successful move.
+            self.autofocus_stage_reference = None
 
         if self.cache_stage_positions:
             # cache stage positions in z-stack and customized modes.

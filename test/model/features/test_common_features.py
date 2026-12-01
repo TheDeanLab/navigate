@@ -238,6 +238,7 @@ def test_z_stack_emits_highlight_event_for_active_position(
     feature.defocus = [0.0]
     feature.first_channel_defocus = 0.0
     feature.current_channel_in_list = 0
+    feature._last_focus_position = 0.0
 
     feature.signal_func()
 
@@ -405,6 +406,19 @@ class TestZStack:
 
                     # channel
                     for k in range(len(selected_channels)):
+                        if k:
+                            idx = self.get_next_record("move_stage", idx)
+                            pos_moved = self.model.signal_records[idx][1][0]
+                            assert pos_moved == {
+                                "f_abs": zero_defocus_f_pos
+                                + j * f_step
+                                + selected_channels[k]["defocus"]
+                            }
+                            assert self.model.signal_records[idx][2]["wait_until_done"]
+                            assert (
+                                self.model.signal_records[idx][2]["__test_frame_id"]
+                                == frame_id
+                            )
                         idx = self.get_next_record(change_channel_func_str, idx)
                         prepared_next_channel = True
                         assert (

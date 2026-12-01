@@ -231,13 +231,13 @@ class KIM001Stage(StageBase, IntegratedDevice):
         if axis_abs == -1e50:
             return False
 
+        target_pos = int(axis_abs)
         self.kim_controller.KIM_MoveAbsolute(
-            self.serial_number, self.axes_mapping[axis], int(axis_abs)
+            self.serial_number, self.axes_mapping[axis], target_pos
         )
 
         if wait_until_done:
             stage_pos, n_tries, i = -1e50, 10, 0
-            target_pos = axis_abs
             while (stage_pos != target_pos) and (i < n_tries):
                 # TODO: do we need to request before we get the current position
                 # self.kim_controller.KIM_RequestCurrentPosition(self.serial_number,
@@ -456,23 +456,19 @@ class KST101Stage(StageBase):
         if axis_abs == -1e50:
             return False
 
-        self.kst_controller.KST_SetAbsolutePosition(
-            self.serial_number, int(axis_abs * self.device_unit_scale)
-        )
+        target_units = int(axis_abs * self.device_unit_scale)
+        self.kst_controller.KST_SetAbsolutePosition(self.serial_number, target_units)
         self.kst_controller.KST_MoveAbsolute(self.serial_number)
 
         if wait_until_done:
-            stage_pos, n_tries, i = -1e50, 1000, 0
-            target_pos = axis_abs
-            while (round(stage_pos, 6) != round(target_pos, 6)) and (i < n_tries):
-                stage_pos = (
-                    self.kst_controller.KST_GetCurrentPosition(self.serial_number)
-                    / self.device_unit_scale
+            for _ in range(1000):
+                position_units = self.kst_controller.KST_GetCurrentPosition(
+                    self.serial_number
                 )
-                i += 1
+                if position_units == target_units:
+                    return True
                 time.sleep(0.01)
-            if stage_pos != target_pos:
-                return False
+            return False
         return True
 
     def move_absolute(
@@ -495,13 +491,7 @@ class KST101Stage(StageBase):
             Was the move successful?
         """
 
-        result = True
-        result = (
-            self.move_axis_absolute("f", move_dictionary["f_abs"], wait_until_done),
-            result,
-        )
-
-        return result
+        return self.move_axis_absolute("f", move_dictionary["f_abs"], wait_until_done)
 
     def move_to_position(self, position: float, wait_until_done: bool = False) -> bool:
         """Perform a move to position

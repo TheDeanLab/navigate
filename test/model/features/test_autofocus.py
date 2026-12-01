@@ -525,7 +525,7 @@ class TestAutofocusClass(unittest.TestCase):
         model.active_microscope.prepare_channel.assert_not_called()
         model.active_microscope.prepare_next_channel.assert_called_once_with()
 
-    def test_end_func_data_reports_best_focus_for_channel(self):
+    def test_end_func_data_defers_completion_until_signal_motion(self):
         model = DummyModel()
         model.event_queue = MagicMock()
         model.logger = MagicMock()
@@ -544,18 +544,12 @@ class TestAutofocusClass(unittest.TestCase):
 
         autofocus.end_func_data()
 
-        model.event_queue.put.assert_any_call(
-            (
-                "autofocus_complete",
-                {
-                    "channel": "channel_2",
-                    "focus_position": 123.4,
-                    "device": "stage",
-                    "device_ref": "f",
-                    "calibration_action": "populate_defocus",
-                    "reference_channel": "channel_1",
-                    "set_defocus_for_all_flag": False,
-                },
+        self.assertTrue(autofocus._result_ready.is_set())
+        self.assertEqual(autofocus._result_focus, 123.4)
+        self.assertFalse(
+            any(
+                call.args[0][0] == "autofocus_complete"
+                for call in model.event_queue.put.call_args_list
             )
         )
 

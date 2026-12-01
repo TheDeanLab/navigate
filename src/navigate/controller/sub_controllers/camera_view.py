@@ -56,6 +56,7 @@ from navigate.tools.file_functions import get_ram_info
 from navigate.config import get_navigate_path, update_config_dict
 from navigate.tools.decorators import performance_monitor
 from navigate.view.theme import get_theme_color, get_theme_font
+from navigate.view.custom_widgets.mouse_wheel import wheel_steps
 
 # Logger Setup
 p = __name__.split(".")[1]
@@ -222,7 +223,11 @@ class BaseViewController(GUIController, ABaseViewController):
 
         #: Optional[np.ndarray]: latest queued frame waiting to render.
         self._pending_display_image = None
-        #: Optional[str]: after_idle callback id for coalesced display updates.
+        #: Optional[tuple[int, int, int]]: identity of the queued camera frame.
+        self._pending_frame_context = None
+        #: Optional[tuple[int, int, int]]: identity of the frame being rendered.
+        self._display_frame_context = None
+        #: Optional[str]: Tk callback id for coalesced display updates.
         self._display_after_id = None
 
         #: int: The maximum counts of the image.
@@ -967,28 +972,30 @@ class BaseViewController(GUIController, ABaseViewController):
             logger.info("Autoscale Disabled")
             self.update_min_max_counts(display=display)
 
-    def try_to_display_image(self, image: np.ndarray) -> None:
-        """Try to display an image using a coalesced main-thread callback.
+    def try_to_display_image(
+        self, image: np.ndarray, *, frame_context: Optional[tuple[int, int, int]] = None
+    ) -> None:
+        """Queue the latest frame and its identity for a rate-limited Tk redraw.
 
-        The latest frame wins if multiple arrive before the next GUI idle cycle.
-        Also rate-limits enqueues to `self.max_fps` (default 20 Hz).
+        Parameters
+        ----------
+        image : np.ndarray
+            Incoming image.
+        frame_context : tuple[int, int, int], optional
+            Channel index, slice index, and revision belonging to this image.
         """
-
-        # Throttle to max_fps (0 disables throttle)
-        now = time.perf_counter()
-        if (
-            self._min_frame_interval > 0.0
-            and (now - self._last_enqueue_time) < self._min_frame_interval
-        ):
-            # If we are receiving frames faster than the max_fps, drop this frame.
-            return
-        self._last_enqueue_time = now
-
-        # Keep only the most recent image until the next idle cycle.
         self._pending_display_image = image
-        if not self._is_display_visible():
+        self._pending_frame_context = frame_context
+        if not self._is_display_visible() or self._display_after_id is not None:
             return
-        if self._display_after_id is None:
+        remaining = self._min_frame_interval - (
+            time.perf_counter() - self._last_enqueue_time
+        )
+        if remaining > 0:
+            self._display_after_id = self.view.after(
+                max(1, int(np.ceil(remaining * 1000))), self._flush_pending_display
+            )
+        else:
             self._display_after_id = self.view.after_idle(self._flush_pending_display)
 
     def _flush_pending_display(self) -> None:
@@ -997,9 +1004,11 @@ class BaseViewController(GUIController, ABaseViewController):
         if not self._is_display_visible():
             return
         image = self._pending_display_image
+        self._display_frame_context = self._pending_frame_context
         self._pending_display_image = None
         if image is None:
             return
+        self._last_enqueue_time = time.perf_counter()
         try:
             self.display_image(image)
         except Exception as e:
@@ -1111,6 +1120,12 @@ class BaseViewController(GUIController, ABaseViewController):
         camera_parameters : dict
             Camera parameters.
         """
+        if self._display_after_id is not None:
+            self.view.after_cancel(self._display_after_id)
+            self._display_after_id = None
+        self._pending_display_image = None
+        self._pending_frame_context = None
+        self._display_frame_context = None
         self.image_count = 0  # was image_counter
         self.slice_index = 0
         self.image_mode = microscope_state["image_mode"]
@@ -1364,14 +1379,37 @@ class BaseViewController(GUIController, ABaseViewController):
         y_end_index = int(y_start_index + self.zoom_height)
 
         y_slice = slice(
-            int(y_start_index * self.canvas_height_scale),
-            int(y_end_index * self.canvas_height_scale),
+            self._canvas_to_image_index(y_start_index, self.canvas_height_scale),
+            self._canvas_to_image_index(y_end_index, self.canvas_height_scale),
         )
         x_slice = slice(
-            int(x_start_index * self.canvas_width_scale),
-            int(x_end_index * self.canvas_width_scale),
+            self._canvas_to_image_index(x_start_index, self.canvas_width_scale),
+            self._canvas_to_image_index(x_end_index, self.canvas_width_scale),
         )
         return y_slice, x_slice
+
+    @staticmethod
+    def _canvas_to_image_index(index: int, scale: float) -> int:
+        """Map a canvas pixel index to an image index.
+
+        ``canvas_size * (image_size / canvas_size)`` can land just below an integer
+        (for example ``474 * (32 / 474) == 31.999999999999996``). Plain truncation
+        would then drop the image's last row or column, so a small tolerance is
+        applied before flooring.
+
+        Parameters
+        ----------
+        index : int
+            Canvas pixel index.
+        scale : float
+            Image pixels per canvas pixel.
+
+        Returns
+        -------
+        int
+            Image pixel index.
+        """
+        return int(np.floor(index * scale + 1e-6))
 
     def _crop_image_with_zoom(
         self,
@@ -1713,40 +1751,36 @@ class BaseViewController(GUIController, ABaseViewController):
             f"Min and Max counts scaled to, {self.min_counts}, {self.max_counts}"
         )
 
-    def mouse_wheel(self, event: tk.Event) -> None:
-        """Digitally zooms in or out on the image upon scroll wheel event.
-
-        Sets the self.zoom_value between 0.05 and 1 in .05 unit steps.
+    def mouse_wheel(self, event: tk.Event) -> str:
+        """Zoom at the pointer; wheel up zooms in and wheel down zooms out.
 
         Parameters
         ----------
         event : tk.Event
-            num = 4 is zoom out.
-            num = 5 is zoom in.
-            x, y location.  0,0 is top left corner.
+            MouseWheel or X11 Button-4/Button-5 event in canvas coordinates.
+
+        Returns
+        -------
+        str
+            Stop the event from also scrolling the enclosing window.
         """
-        if event.x >= self.canvas_width or event.y >= self.canvas_height:
-            return
+        steps = wheel_steps(event)
+        if not steps or not (
+            0 <= event.x < self.canvas_width and 0 <= event.y < self.canvas_height
+        ):
+            return "break"
+        factor = 1.05 if steps > 0 else 1 / 1.05
+        width, height = self.zoom_width / factor, self.zoom_height / factor
+        if min(width, height) < 5:
+            return "break"
         self.zoom_offset = np.array([[int(event.x)], [int(event.y)]])
-        delta = 120 if platform.system() != "Darwin" else 1
-        threshold = event.delta / delta
-        if (event.num == 4) or (threshold > 0):
-            # Zoom out event.
-            self.zoom_value = 0.95
-        if (event.num == 5) or (threshold < 0):
-            # Zoom in event.
-            self.zoom_value = 1.05
-
-        self.zoom_scale *= self.zoom_value
-        self.zoom_width /= self.zoom_value
-        self.zoom_height /= self.zoom_value
-
-        if self.zoom_width > self.canvas_width or self.zoom_height > self.canvas_height:
+        self.zoom_value = factor
+        self.zoom_scale *= factor
+        self.zoom_width, self.zoom_height = width, height
+        if width > self.canvas_width or height > self.canvas_height:
             self.reset_display(display_flag=False, reset_crosshair=False)
-        elif self.zoom_width < 5 or self.zoom_height < 5:
-            return
-
         self._redraw_current_view()
+        return "break"
 
 
 class CameraViewController(BaseViewController):
@@ -1793,6 +1827,8 @@ class CameraViewController(BaseViewController):
         self._latest_slice_idx = 0
         #: dict: Per-channel/slice revision counters for overlay cache signatures.
         self._channel_slice_revision: Dict[tuple[int, int], int] = {}
+        #: list[set[int]]: Planes written per channel during the current volume.
+        self._overlay_volume_planes: list[set[int]] = []
 
         #: int: The number of frames to average.
         self.rolling_frames = 1
@@ -1873,7 +1909,7 @@ class CameraViewController(BaseViewController):
         """Disable single-channel selectors while overlay mode is active."""
         if self.display_state != "Slice":
             return
-        if self._has_selected_channels():
+        if self._should_use_overlay_mode():
             self.view.live_frame.channel.configure(state="disabled")
         else:
             self.view.live_frame.channel.state(["!disabled", "readonly"])
@@ -1886,18 +1922,73 @@ class CameraViewController(BaseViewController):
         elif self._pending_display_image is not None:
             self._request_display_if_needed()
         elif self.spooled_images is not None:
-            latest_image = self.spooled_images.load_image(
-                channel=int(getattr(self, "_latest_channel_idx", 0)),
-                slice_index=int(getattr(self, "_latest_slice_idx", 0)),
-            )
-            if latest_image is not None:
-                self.display_image(latest_image)
+            # Redraw the frame last shown. In overlay mode the newest frame may
+            # belong to a plane that is not complete yet.
+            context = self._display_frame_context
+            if context is None:
+                channel = int(getattr(self, "_latest_channel_idx", 0))
+                plane = int(getattr(self, "_latest_slice_idx", 0))
+            else:
+                channel, plane = int(context[0]), int(context[1])
+            image = self.spooled_images.load_image(channel=channel, slice_index=plane)
+            if image is not None:
+                self._display_frame_context = (
+                    channel,
+                    plane,
+                    self._channel_slice_revision.get((channel, plane), 0),
+                )
+                self.display_image(image)
 
     def _get_overlay_target_slice(self) -> int:
         """Get the current slice index used for camera overlay composition."""
         if self.display_state == "Slice":
             return int(self.view.slider.get())
+        context = getattr(self, "_display_frame_context", None)
+        if context is not None:
+            return int(context[1])
         return int(getattr(self, "_latest_slice_idx", 0))
+
+    def _channels_interleave_per_plane(self) -> bool:
+        """Return whether every channel is acquired at a plane before the next one.
+
+        Mirrors the ordering used by ``identify_channel_index_and_slice``.
+        """
+        image_mode = getattr(self, "image_mode", None)
+        return image_mode in ["live", "single"] or (
+            image_mode != "customized"
+            and getattr(self, "stack_cycling_mode", None) == "per_z"
+        )
+
+    def _overlay_required_channels(self) -> set[int]:
+        """Return channel indices an overlay plane must contain before drawing.
+
+        Per Z volumes require every channel, so one composite is drawn per finished
+        plane. Otherwise channels are acquired one stack at a time, so only channels
+        that have started in the current volume are required; a channel whose stack
+        has not begun is left out instead of blocking the display.
+        """
+        planes = self._overlay_volume_planes
+        if self._channels_interleave_per_plane():
+            return set(range(len(self.selected_channels or [])))
+        return {index for index, acquired in enumerate(planes) if acquired}
+
+    def _overlay_plane_ready(self, plane: int) -> bool:
+        """Return whether ``plane`` can be composited from the current volume.
+
+        Parameters
+        ----------
+        plane : int
+            Slice index to test.
+
+        Returns
+        -------
+        bool
+            True when at least one channel and every required channel have a frame
+            for ``plane`` in the current volume.
+        """
+        planes = self._overlay_volume_planes
+        present = {index for index, acquired in enumerate(planes) if plane in acquired}
+        return bool(present) and self._overlay_required_channels() <= present
 
     def _collect_camera_overlay_channels(
         self,
@@ -1905,61 +1996,69 @@ class CameraViewController(BaseViewController):
     ) -> tuple[Dict[str, np.ndarray], Dict[str, Any], bool]:
         """Collect one image/signature per selected channel for camera overlay.
 
+        Only frames written during the current volume are used, so a new position
+        or timepoint is never composited with another volume's channels.
+
         Parameters
         ----------
         current_image : Optional[np.ndarray]
-            Optional latest incoming image. When provided, this is used for the
-            matching latest channel/slice tuple to avoid an immediate spool reload.
+            Optional image being displayed. When it is the newest write for the
+            frame in ``_display_frame_context``, it is used instead of reloading
+            that frame from the spool.
 
         Returns
         -------
         tuple[Dict[str, np.ndarray], Dict[str, Any], bool]
-            ``(channel_images, channel_signatures, all_channels_available)`` where
-            ``all_channels_available`` is True only when every selected channel has
-            data for the target slice.
+            ``(channel_images, channel_signatures, ready)`` where ``ready`` is True
+            when at least one channel and every channel required by
+            ``_overlay_required_channels`` have data for the target slice.
         """
         channel_images: Dict[str, np.ndarray] = {}
         channel_signatures: Dict[str, Any] = {}
-        all_channels_available = True
+        ready = True
         if not isinstance(self.selected_channels, list):
             return channel_images, channel_signatures, False
 
-        target_slice = self._get_overlay_target_slice()
-        latest_channel_idx = int(getattr(self, "_latest_channel_idx", 0))
-        latest_slice_idx = int(getattr(self, "_latest_slice_idx", target_slice))
+        target_slice = int(self._get_overlay_target_slice())
+        planes = self._overlay_volume_planes
+        required = self._overlay_required_channels()
+        context = (
+            getattr(self, "_display_frame_context", None)
+            if current_image is not None
+            else None
+        )
+        revisions = getattr(self, "_channel_slice_revision", {})
 
         for channel_idx, channel_name in enumerate(self.selected_channels):
-            if (
-                current_image is not None
-                and channel_idx == latest_channel_idx
-                and latest_slice_idx == target_slice
-            ):
-                image = current_image
-            else:
-                image = self.spooled_images.load_image(
-                    channel=channel_idx,
-                    slice_index=target_slice,
-                )
+            revision = int(revisions.get((channel_idx, target_slice), 0))
+            image = None
+            if channel_idx < len(planes) and target_slice in planes[channel_idx]:
+                if context is not None and tuple(context) == (
+                    channel_idx,
+                    target_slice,
+                    revision,
+                ):
+                    image = current_image
+                else:
+                    image = self.spooled_images.load_image(
+                        channel=channel_idx,
+                        slice_index=target_slice,
+                    )
             if image is None:
-                all_channels_available = False
+                if channel_idx in required:
+                    ready = False
                 continue
             channel_images[channel_name] = self.flip_image(image)
-            revision = int(
-                getattr(self, "_channel_slice_revision", {}).get(
-                    (channel_idx, int(target_slice)),
-                    0,
-                )
-            )
             channel_signatures[channel_name] = (
                 "camera",
                 channel_idx,
-                int(target_slice),
+                target_slice,
                 revision,
             )
 
-        if len(channel_images) != len(self.selected_channels):
-            all_channels_available = False
-        return channel_images, channel_signatures, all_channels_available
+        if not channel_images:
+            ready = False
+        return channel_images, channel_signatures, ready
 
     def _build_camera_channel_signature(
         self,
@@ -1989,50 +2088,47 @@ class CameraViewController(BaseViewController):
         image : np.ndarray
             Image data.
         """
+        # A new position/timepoint starts when the previous volume is complete;
+        # frames spooled for it must no longer be composited.
+        if self.image_count == self.total_images_per_volume:
+            self._reset_overlay_volume()
+
         # Identify the channel index and slice index, update GUI.
         channel_idx, slice_idx = self.identify_channel_index_and_slice()
         self._latest_channel_idx = channel_idx
         self._latest_slice_idx = slice_idx
         key = (channel_idx, slice_idx)
         self._channel_slice_revision[key] = self._channel_slice_revision.get(key, 0) + 1
-        self.image_metrics["Channel"].set(int(self.selected_channels[channel_idx][2:]))
 
         # Save the image to the spooled image loader.
         self.spooled_images.save_image(
             image=image, channel=channel_idx, slice_index=slice_idx
         )
+        if channel_idx < len(self._overlay_volume_planes):
+            self._overlay_volume_planes[channel_idx].add(slice_idx)
 
-        # Update image according to the display state.
+        # Keep the channel identity with the pixels through delayed/coalesced draws.
+        context = (channel_idx, slice_idx, self._channel_slice_revision[key])
         self.display_state = self.view.live_frame.live.get()
+        overlay = self._should_use_overlay_mode()
+        # In overlay mode, queue only frames that complete a drawable plane. An
+        # incomplete plane leaves the last drawable frame queued, so coalescing
+        # never replaces it with a frame that cannot be drawn.
+        if overlay and not self._overlay_plane_ready(slice_idx):
+            return
         if self.display_state == "Live":
-            if self._should_use_overlay_mode():
-                super().try_to_display_image(image)
-            elif self._has_selected_channels():
-                active_channel = self._get_multichannel_active_channel()
-                if (
-                    active_channel in self.selected_channels
-                    and channel_idx == self.selected_channels.index(active_channel)
-                ):
-                    super().try_to_display_image(image)
-            else:
-                super().try_to_display_image(image)
-
+            super().try_to_display_image(image, frame_context=context)
         elif self.display_state == "Slice":
             requested_slice = self.view.slider.get()
-            if self._should_use_overlay_mode():
-                if slice_idx == requested_slice:
-                    super().try_to_display_image(image)
-            else:
-                if self._has_selected_channels():
-                    active_channel = self._get_multichannel_active_channel()
-                    if active_channel not in self.selected_channels:
-                        return
-                    requested_channel = self.selected_channels.index(active_channel)
-                else:
-                    requested_channel = self.view.live_frame.channel.get()
-                    requested_channel = int(requested_channel[-1]) - 1
-                if slice_idx == requested_slice and channel_idx == requested_channel:
-                    super().try_to_display_image(image)
+            requested_channel = self.view.live_frame.channel.get()
+            if slice_idx == requested_slice and (
+                overlay or self.selected_channels[channel_idx] == requested_channel
+            ):
+                super().try_to_display_image(image, frame_context=context)
+
+    def _reset_overlay_volume(self) -> None:
+        """Forget which planes were written, at the start of a new volume."""
+        self._overlay_volume_planes = [set() for _ in self.selected_channels or []]
 
     def initialize_non_live_display(
         self, microscope_state: dict, camera_parameters: dict
@@ -2048,6 +2144,7 @@ class CameraViewController(BaseViewController):
         """
         super().initialize_non_live_display(microscope_state, camera_parameters)
         self._channel_slice_revision = {}
+        self._reset_overlay_volume()
         self.view.live_frame.channel["values"] = self.selected_channels
         self.view.live_frame.channel.set(self.selected_channels[0])
         self._configure_display_mode_controls()
@@ -2070,6 +2167,12 @@ class CameraViewController(BaseViewController):
     def slider_update(self, *_) -> None:
         """Updates the image when the slider is moved."""
 
+        # An explicit slice/channel choice supersedes any delayed live redraw.
+        if self._display_after_id is not None:
+            self.view.after_cancel(self._display_after_id)
+            self._display_after_id = None
+        self._pending_display_image = None
+        self._pending_frame_context = None
         slider_index = self.view.slider.get()
         if self._should_use_overlay_mode():
             (
@@ -2090,14 +2193,10 @@ class CameraViewController(BaseViewController):
             self.update_max_counts()
             return
 
-        if self._has_selected_channels():
-            active_channel = self._get_multichannel_active_channel()
-            if active_channel not in self.selected_channels:
-                return
-            channel_index = self.selected_channels.index(active_channel)
-        else:
-            channel_index = self.view.live_frame.channel.get()
-            channel_index = self.selected_channels.index(channel_index)
+        active_channel = self.view.live_frame.channel.get()
+        if active_channel not in self.selected_channels:
+            return
+        channel_index = self.selected_channels.index(active_channel)
         image = self.spooled_images.load_image(
             channel=channel_index, slice_index=slider_index
         )
@@ -2107,9 +2206,7 @@ class CameraViewController(BaseViewController):
 
         self.image = self.flip_image(image)
         if self._has_selected_channels():
-            active_channel = self._get_multichannel_active_channel()
-            if active_channel not in self.selected_channels:
-                return
+            self.image_metrics["Channel"].set(int(active_channel[2:]))
             channel_signature = self._build_camera_channel_signature(
                 channel_index=channel_index,
                 slice_index=slider_index,
@@ -2134,13 +2231,15 @@ class CameraViewController(BaseViewController):
         if self.number_of_slices == 0:
             return
 
+        previous_state = self.display_state
         self.display_state = self.view.live_frame.live.get()
         if self.display_state == "Live":
             self.view.slider.configure(state="disabled")
             self.view.slider.grid_remove()
             self.view.live_frame.channel.configure(state="disabled")
         else:
-            self.view.slider.set(1)
+            if previous_state != "Slice":
+                self.view.slider.set(1)
             self.view.slider.configure(
                 from_=1,
                 to=self.number_of_slices,
@@ -2148,7 +2247,7 @@ class CameraViewController(BaseViewController):
             )
             self.view.slider.configure(state="normal")
             self.view.slider.grid()
-            if self._has_selected_channels():
+            if self._should_use_overlay_mode():
                 self.view.live_frame.channel.configure(state="disabled")
             else:
                 self.view.live_frame.channel.state(["!disabled", "readonly"])
@@ -2220,9 +2319,9 @@ class CameraViewController(BaseViewController):
         acquired data.
         """
         # record the max without rescanning the full frame
-        self.max_intensity_history[
-            self._max_intensity_history_idx
-        ] = self._last_frame_display_max
+        self.max_intensity_history[self._max_intensity_history_idx] = (
+            self._last_frame_display_max
+        )
         self._max_intensity_history_idx = (self._max_intensity_history_idx + 1) % 32
 
         # Get the number of frames to average from the VIEW
@@ -2269,6 +2368,19 @@ class CameraViewController(BaseViewController):
         image : np.ndarray
             Image data.
         """
+        active_channel = None
+        channel_signature = None
+        if self._has_selected_channels():
+            context = self._display_frame_context
+            if context is None:
+                channel_index = int(getattr(self, "_latest_channel_idx", 0))
+                plane = int(getattr(self, "_latest_slice_idx", 0))
+                revision = self._channel_slice_revision.get((channel_index, plane), 0)
+            else:
+                channel_index, plane, revision = context
+            active_channel = self.selected_channels[channel_index]
+            self.image_metrics["Channel"].set(int(active_channel[2:]))
+            channel_signature = ("camera", channel_index, plane, revision)
         if self._should_use_overlay_mode():
             self._sync_overlay_cache_from_controls()
             (
@@ -2290,16 +2402,8 @@ class CameraViewController(BaseViewController):
 
         self.image = self.flip_image(image)
 
-        if self._has_selected_channels():
+        if active_channel is not None:
             self._sync_overlay_cache_from_controls()
-            active_channel = self._get_multichannel_active_channel()
-            if active_channel not in self.selected_channels:
-                return
-            channel_index = self.selected_channels.index(active_channel)
-            channel_signature = self._build_camera_channel_signature(
-                channel_index=channel_index,
-                slice_index=int(getattr(self, "_latest_slice_idx", 0)),
-            )
             img_out = self._render_single_multichannel_frame(
                 active_channel,
                 self.image,
@@ -2594,9 +2698,7 @@ class MIPViewController(BaseViewController):
         image_dtype = (
             frame.dtype
             if frame.dtype in (np.dtype("uint8"), np.dtype("uint16"))
-            else xy_mip.dtype
-            if xy_mip is not None
-            else np.dtype("uint16")
+            else xy_mip.dtype if xy_mip is not None else np.dtype("uint16")
         )
         needs_realloc = (
             xy_mip is None

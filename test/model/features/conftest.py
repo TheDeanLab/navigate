@@ -79,6 +79,8 @@ class RecordObj:
             return ["x", "y", "z", "theta", "f"]
         print("* calling", self.name_list, args, kwargs)
         self.record_list.append((self.name_list, args, kwargs))
+        if self.name_list == "move_stage":
+            return True
 
 
 class DummyModelToTestFeatures:

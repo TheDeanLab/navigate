@@ -34,6 +34,7 @@ import time
 import ast
 from functools import reduce
 from threading import Lock
+from typing import TYPE_CHECKING
 import logging
 from multiprocessing.managers import ListProxy
 import json
@@ -44,6 +45,10 @@ import json
 from .image_writer import ImageWriter
 from navigate.config.configuration_schema import CollectionSpec, SettingSpec
 from navigate.model.features.base import FeatureBase
+from navigate.model.autofocus_reference import (
+    AutofocusStageReference,
+    resolve_autofocus_focus,
+)
 from navigate.tools.common_functions import VariableWithLock
 from navigate.model.waveforms import remote_focus_ramp
 from navigate.tools.stack_geometry import (
@@ -54,7 +59,11 @@ from navigate.tools.stack_geometry import (
     stack_position,
 )
 from navigate.model.stack_acquisition import RelativeStackPlan
+from navigate.model.utils.exceptions import UserVisibleException
 from navigate.tools.stack_progress import StackProgressPlan, StackProgressTracker
+
+if TYPE_CHECKING:
+    from navigate.model.model import Model
 
 # Logger Setup
 p = __name__.split(".")[1]
@@ -776,21 +785,26 @@ class PrepareNextChannel(FeatureBase):
       channel preparation process, specifically the main preparation function.
     """
 
-    def __init__(self, model):
+    def __init__(self, model: "Model", *, apply_defocus: bool = True) -> None:
         """Initialize the PrepareNextChannel class.
 
         Parameters
         ----------
         model : MicroscopeModel
             The microscope model object used for channel preparation.
+        apply_defocus : bool, optional
+            Apply automatic focus offsets on the active microscope. Virtual
+            microscopes retain their independent channel preparation.
         """
         #: MicroscopeModel: Microscope model associated with the channel preparation.
         self.model = model
+        #: bool: Whether active-microscope preparation owns channel focus.
+        self.apply_defocus = apply_defocus
 
         #: dict: A dictionary defining the configuration for the channel preparation
         self.config_table = {"signal": {"main": self.signal_func}}
 
-    def signal_func(self):
+    def signal_func(self) -> bool:
         """Prepare virtual and active microscopes for the next imaging channel.
 
         This method prepares virtual microscopes, if any, followed by the active
@@ -805,7 +819,10 @@ class PrepareNextChannel(FeatureBase):
         for microscope_name in self.model.virtual_microscopes:
             self.model.virtual_microscopes[microscope_name].prepare_next_channel()
 
-        self.model.active_microscope.prepare_next_channel()
+        if self.apply_defocus:
+            self.model.active_microscope.prepare_next_channel()
+        else:
+            self.model.active_microscope.prepare_next_channel(apply_defocus=False)
 
         return True
 
@@ -1369,7 +1386,8 @@ class ZStackAcquisition(FeatureBase):
         if saving_flag:
             self.image_writer = ImageWriter(model, sub_dir=saving_dir)
 
-        self.prepare_next_channel = PrepareNextChannel(model)
+        # The generic stack supplies an absolute focus target for every frame.
+        self.prepare_next_channel = PrepareNextChannel(model, apply_defocus=False)
 
         #: dict: A dictionary defining the configuration for the z-stack acquisition
         self.config_table = {
@@ -1507,6 +1525,13 @@ class ZStackAcquisition(FeatureBase):
         pos_dict = self.model.get_stage_position()
         self.restore_z = pos_dict[f"{self.primary_z_axis}_pos"]
         self.restore_f = pos_dict[f"{self.primary_f_axis}_pos"]
+        self._last_focus_position = self.restore_f
+        reference = getattr(
+            self.model.active_microscope, "autofocus_stage_reference", None
+        )
+        self._restore_autofocus_reference = (
+            reference if isinstance(reference, AutofocusStageReference) else None
+        )
         self.pre_position = {
             axis: float(pos_dict[f"{axis}_pos"]) for axis in self.stage_axes
         }
@@ -1527,10 +1552,21 @@ class ZStackAcquisition(FeatureBase):
                 [float(pos_dict[f"{axis}_pos"]) for axis in self.stage_axes]
             ]
 
+            current_focus = float(pos_dict[f"{self.primary_f_axis}_pos"])
+            if self.get_origin or (
+                "stack_focus_origin" not in microscope_state
+                and not isinstance(plan, RelativeStackPlan)
+            ):
+                current_focus = resolve_autofocus_focus(
+                    self.model.active_microscope,
+                    self.primary_f_axis,
+                    current_focus,
+                    microscope_state["channels"],
+                )
             reference = StackReference.for_single_position(
                 microscope_state,
                 float(pos_dict[f"{self.primary_z_axis}_pos"]),
-                float(pos_dict[f"{self.primary_f_axis}_pos"]),
+                current_focus,
                 use_current=self.get_origin,
             )
             if isinstance(plan, RelativeStackPlan):
@@ -1711,26 +1747,48 @@ class ZStackAcquisition(FeatureBase):
                 self.model.pause_data_thread()
                 data_thread_is_paused = True
 
-            self.model.move_stage(pos_dict, wait_until_done=True)
+            if not self.model.move_stage(pos_dict, wait_until_done=True):
+                if data_thread_is_paused:
+                    self.model.resume_data_thread()
+                self.should_pause_data_thread = False
+                raise UserVisibleException(
+                    "The stack could not reach the next sample position. "
+                    "Acquisition stopped before exposure."
+                )
 
-        # Potentially pause the data thread and move z, f position
+        # Every exposure has an explicit focus target, including channel changes
+        # at the same Z. Channel preparation does not move the active focus axis.
+        stack_pos = {f"{self.primary_f_axis}_abs": self.current_focus_position}
         if self.need_to_move_z_position:
-            if self.should_pause_data_thread and not data_thread_is_paused:
-                self.model.pause_data_thread()
-                logger.info("Data thread paused.")
-
-            stack_pos = [
-                (f"{self.primary_z_axis}_abs", self.current_z_position),
-                (f"{self.primary_f_axis}_abs", self.current_focus_position),
-            ]
+            stack_pos[f"{self.primary_z_axis}_abs"] = self.current_z_position
             for axis, offset in self.secondary_stack_settings.items():
-                stack_pos.append((f"{axis}_abs", self.current_z_position + offset))
+                stack_pos[f"{axis}_abs"] = self.current_z_position + offset
 
-            start_time = time.perf_counter_ns()
-            self.model.move_stage(
-                dict(stack_pos),
-                wait_until_done=True,
+        focus_delta = self.current_focus_position - self._last_focus_position
+        self.should_pause_data_thread = (
+            self.should_pause_data_thread
+            or stage_move_requires_pause(
+                [focus_delta],
+                self.stage_distance_threshold,
+                focus_delta if self.primary_f_axis == "theta" else 0.0,
             )
+        )
+
+        if self.should_pause_data_thread and not data_thread_is_paused:
+            self.model.pause_data_thread()
+            data_thread_is_paused = True
+        start_time = time.perf_counter_ns()
+        try:
+            if not self.model.move_stage(stack_pos, wait_until_done=True):
+                raise UserVisibleException(
+                    f"The stack could not reach its Z/focus target {stack_pos}. "
+                    "Acquisition stopped before exposure."
+                )
+            self._last_focus_position = self.current_focus_position
+        finally:
+            if data_thread_is_paused:
+                self.model.resume_data_thread()
+            self.should_pause_data_thread = False
             logger.performance(
                 json.dumps(
                     {
@@ -1740,10 +1798,6 @@ class ZStackAcquisition(FeatureBase):
                     }
                 )
             )
-
-        if self.should_pause_data_thread:
-            self.model.resume_data_thread()
-            self.should_pause_data_thread = False
 
         self.model.mark_saving_flags([self.model.frame_id])
 
@@ -1823,10 +1877,36 @@ class ZStackAcquisition(FeatureBase):
             ]
             for axis, offset in self.secondary_stack_settings.items():
                 stack_pos.append((f"{axis}_abs", self.restore_z + offset))
-            self.model.move_stage(
+            # A returned single-position autofocus origin still belongs to its
+            # measured channel on the next acquisition. Republish provenance only
+            # after the entire original sample position has been reached.
+            restore_reference = self._restore_autofocus_reference
+            if (
+                len(self.positions) != 1
+                or any(
+                    self.current_position[axis] != self.pre_position[axis]
+                    for axis in self.tiling_axes
+                )
+                or any(
+                    self.restore_z + offset != self.pre_position[axis]
+                    for axis, offset in self.secondary_stack_settings.items()
+                )
+            ):
+                restore_reference = None
+            restored = self.model.move_stage(
                 dict(stack_pos),
-                wait_until_done=not self.model.is_data_thread_on,
+                wait_until_done=(
+                    restore_reference is not None or not self.model.is_data_thread_on
+                ),
             )  # Update position
+            if not restored:
+                raise UserVisibleException(
+                    "The stack could not restore its starting Z/focus position."
+                )
+            if restore_reference is not None and not self.model.stop_acquisition:
+                self.model.active_microscope.autofocus_stage_reference = (
+                    restore_reference
+                )
 
             if not self.model.is_data_thread_on:
                 self.model.grab_image(
@@ -1942,6 +2022,8 @@ class ASIZStackAcquisition(ZStackAcquisition):
         super().__init__(
             model, get_origin, saving_flag, saving_dir, force_multiposition
         )
+        # Hardware-driven scans retain their existing channel focus preparation.
+        self.prepare_next_channel = PrepareNextChannel(model)
         self.current_pos_dict = None
 
     def pre_signal_func(self) -> None:

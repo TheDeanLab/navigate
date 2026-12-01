@@ -341,9 +341,9 @@ class TestStageASI:
         self.stage_configuration["stage"]["hardware"]["axes_mapping"] = axes_mapping
         asi_stage = self.build_device_connection()
         stage = ASIStage(self.microscope_name, asi_stage, self.configuration)
-        self.random_multiple_axes_test(stage)
+        self.random_multiple_axes_test(stage, strict_limits=True)
         stage.stage_limits = False
-        self.random_multiple_axes_test(stage)
+        self.random_multiple_axes_test(stage, strict_limits=True)
 
     def test_theta_speed_override_only_sets_theta_axis(self):
         self.stage_configuration["stage"]["hardware"]["axes"] = ["theta"]

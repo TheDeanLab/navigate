@@ -349,45 +349,19 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
                 f"ASI stage move axis absolute failed or is trying to move out of "
                 f"range: {e}"
             )
-            logger.exception("ASI Stage Exception", e)
+            logger.exception("ASI stage move failed: %s", e)
             return False
 
         if wait_until_done:
             return self._wait_for_move([axis])
         return True
 
-    def verify_move(self, move_dictionary: dict[str, float]) -> dict[str, float]:
-        """Don't submit a move command for axes that aren't moving.
-        The Tiger controller wait time for each axis is additive.
-
-        Parameters
-        ----------
-        move_dictionary : dict
-            A dictionary of values required for movement. Includes 'x_abs', etc. for
-            one or more axes. Expect values in micrometers, except for theta, which is
-            in degrees.
-
-        Returns
-        -------
-        res_dict : dict
-            A dictionary of values required for movement. Includes 'x_abs', etc. for
-            one or more axes. Expect values in micrometers, except for theta, which is
-            in degrees.
-        """
-        res_dict = {}
-        for axis, val in move_dictionary.items():
-            curr_pos = getattr(self, f"{axis}_pos", None)
-            if curr_pos != val:
-                res_dict[axis] = val
-        return res_dict
-
     def move_absolute(
         self, move_dictionary: dict[str, float], wait_until_done: bool = False
     ) -> bool:
         """Move Absolute Method.
 
-        XYZ Values should remain in microns for the ASI API
-        Theta Values are not accepted.
+        Coordinates are supplied in micrometers, or degrees for theta.
 
         Parameters
         ----------
@@ -402,12 +376,16 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
         -------
         success : bool
             Was the move successful?
+
+        Notes
+        -----
+        Send every validated target, including targets equal to the last readback.
+        Cached axis positions can be stale after single-axis moves or moves through
+        another wrapper sharing this controller. They cannot establish that an axis
+        is already at its requested position.
         """
-        abs_pos_dict = self.verify_abs_position(move_dictionary)
+        abs_pos_dict = self.verify_abs_position(move_dictionary, is_strict=True)
         if not abs_pos_dict:
-            return False
-        abs_pos_dict = self.verify_move(abs_pos_dict)
-        if len(abs_pos_dict) == 0:
             return False
 
         # This is to account for the asi 1/10 of a micron units
@@ -422,7 +400,7 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
                 f"ASI stage move axis absolute failed or is trying to move out of "
                 f"range: {e}"
             )
-            logger.exception("ASI Stage Exception", e)
+            logger.exception("ASI stage move failed: %s", e)
             return False
         if wait_until_done:
             return self._wait_for_move(list(abs_pos_dict.keys()))

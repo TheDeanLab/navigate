@@ -36,6 +36,8 @@ import random
 # Third Party Imports
 import pytest
 
+from navigate.model.devices.stage.base import StageBase
+
 
 @pytest.fixture(scope="module")
 def stage_configuration():
@@ -107,8 +109,24 @@ def random_multiple_axes_test(stage_configuration):
             pos[axis] = random.randrange(-100, 500)
         pos_sequence.append(pos)
 
-    def _verify_move_absolute(stage):
+    def _verify_move_absolute(stage: StageBase, *, strict_limits: bool = False) -> None:
+        """Check partial-axis or whole-command limit rejection as appropriate."""
         axes_mapping = stage.axes_mapping
+
+        def rejects_request(positions: dict[str, float]) -> bool:
+            """Determine whole-command rejection from configured software limits."""
+            return (
+                strict_limits
+                and stage.stage_limits
+                and any(
+                    not (
+                        stage_configuration["stage"][f"{axis}_min"]
+                        <= positions[axis]
+                        <= stage_configuration["stage"][f"{axis}_max"]
+                    )
+                    for axis in axes_mapping
+                )
+            )
 
         # move one axis inside supported axes
         stage_pos = stage.report_position()
@@ -131,8 +149,12 @@ def random_multiple_axes_test(stage_configuration):
             for axis in axes_mapping.keys():
                 move_dict[f"{axis}_abs"] = pos_dict[axis]
 
-            stage.move_absolute(move_dict)
+            succeeded = stage.move_absolute(move_dict)
             temp_pos = stage.report_position()
+            if rejects_request(pos_dict):
+                assert succeeded is False
+                assert stage_pos == temp_pos
+                continue
             for axis in axes_mapping:
                 pos = pos_dict[axis]
                 axis_min = stage_configuration["stage"][f"{axis}_min"]
@@ -147,8 +169,12 @@ def random_multiple_axes_test(stage_configuration):
             move_dict = dict(
                 map(lambda axis: (f"{axis}_abs", pos_dict[axis]), pos_dict)
             )
-            stage.move_absolute(move_dict)
+            succeeded = stage.move_absolute(move_dict)
             temp_pos = stage.report_position()
+            if rejects_request(pos_dict):
+                assert succeeded is False
+                assert stage_pos == temp_pos
+                continue
             for axis in axes_mapping:
                 pos = pos_dict[axis]
                 axis_min = stage_configuration["stage"][f"{axis}_min"]

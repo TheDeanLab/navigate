@@ -107,17 +107,23 @@ def freeze_relative_stack(model: Model) -> RelativeStackPlan:
     references = [reference]
     if state["is_multiposition"]:
         table = configuration["multi_positions"]
-        headers = tuple(table[0])
-        positions = tuple(tuple(float(v) for v in row) for row in table[1:])
-        if not positions or any(
-            len(row) != len(headers) or not all(map(isfinite, row)) for row in positions
-        ):
+        required = {axis.upper() for axis in microscope.stages}
+        if not required.issubset(table[0]):
+            raise ValueError("The position table is missing an active stage axis")
+        # Freeze only stage coordinates; other columns may contain empty cells
+        # or metadata that are not valid numeric positions.
+        indices = [i for i, header in enumerate(table[0]) if header in required]
+        headers = tuple(table[0][i] for i in indices)
+        try:
+            positions = tuple(
+                tuple(float(row[i]) for i in indices) for row in table[1:]
+            )
+            if not positions or any(not all(map(isfinite, row)) for row in positions):
+                raise ValueError("Missing or nonfinite stage position")
+        except (IndexError, TypeError, ValueError) as error:
             raise ValueError(
                 "Relative stacks require a complete, finite position table"
-            )
-        required = {axis.upper() for axis in microscope.stages}
-        if not required.issubset(headers):
-            raise ValueError("The position table is missing an active stage axis")
+            ) from error
         zi, fi = headers.index(z_axis.upper()), headers.index(f_axis.upper())
         references = [StackReference(row[zi], row[fi]) for row in positions]
 

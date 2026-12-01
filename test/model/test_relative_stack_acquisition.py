@@ -1,8 +1,11 @@
 """Relative references are resolved once and retain legacy acquisition arithmetic."""
 
+from __future__ import annotations
+
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from navigate.model.features.common_features import (
@@ -114,6 +117,49 @@ def test_fresh_reference_selected_axes_and_explicit_autofocus_reference(alternat
     feature.signal_func()
     assert feature.current_z_position == plan.reference.z - 250
     assert feature.current_focus_position == 80
+
+
+@pytest.mark.parametrize("feature_type", [ZStackAcquisition, ASIZStackAcquisition])
+def test_relative_table_ignores_hidden_pixel_columns(
+    feature_type: type[ZStackAcquisition],
+) -> None:
+    model, _, _, _ = relative_model(multiposition=True)
+    expected = freeze_relative_stack(model)
+    table = model.configuration["multi_positions"]
+    table[0].extend(["X_PIXEL", "Y_PIXEL"])
+    for row in table[1:]:
+        row.extend([np.nan, np.nan])
+
+    model._relative_stack_plan = plan = freeze_relative_stack(model)
+
+    assert plan == expected
+    feature = feature_type(model)
+    feature.pre_signal_func()
+    feature.signal_func()
+    assert feature.current_z_position == 2750
+    assert feature.current_focus_position == 90
+
+
+@pytest.mark.parametrize("axis", ["X", "Y", "Z", "THETA", "F", "Z2"])
+@pytest.mark.parametrize("invalid", [None, "", "sample", float("nan"), float("inf")])
+def test_relative_table_rejects_invalid_stage_coordinates(
+    axis: str, invalid: str | float | None
+) -> None:
+    model, _, _, _ = relative_model(multiposition=True)
+    table = model.configuration["multi_positions"]
+    table[1][table[0].index(axis)] = invalid
+
+    with pytest.raises(ValueError, match="complete, finite position table"):
+        freeze_relative_stack(model)
+
+
+@pytest.mark.parametrize("rows", [[], [[90, 30, 3000, 250, 150]]])
+def test_relative_table_requires_complete_stage_rows(rows: list[list[float]]) -> None:
+    model, _, _, _ = relative_model(multiposition=True)
+    model.configuration["multi_positions"][1:] = rows
+
+    with pytest.raises(ValueError, match="complete, finite position table"):
+        freeze_relative_stack(model)
 
 
 @pytest.mark.parametrize(

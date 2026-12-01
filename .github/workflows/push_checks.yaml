@@ -20,7 +20,9 @@ jobs:
   test:
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.operating-system }}
-    timeout-minutes: 60
+    # Windows test steps have taken 23-45+ minutes for the same suite (runner
+    # speed varies); leave room for the 60-minute step plus setup and upload.
+    timeout-minutes: ${{ matrix.operating-system == 'windows-latest' && 75 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +69,7 @@ jobs:
           key: ${{ runner.os }}-bioformats-${{ hashFiles('test/model/metadata_sources/bioformats.py') }}
       - name: Test with pytest (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 45
+        timeout-minutes: 60
         shell: pwsh
         run: |
           if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ github.event.inputs.diagnostic_no_cov }}" -eq "true") {
@@ -124,7 +126,9 @@ jobs:
       fail-fast: false
       matrix:
         operating-system: [windows-latest, ubuntu-24.04]
-    timeout-minutes: 60
+    # Windows test steps have taken 23-45+ minutes for the same suite (runner
+    # speed varies); leave room for the 60-minute step plus setup and upload.
+    timeout-minutes: ${{ matrix.operating-system == 'windows-latest' && 75 || 60 }}
     env:
       MPLBACKEND: Agg
       PYTHONPATH: src
@@ -156,7 +160,7 @@ jobs:
           key: ${{ runner.os }}-bioformats-${{ hashFiles('test/model/metadata_sources/bioformats.py') }}
       - name: Test with pytest (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 45
+        timeout-minutes: 60
         run: python -m pytest --durations=25
       - name: Test with pytest (Linux)
         if: runner.os == 'Linux'
@@ -178,7 +182,7 @@ jobs:
     name: Latest dependencies (scheduled advisory)
     if: github.event_name == 'schedule'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     env:
       MPLBACKEND: Agg
       NAVIGATE_RUN_PLUGIN_INTEGRATION: "1"
@@ -200,5 +204,5 @@ jobs:
           path: .pytest_cache/d/bioformats
           key: ${{ runner.os }}-bioformats-${{ hashFiles('test/model/metadata_sources/bioformats.py') }}
       - name: Test with pytest
-        timeout-minutes: 45
+        timeout-minutes: 60
         run: python -m pytest --durations=25

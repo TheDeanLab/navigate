@@ -1379,14 +1379,37 @@ class BaseViewController(GUIController, ABaseViewController):
         y_end_index = int(y_start_index + self.zoom_height)
 
         y_slice = slice(
-            int(y_start_index * self.canvas_height_scale),
-            int(y_end_index * self.canvas_height_scale),
+            self._canvas_to_image_index(y_start_index, self.canvas_height_scale),
+            self._canvas_to_image_index(y_end_index, self.canvas_height_scale),
         )
         x_slice = slice(
-            int(x_start_index * self.canvas_width_scale),
-            int(x_end_index * self.canvas_width_scale),
+            self._canvas_to_image_index(x_start_index, self.canvas_width_scale),
+            self._canvas_to_image_index(x_end_index, self.canvas_width_scale),
         )
         return y_slice, x_slice
+
+    @staticmethod
+    def _canvas_to_image_index(index: int, scale: float) -> int:
+        """Map a canvas pixel index to an image index.
+
+        ``canvas_size * (image_size / canvas_size)`` can land just below an integer
+        (for example ``474 * (32 / 474) == 31.999999999999996``). Plain truncation
+        would then drop the image's last row or column, so a small tolerance is
+        applied before flooring.
+
+        Parameters
+        ----------
+        index : int
+            Canvas pixel index.
+        scale : float
+            Image pixels per canvas pixel.
+
+        Returns
+        -------
+        int
+            Image pixel index.
+        """
+        return int(np.floor(index * scale + 1e-6))
 
     def _crop_image_with_zoom(
         self,

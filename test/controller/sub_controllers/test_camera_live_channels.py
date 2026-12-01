@@ -208,6 +208,16 @@ def test_overlay_redraw_uses_last_drawn_plane(camera):
     assert _composed_values(camera) == {"CH1": 100, "CH3": 101}
 
 
+@pytest.mark.parametrize("size", [474, 512])
+def test_unzoomed_view_includes_last_row_and_column(camera, size):
+    # 474 * (32 / 474) == 31.999999999999996; truncation dropped the last pixel.
+    camera.update_canvas_size(size, size)
+    camera.reset_display(False, False)
+    y_slice, x_slice = camera._prepare_zoom_window()
+    assert (y_slice.start, y_slice.stop) == (0, 32)
+    assert (x_slice.start, x_slice.stop) == (0, 32)
+
+
 def test_linux_wheel_changes_rendered_camera_pixels(camera):
     from navigate.controller.sub_controllers.keystrokes import KeystrokeController
     from test.controller.sub_controllers.test_keystrokes import (

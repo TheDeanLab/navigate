@@ -222,6 +222,11 @@ Software validation for this implementation:
   referenced a stale loaded test body while its file was being rewritten; the
   final physical-backend tests passed in the frozen-source check. This is not
   described as a clean broad-suite pass.
+- The fresh broad run finished with **6,139 passed, 8 skipped, 26 deselected**
+  and 1,054 warnings in **1,007.55 s**. All three prior failures passed in this
+  run. The final worker-start-failure case was added after broad collection and
+  passed in the separate **42-test** backend recheck. This is a clean pass of
+  the selected suite, not of the excluded environment-dependent cases.
 - The broad run excluded the two modules containing seven previously reproduced
   environment failures: popup input-grab tests and a synthetic-galvo fixture
   requiring a local `Mesoscale` configuration. The command used `PYTHONPATH=src`,
@@ -229,6 +234,14 @@ Software validation for this implementation:
 - The acquisition RST guide parses without warnings and its YAML configuration
   fragment was validated. The user's pre-existing GUI configuration edit is
   byte-for-byte unchanged and excluded from commits.
+
+Stable completed-run metadata is indexed by `verified-artifact-sha256.json`.
+At this checkpoint:
+
+| Evidence index | SHA-256 |
+| --- | --- |
+| `verification-summary.json` | `7ccc0393440103c97327a47d353991936bf41175e731d3ea0f4e31b8e2b594d3` |
+| `verified-artifact-sha256.json` | `ac15892d866e8ed002f5650a3bbd189f0f5f986f066c245060769dc6fbeeb445` |
 
 `verification-summary.json`, per-run `independent-verification.json`,
 `*-ui.json`, `stop-commands.jsonl`, `hardware-evidence.json`, recovery records,
@@ -242,7 +255,8 @@ by itself. Failed thread startup is retryable. Quiet abort draining now also
 handles natural NI completion with missing camera frames without fabricating
 counts. All **42 backend tests** passed; the combined affected-file recheck
 passed **537 tests** before the final worker-start-failure test was added.
-A fresh broad regression run is in progress in `full-regression-frozen.log`.
+The fresh broad regression result is retained in `full-regression-frozen.log`;
+the final backend recheck is in `final-backend-42.log`.
 These are software tests; the still-running stalled process has not loaded
 the new containment code. Native NI cleanup and other camera property/buffer
 operations are not claimed to have universal time limits.

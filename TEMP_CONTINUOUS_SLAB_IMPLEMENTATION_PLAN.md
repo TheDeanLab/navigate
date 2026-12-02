@@ -5,7 +5,7 @@
 - Repository baseline reviewed for this plan: `40834ba2e`.
 - Status: phases 1–10 have the software implementation described below, except native pixel-saving execution. A restricted physical encoder backend is now connected to Window → Continuous Slab for the installed Tiger/NI/Quest setup: one scope-only sweep at the nominal 100 ms interval. Stop/recovery verification, independent exposure reconciliation and production indexed writing are implemented. GUI hardware acceptance is recorded below; independent illumination inhibition, additional physical modes, optical quality and Fiji/BDV acceptance remain open.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
-- Current work: diagnose a later Quest USB cleanup stall and physically validate the new stop containment, then repeat cancellation/recovery and capture. Counted forward/reverse GUI acquisitions and production saving passed as recorded below. Other physical modes remain blocked.
+- Current work: diagnose intermittent USB frame delivery and an isolated excess-edge failure. The captured vendor USB stop wait subsequently returned; the new retained-operation timeout and explicit recovery passed a controlled delay test with real hardware, followed by successful capture. Counted GUI acquisitions and production saving are recorded below. Other physical modes remain blocked.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware: installed ASI Tiger with `ENC_INT_2`, PXIe-6738/6612 and Hamamatsu ORCA-Quest 2. The December bench uses full-frame USB3 readout without a frame grabber. CoaXPress and future Prodrive Yooka 21F operation remain separate, unqualified targets.
 
@@ -173,18 +173,79 @@ Cancellation and recovery evidence:
 - `cancel-recovery-final` is an earlier successful injected-recovery check with
   6.009 s to recovery availability. These injections are not spontaneous camera
   restoration failures.
-- **Unresolved later repetition:** `cancel-recovery-final-stop` received no
+- **Later failed repetition, cleanup subsequently returned:**
+  `cancel-recovery-final-stop` received no
   camera frames, so the test harness timed out before injecting a restoration
   fault. Cancel was requested through the real GUI. Progress continued through
-  a 30 s drain, then cleanup stopped returning. No success or verified cleanup
-  is claimed for this attempt. The model retains ownership. A privileged,
-  read-only stack capture was requested to identify the blocked native call;
-  native-stop containment is now implemented in `d76354bc3`, but diagnosis and
-  a physical repeat remain pending. The preceding
-  successful runs do not establish indefinitely reliable USB restarts.
+  a 30 s drain, then cleanup stopped returning. Final persisted counts are
+  **encoder 100 / trigger 100 / exposure 100 / camera 0 / saved 0**. The stage
+  completed naturally without a host stop. After cleanup returned, the final
+  SDK observation remained zero frames with no receipt issues, and
+  `cleanup_errors` was empty. The attempt remains **cancelled and incomplete**:
+  its reconciliation records an expired abort-drain deadline and all 100
+  camera images/writes missing. Successful cleanup does not validate capture.
+- **Native stack and eventual release:** The supplied
+  `stalled-model-native-stack.txt`, thread 5 (LWP 722921), shows `ioctl` through
+  `libusb`, `LIBUSB::receive_ack`, `u3v_write_packet`, `setup_acquisitionstop`
+  and `on_abort_capture` in Hamamatsu's USB acquisition libraries. This places
+  the wait in the vendor USB acquisition-stop path. The trace was limited to
+  20 native frames and `py-bt` was unavailable, so it does not establish the
+  exact public DCAM call or Python caller. The stack file timestamp was
+  **12:44:38.724**, a kernel USB reset was logged at **12:44:39**, and cleanup
+  returned at **12:44:42** (local time). These events are correlated; they do
+  not prove that attaching the debugger fixed the stall. The old GUI then
+  closed cleanly. A new GUI/model session loaded containment source
+  `d76354bc3`; its controlled-delay recovery and capture results are recorded
+  below. The underlying USB frame-transfer/restart reliability remains
+  unresolved.
+
+Follow-up at containment source `d76354bc3`:
+
+- `containment-pending-stop` deliberately held the stop worker **before** its
+  native SDK call. The real GUI cancelled a 100-frame request at **14** matched
+  encoder, trigger, exposure, camera and saved frames; all 14 saved checksums
+  matched. One SCAN stop and one HALT were traced. Recovery became available
+  **9.016 s** after Cancel, including stage cleanup and the five-second camera
+  wait. The first Recover retained ownership with `cleanup_safe=false`, one
+  stop attempt and the same native thread. After releasing the hold, the SDK
+  stop/final-receipt operation returned in approximately **72 ms** and the
+  second Recover verified cleanup, still with one stop attempt. The injected
+  hold lasted **11.066 s**. The cancelled attempt remains incomplete; recovery
+  success is recorded separately. This tests application containment around
+  real hardware, not recovery from a reproduced vendor USB hang.
+- `containment-recovery-reverse-100` then passed in the **same model process**:
+  all five counts and saved checksums were 100, final SDK count was 100 without
+  receipt issues, and no SCAN stop/HALT was sent. Sampled return excursion was
+  0.3 µm with final error −0.1 µm.
+- `containment-forward-10-repeat` and `containment-reverse-10` each matched all
+  five counts and 10 saved checksums with no host stop. Final camera counts were
+  10 without receipt issues. Sampled return excursions were zero, with final
+  errors 0.0 and +0.1 µm respectively.
+- `containment-forward-600` and `containment-reverse-600` then each matched
+  **600 encoder / trigger / exposure / camera / saved** and all **600 saved
+  image checksums**. Final camera counts were 600 without receipt issues; each
+  camera-stop operation completed in one attempt. Neither run sent a SCAN stop
+  or HALT. Forward/reverse sampled return excursions were **0.1 / 0.0 µm** and
+  both final return errors were zero. Both used nominal 100 ms operation
+  (approximately 101.8 ms actual) and scope-only illumination. The test GUI and
+  model then closed cleanly, releasing their device connections.
 
 Retained failures and corrective changes:
 
+- `containment-forward-10`, the first capture in the new model process, failed
+  with **12 encoder / 12 trigger / 12 exposure / 11 camera / 10 saved**. All 10
+  saved checksums matched; the single camera-stop operation returned in about
+  72 ms and cleanup completed. The final camera count was 11. AO/DO generated
+  1,100/1,000 samples. The identical immediate repeat passed, so this remains an
+  intermittent observation, not proof of an endpoint/deceleration defect.
+  The final counters are cumulative, sequential reads, and were repolled during
+  finish/close; they do not locate the extra edges precisely in time. Further
+  diagnosis should record counters around stationary verification and inhibit
+  changes, together with scope traces of encoder, trigger and exposure. Do not
+  change endpoints or discard edges merely to make reconciliation pass. The
+  evidence's `host_stop_issued=true` means the stop path was requested; the
+  actual serial trace contains no stop command because the stage was already
+  idle. No automatic return was performed after this failure.
 - `reverse-10-final`: encoder 10, trigger 10, exposure 9, camera/saved 0. The
   integration bypassed the camera's configured USB restart workaround. The
   backend now reinitializes the existing DCAM session before configuring and
@@ -206,7 +267,8 @@ scope wiring, choose an unused output directory, Preview and Acquire. Normal
 `~/.navigate/config/configuration.yaml` remains the existing Synthetic-DAQ
 profile. Alternate-profile exit still uses Navigate's existing shared experiment
 save location; the launcher reloads its explicit preset on the next launch.
-Do not launch a second instance while the stalled session still owns the devices.
+Do not launch a second instance while an acquisition or unresolved cleanup owns
+the devices; the earlier stalled session has now finished cleanup and closed.
 The commissioning calibration is not an optical calibration; update/recheck
 slow and height coordinates after any manual stage moves.
 
@@ -242,12 +304,23 @@ At this checkpoint:
 | --- | --- |
 | `verification-summary.json` | `7ccc0393440103c97327a47d353991936bf41175e731d3ea0f4e31b8e2b594d3` |
 | `verified-artifact-sha256.json` | `ac15892d866e8ed002f5650a3bbd189f0f5f986f066c245060769dc6fbeeb445` |
+| `containment-followup-summary.json` | `924c2b1216f71712d5544002cf073db53274e3401b97bb8a05f0a3cfc32a45d3` |
+| `containment-followup-sha256.json` | `0793a098ba517294816d7e9a4543908f817e36117bf80c1eb2e12eec9778d611` |
+
+The separate `containment-followup-summary.json` and
+`containment-followup-sha256.json` preserve the later diagnosis, controlled
+pending-stop test, both passing and failed follow-up acquisitions, exact source
+and harness hashes, and independent saved-pixel verification. Historical index
+files above are unchanged. `containment-pending-stop-audit.json` records the
+single retained operation and both recovery attempts. The follow-up source is
+`d76354bc3c5e539e5ac8a1d5a39e791938f583b1`; the checkout during testing was
+`3a49b7730b5c8f1858b21e6de4cafda1e8e9c474`, with no subsequent source edits.
 
 `verification-summary.json`, per-run `independent-verification.json`,
 `*-ui.json`, `stop-commands.jsonl`, `hardware-evidence.json`, recovery records,
 source hashes and software logs remain in the artifact root. Raw images stay
-outside Git. Final physical containment/recovery acceptance must be recorded after the
-unresolved capture is diagnosed. Software containment in `d76354bc3` retains
+outside Git. The controlled pending-stop test above supplies physical
+application-containment evidence. Software containment in `d76354bc3` retains
 one native stop/final-receipt operation with a five-second wait, blocks other
 camera access while it remains pending, and requires explicit recovery to
 acknowledge completion. A late completion cannot release buffers or ownership
@@ -257,13 +330,14 @@ counts. All **42 backend tests** passed; the combined affected-file recheck
 passed **537 tests** before the final worker-start-failure test was added.
 The fresh broad regression result is retained in `full-regression-frozen.log`;
 the final backend recheck is in `final-backend-42.log`.
-These are software tests; the still-running stalled process has not loaded
-the new containment code. Native NI cleanup and other camera property/buffer
+These are software tests; the earlier stalled process finished cleanup using
+its older code. The controlled delay in the new session does not reproduce
+that vendor failure. Native NI cleanup and other camera property/buffer
 operations are not claimed to have universal time limits.
 
 ### Remaining physical gates
 
-1. Diagnose and contain the later Quest USB cleanup stall and repeat post-recovery capture. Complete additional fault injections for disconnected/unresponsive devices, camera overrun and writer/storage failure; distinguish software tests from physical observations.
+1. Diagnose the missing USB frames, intermittent restart failure and isolated excess-edge observation. The controlled stop delay and subsequent capture passed, but do not establish the root cause or a reliable fix for the vendor USB wait. Complete additional fault injections for disconnected/unresponsive devices, camera overrun and writer/storage failure; distinguish software tests from physical observations.
 2. Verify saved zero-correction retention after a normal cold controller power cycle. The existing flash acknowledgement and serial reconnect do not establish cold-boot retention.
 3. Wire and qualify independent illumination inhibition before using real light. Actual illumination, galvo/focus behavior, moving beads/PSF, optical calibration, overlap and reconstructed Fiji/BDV output remain unqualified.
 4. Implement and qualify physical resume, multiple rows/heights, slow/height moves, cyclic timing, native raster line events, simultaneous views, CoaXPress and Yooka/dual-Apollo separately. These modes remain blocked by the installed physical profile. Observe the physical Tiger Z travel restriction of at most 2 mm.

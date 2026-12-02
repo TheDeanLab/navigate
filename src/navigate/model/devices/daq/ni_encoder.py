@@ -595,7 +595,13 @@ class NIEncoderExecutor:
                 ) from error
 
     def poll(self) -> NIEncoderStatus:
-        """Read current hardware counters without waiting for frames or task completion."""
+        """Read counters with a bounded SDK wait, without waiting for completion.
+
+        Each scalar counter read allows 10 ms for the driver to return the
+        current count. A zero timeout makes only one immediate attempt and can
+        fail transiently on the installed PXIe-6612. Timeouts remain fatal;
+        counts are never inferred from output samples or retried indefinitely.
+        """
         with self._lock:
             if not self._armed or self._released:
                 return self._snapshot()
@@ -605,7 +611,7 @@ class NIEncoderExecutor:
                 if task is None:
                     continue
                 try:
-                    value = _edge_count(task.read(timeout=0.0), counter.role)
+                    value = _edge_count(task.read(timeout=0.010), counter.role)
                     if value < self._counts.get(counter.role, 0):
                         raise NIEncoderError(
                             f"{counter.role} counter regressed or wrapped"

@@ -342,6 +342,43 @@ def test_software_sample_counts_never_substitute_for_observed_frame_launches():
     assert result.errors and result.state != "finished"
 
 
+def test_counter_reads_allow_bounded_driver_latency(monkeypatch):
+    executor, driver, _ = make_executor()
+    original_read = FakeTask.read
+
+    def delayed_read(self, *, timeout):
+        assert 0 < timeout <= 0.010
+        if timeout < 0.001:
+            raise TimeoutError("Counter latch not ready for an immediate read")
+        return original_read(self, timeout=timeout)
+
+    monkeypatch.setattr(FakeTask, "read", delayed_read)
+    start(executor)
+    driver.complete_frames()
+    final = executor.finish()
+    assert final.state == "finished" and not final.errors
+    assert final.position_events == final.frame_launches == final.camera_exposures == 3
+
+
+def test_counter_read_timeout_remains_fatal_without_retry_or_substitution(monkeypatch):
+    executor, driver, _ = make_executor()
+    start(executor)
+    driver.complete_frames()
+    calls = []
+
+    def timed_out_read(*, timeout):
+        calls.append(timeout)
+        raise TimeoutError("Counter read deadline expired")
+
+    monkeypatch.setattr(driver.latest["frame_launch"], "read", timed_out_read)
+    status = executor.poll()
+    assert len(calls) == 1
+    assert status.frame_launches == 0
+    assert status.position_events == status.camera_exposures == 3
+    assert status.errors and status.outputs_inhibited
+    executor.close()
+
+
 @pytest.mark.parametrize(
     "counter_role", ["position", "frame_launch", "camera_exposure"]
 )

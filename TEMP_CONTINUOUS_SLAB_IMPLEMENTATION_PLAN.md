@@ -1,14 +1,131 @@
 # Continuous Slab acquisition — temporary implementation plan
 
 - Saved: 2026-11-27.
+- Last hardware/results update: 2026-12-02.
 - Repository baseline reviewed for this plan: `40834ba2e`.
-- Status: phases 1–4 complete on `codex/continuous-slab-planner`; phase 5 encoder-triggered NI software and phase 6 cyclic NI execution/encoder monitoring software are complete. Phase 7 UI, persistent manifests, synthetic desktop integration and Quest readiness/copy support are implemented and software-validated. Phase 8 composed geometry, bounded reconstruction, checked source reading and calibrated BDV/Zarr export software are complete. Phase 9 serpentine/grouped scheduling, synthetic acquisition, atomic persistence, per-view reconstruction and guarded native raster tooling are implemented. Phase 10 adds a CameraBase-compatible Yooka 21F adapter, optional GenTL transport, checked readiness and throughput accounting; 302 new tests and 6,004 broad regression tests pass. Native pixel-saving execution remains unimplemented. Physical testing is explicitly postponed until work moves to the acquisition computer; physical integration, image-quality and actual Fiji/BDV viewer acceptance gates remain open.
+- Status: phases 1–10 have the software implementation described below, except native pixel-saving execution. The phase-10 checkpoint passed 6,004 broad regression tests at `1a97760bb`. Physical encoder-triggered Quest/ASI/NI bench acquisition is now demonstrated on the Linux acquisition computer, including sustained forward/reverse disk writing. Physical Navigate GUI integration, independent illumination inhibition, image-quality and Fiji/BDV acceptance remain open; the GUI still blocks physical slab execution.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
-- Current work: phase 10 camera/transport support, checked readiness and throughput accounting are implemented and software-validated. Native line-event/DAQ/writer integration and all physical acceptance work remain open; physical testing is postponed.
+- Current work: bring the verified encoder bench behavior into the model-owned physical sweep backend, with verified stopping, indexed saving and GUI acceptance. The ordered remaining work and hardware evidence are recorded below.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
-- Hardware assumptions: ASI stages with `ENC_INT_2`; current Hamamatsu ORCA-Quest 2 using full-chip CoaXPress normal area readout; future Prodrive Yooka 21F. Quoted DAQ components must be checked against the installed system before hardware work.
+- Hardware: installed ASI Tiger with `ENC_INT_2`, PXIe-6738/6612 and Hamamatsu ORCA-Quest 2. The December bench uses full-frame USB3 readout without a frame grabber. CoaXPress and future Prodrive Yooka 21F operation remain separate, unqualified targets.
 
-This is a temporary working document at the repository root, outside the published Sphinx documentation. Code references describe the reviewed baseline and must be checked again when implementation begins.
+This is a temporary working document at the repository root, outside the published Sphinx documentation. Dated phase checkpoints and their test totals below are historical. The following commissioning record supersedes the earlier postponement of all physical testing; it does not close unrelated acceptance gates.
+
+## Hardware commissioning and next GUI work — 2026-12-02
+
+### Tested configuration and scope
+
+The final passing bench runs used Navigate source `4530ae0bb`, following the
+installed-hardware fixes in `e8c8ad59e`. The full chronological record, wiring,
+failed attempts and artifact hashes are in the committed
+[microscope-systems hardware journal](https://github.com/mindspanorg/microscope-systems/blob/c7e2715/journal/2026-12-02-continuous-slab-wiring.md#persistent-zero-corrections-and-sustained-retest-2026-12-02).
+These were engineering-harness acquisitions with a custom BigTIFF writer, not
+acquisitions through Navigate's desktop service, coordinator or indexed writer.
+
+- Host: `protofactory02`, Linux `7.0.0-44-generic`, NI 26.8 and Python `nidaqmx` 1.7.0; PXIe-1083 over the replacement Lenovo USB4 card, with the documented `iommu=off` workaround. This is evidence for this installed configuration, not general Linux/driver qualification.
+- Motion: Navigate scan Z maps to physical Tiger X, card 1, axis ID 0; Tiger firmware 3.60 with `ENC_INT_2`. Encoder calibration is 100,000 counts/mm; divider 140 gives **1.400 µm mechanical spacing**. The initially requested approximately 1.398 µm and six lateral pixels at 233.7 nm (= 1.4022 µm) are not exactly this encoder lattice. Preserve the measured/quantized spacing in planning and metadata.
+- Cadence: speed 0.013750 mm/s gives approximately **101.8 ms**, the tested setting for the nominal 100 ms request. This is not an exact or guaranteed minimum 100 ms interval. Quest exposure readback was approximately 10.0008 ms and readout approximately 56.5056 ms.
+- Camera: ORCA-Quest 2 C15550-22UP, serial 000473, USB3, 4096 × 2304 MONO16. External positive-edge triggering; Timing Output 1 configured as positive Any-row exposure activity. SDK ring capacity 32 frames, writer pool eight frames.
+- Only physical Tiger X was commanded. Physical Y and Z were monitored; the user's physical Tiger Z travel restriction remains at most 2 mm. Galvo/focus commands were skipped; AO0 was flat zero and unwired. Illumination output went to an oscilloscope. No sample illumination, optical reconstruction or independent hardware-inhibit behavior was qualified.
+
+Installed routing used by these runs (confirm connector/cable pinouts before rewiring):
+
+| Signal | Route |
+| --- | --- |
+| ASI encoder ÷ N | T split to PXIe-6738 `PXI1Slot4/PFI0` and PXIe-6612 `PXI1Slot3/PFI39` (`ctr0`, encoder count) |
+| Camera trigger | 6738 `port0/line0` → T split to camera External Trigger and 6612 `PFI35` (`ctr1`, trigger feedback) |
+| Camera exposure active | Camera Timing Output 1 → 6612 `PFI31` (`ctr2`, exposure feedback) |
+| Illumination test TTL | 6738 `port0/line1` → oscilloscope |
+| Inhibit request | 6738 `port1/line7`; unconnected in this bench, so it provides no independent physical gate |
+
+The PXIe-6363 (`PXI1Slot2`) was present but unused. The 6738 generated 100 samples
+at 100 kHz per encoder event: a 1 ms waveform with a 100 µs camera trigger and
+500 µs scope pulse. Finite DO shared AO/SampleClock with retriggerable AO;
+600 frames used exactly 60,000 AO and DO samples.
+
+### Endpoint, counter and return-position fixes
+
+- `e8c8ad59e` accepts the installed Tiger's unlabeled individual SCAN-selector replies, restores the slow-axis selector before its saved SCANV positions, and accepts exact uint32 counter values returned as floats by NI's generic reader. Fractional, nonfinite and out-of-range counts remain errors.
+- `ScanProgram.expected_encoder_pulses` checks the firmware's `SCANR F?` count after preparation and immediately before starting. A mismatch prevents motion. **Do not write SCANR F to force the desired count:** on this installed firmware it changed the endpoint without reliably producing the requested budget. A tested endpoint span is `(N - 0.5) × 1.400 µm`, giving 839.3 µm for 600 events; this is an installed-system observation, not a replacement for count readback on other firmware.
+- Autonomous completion requires both SCAN idle and the motor non-busy, followed by at least 0.5 s of stationary counter observation. Counts stayed fixed through natural deceleration/retrace. The bench used a 50 µm travel guard after a narrower guard rejected a prior reverse retrace; this is not a universal stage envelope.
+- `4530ae0bb` changes scalar feedback-counter reads from an immediate attempt to a bounded 10 ms allowance per counter. Read failures still invalidate acquisition; counts are never substituted from output samples.
+- The approximately 170 µm return detour was associated with `OS X=-0.170800` mm. Public backlash readback was zero while `INFO X` still reported 1,428 internal backlash counts. Reapplying `BACKLASH X=0` and `OS X=0` cleared both internal corrections. The cause of the original settings is unknown.
+- Zero corrections were saved while card 1 was idle, **before** temporary acquisition settings, with `1SS Z` acknowledged as `:A`. Public and internal values remained zero after serial reconnect and after both final acquisitions; other queried card settings were retained. This saves the card's current settings, not just those two parameters. **Cold power-cycle retention is still untested.** Capture runs must not save temporary scan settings to flash.
+
+### Sustained disk-writing results
+
+Both final runs at `4530ae0bb` completed autonomously, without a host-issued SCAN
+stop or HALT. Each wrote an 11.325 GB uncompressed BigTIFF during acquisition;
+all 600 pages were reopened and checked for sequence, shape and pixel checksum.
+The writer synchronized to disk every ten frames and at close. Writing kept up
+with acquisition (maximum queued depth one), at approximately 185 MB/s of image
+payload. These values describe the bench writer, not the production save path.
+
+| Final run | Encoder | Trigger feedback | Exposure feedback | Camera | Saved / checksum verified | First-to-last copy | Return excursion outside commanded segment | Final return error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Forward, `forward-600-20261202-103311` | 600 | 600 | 600 | 600 | 600 / 600 | 60.985 s | 0.0 µm | 0.0 µm |
+| Reverse, `reverse-600-20261202-103641` | 600 | 600 | 600 | 600 | 600 / 600 | 60.996 s | 0.0 µm | 0.1 µm |
+
+Return metrics use timestamped serial position samples, not independent
+high-bandwidth metrology. Acceptance was ≤0.5 µm outside the commanded return
+segment and ≤0.3 µm settled final error. The earlier approximately 170 µm detour
+was absent from the sampled final trajectories. Copy duration is a host metric,
+not an exposure-timing measurement. Earlier finite tests also matched counts
+for reverse 10 and both directions at 50 and 100 frames.
+
+Retain the failures separately:
+
+- `forward-600-20261202-103018` at `e8c8ad59e` failed on NI error -200474: encoder/trigger/exposure/camera counts reached 258, but only 257 frames were copied/saved. This led to the bounded-read fix. `1SCAN X=80` reported idle while the motor continued moving; a later explicit HALT stopped it. The bench now has an abort fallback, but that automatic fallback was not exercised by the passing runs and is not a qualified production stop implementation.
+- `reverse-600-20261202-103438` matched all 600 counts and saved checksums with no return excursion, but its overall result remains failed: untouched Y readback shifted by 0.1 µm. No Y move was commanded; subsequent samples were stable and the cause is unresolved. The repeat passed the same checks without relaxing tolerances.
+
+Local evidence root:
+`/home/mindspan/Downloads/usb4-diagnostics/encoder-disk-zero-corrections/`.
+It contains `verification-summary.json`, `failed-runs.json`,
+`persist-20261202-102938.json`, `return-traces.png`, both run directories,
+the harness and `artifact-sha256.json`. Raw images stay outside Git.
+
+| Evidence file | SHA-256 |
+| --- | --- |
+| `verification-summary.json` | `5df142db6b1fb8da10110537c99f815b56359b2914cbe0579f8441ab8623ee87` |
+| `forward-600-20261202-103311/result.json` | `f67d996fbd169d227a6bb391a5209c458c719d2e1b79e903550f7a71ed6c0c60` |
+| `reverse-600-20261202-103641/result.json` | `8c274d4c04e0bd011fe8f5796173d48e8fc570d5ed7e6638d4460e0032c76413` |
+
+### Remaining work to acquire through the Navigate GUI
+
+The desktop's [`SlabAcquisitionService`](src/navigate/model/slab_acquisition.py)
+still constructs `SyntheticSweepBackend` (or its synthetic multiview variant),
+and `start()` explicitly rejects physical acquisition. Camera readiness/copy
+primitives and the standalone bench do not supply a physical `SweepBackend`.
+Keep this gate closed until the following work is implemented and tested.
+
+1. **Freeze an installed instrument profile.** Bind axis/card ownership, encoder calibration and quantization, NI devices/routes/polarities, camera identity/ROI/trigger/output readbacks, timing and storage limits to the previewed plan. Validate public and internal zero corrections, firmware pulse budget and the actual motion envelope before arming. Recheck flash retention at the next normal controller power cycle. Hardware inspection must not silently change stage tuning or save temporary settings.
+2. **Compose a model-owned physical backend.** Implement the [`SweepBackend` / `SweepSession` contract](src/navigate/model/sweep_contract.py) using the application's ASI, NI and Quest device instances and exclusive resource ownership. Connect DCAM receipts and stable owned copies to the coordinator and bounded [`sweep_writer`](src/navigate/model/sweep_writer.py) path. Keep serial/DAQ/camera/disk work in model workers; progress reaches Tk through the existing event dispatcher. Do not open independent bench connections from GUI callbacks or allow legacy acquisition/polling to compete for resources.
+3. **Integrate readiness, natural completion and durable saving.** Arm camera/feedback/DAQ before starting motion; recheck `SCANR F` at start. Wait for actual non-busy motion and a quiet counter tail, then reconcile encoder, trigger, exposure, copied and indexed saved frames. Carry sweep/attempt/frame identity and quantized spacing into the manifest; drain and synchronize the production writer before marking an attempt complete. Restore runtime settings without restoring the removed nonzero corrections. The custom BigTIFF result does not validate production manifests, resume or indexed saving.
+4. **Fix and qualify abort/recovery before enabling physical Start.** SCAN idle alone is insufficient evidence that motion stopped. Update [`PreparedScan.stop()` / `restore()`](src/navigate/model/devices/APIs/asi/asi_scan.py) and the backend cleanup path with a bounded motor-stop/stationarity check, an ownership-aware escalation policy (HALT can affect all controller axes), and retained acquisition ownership when cleanup is unconfirmed. Test cancel, counter-read timeout, camera loss/overrun, writer failure and disconnect. An unconnected inhibit request cannot extinguish light: wire and physically qualify the independent gate before real illumination. Keep the initial integration scope-only if that gate is unavailable.
+5. **Run acceptance through the actual GUI workflow.** Preview and acquire 10, then 100, then 600 frames in each direction at the tested nominal 100 ms cadence, initially one row/height/channel and no galvo/focus motion. Check responsive progress/cancel, saved indices/pixels/manifests, exact counts, autonomous completion and return trajectories; include failed-attempt recovery and a subsequent clean run. Regress synthetic and legacy acquisition. A backend-selection/configuration flag alone must not enable an unqualified profile; physical resume needs separate qualification.
+6. **Extend beyond the tested bench scope.** Qualify actual illumination/inhibit, galvo/focus behavior, slow/height axis mappings and moves, optical calibration, moving beads/PSF, overlap and reconstructed Fiji/BDV output. Observe the physical Tiger Z travel restriction. Cyclic timing, native raster line gating, simultaneous views, CoaXPress and Yooka/dual-Apollo remain separate acceptance work. A single forward/reverse encoder sweep pair does not close these gates.
+
+Software regressions for the two hardware fixes are separate from the physical
+measurements above. The post-fix DAQ/ASI suite passed **928 tests**, including
+bounded-read latency and fatal-timeout cases. The historical 6,004-test phase-10
+result predates these fixes; it is not a new full-suite result for `4530ae0bb`.
+
+PR update validation on 2026-12-02, with source still at `4530ae0bb`:
+
+- Fresh focused run: **928 passed** in 5.33 s across `test/model/devices/daq`, `test/model/devices/APIs/asi` and `test/model/devices/stages/test_asi_scan.py`, excluding hardware tests.
+- Broad run: **6,035 passed, 7 failed, 8 skipped, 26 deselected**, 1,042 warnings in 872.43 s. This is **not** a clean full-suite pass. All six cases in `test_context_menu_dismissal.py` failed with X11 input-grab contention (`grab failed: another application has grab`); `TestGalvoSynthetic.test_dunder_del` failed during setup because the local configuration has no microscope named `Mesoscale`.
+- All seven failures reproduced on the original PR head `1a97760bb` in an isolated checkout using the same Python environment. The six popup cases were repeated after the broad test process exited and still failed; the galvo case independently raised the same `KeyError`. Those source/test files are unchanged by these hardware fixes. No unrelated GUI changes were made to conceal the failures.
+- Black checks pass for all six modified Python files, and `git diff --check` passes. The user's existing GUI configuration edit remains byte-for-byte unchanged and is excluded from these commits. No new physical acquisition was run for this documentation/push task.
+
+Broad-run command:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m pytest -p no:cov -o addopts= \
+    -m 'not hardware and not integration'
+```
+
+Focused, broad and baseline-comparison logs are retained under
+`/home/mindspan/Downloads/usb4-diagnostics/pr1278-validation-20261202-wxcIoh/`.
 
 ## Incremental delivery checklist
 
@@ -32,7 +149,8 @@ Phase 7 progress:
 - [x] Connect the UI to cancellable model-worker jobs and acquisition ownership; 42 service tests and real UI-to-synthetic encoder/cyclic acquisition checks pass.
 - [x] Quest readback readiness and opt-in SDK-owned frame copying; 179 camera-focused tests pass, including overwrite and failed-stop/release boundaries. This is software validation only.
 - [x] Complete independent review and broad software regression: 5,125 passed / 14 skipped / 26 deselected; final affected-file recheck 453 passed / 4 deselected.
-- [ ] Installed Quest/ASI/NI electrical, single-sweep, bead, multi-height, and sustained qualification. User explicitly postponed physical-device testing on 2026-11-28 until a different computer is available.
+- [x] Standalone installed Quest/ASI/NI encoder bench: finite forward/reverse sweeps and sustained 600-frame disk writing in each direction (2026-12-02; scope and failures above).
+- [ ] Physical GUI backend integration, independent illumination inhibition, bead/image-quality and multi-height qualification. The standalone harness does not close this gate.
 
 The phase-7 desktop execution path uses `SyntheticSweepBackend`. Quest readiness
 and SDK-owned copying are implemented as hardware-adapter primitives. Composing
@@ -49,7 +167,7 @@ Phase 8 progress:
 - [x] Document the offline workflow, complete profile JSON, timing/illumination conventions, exact/raw versus corrected export, masks, partial outputs, memory/volume limits and CLI/API examples. Both updated RST guides parse without warnings; example JSON loads through the profile schema and CLI help includes the documented options.
 - [x] Source-bound profile/CLI orchestration, corrected OME-NGFF 0.4 Zarr/BDV integration, and combined end-to-end/fault tests. All 331 phase-8 tests pass, including 41 export integration and 20 memory/publication tests.
 - [x] Complete independent integration review and final broad software regression: 5,458 passed / 14 skipped / 26 deselected. All new production and test files pass formatting, current Ruff, Python 3.9-targeted type checks and repository hooks.
-- [ ] Open representative raw/corrected exports in Fiji/BigDataViewer and qualify physical moving-bead residuals, overlapping rows/heights, and PSF broadening against a stationary reference. A Java runtime is unavailable locally; physical measurements remain postponed to the acquisition computer.
+- [ ] Open representative raw/corrected exports in Fiji/BigDataViewer and qualify physical moving-bead residuals, overlapping rows/heights, and PSF broadening against a stationary reference. These measurements were not part of the December encoder/disk bench; recheck viewer/runtime availability on the acquisition host.
 
 Phase 8 preserves the native raw attempts and exports one volume per accepted
 sweep without fusion or registration estimation. Affine raw BDV export preserves
@@ -89,7 +207,8 @@ Phase 9 progress:
 - [x] Complete independent review, focused regression and changed-file checks. **244 new tests pass**; formatting, lint, Python 3.9 type checks, repository hooks and documentation parsing pass.
 - [x] Complete the broad non-hardware regression suite. **5,702 passed, 14 skipped, 26 deselected**, 1,068 warnings, 600.40 seconds; includes all 244 new phase-9 tests. Restored the test-generated GUI configuration rewrite.
 - [ ] Compose a pixel-saving native raster backend: independent line-event receiver, finite/retriggered DAQ scheduling, indexed writer draining and interrupted-batch manifests. Current native tooling stages settings and validates a control contract only.
-- [ ] Qualify reverse encoder/endpoints/take-up, forward/reverse overlap and PSF, camera/illumination grouping, and physical native line gating/ownership/buffering on the acquisition computer. Physical testing remains postponed by the user.
+- [x] Standalone reverse encoder/endpoints and return correction tested on the installed Tiger/NI/Quest setup, including a 600-frame saved run (2026-12-02).
+- [ ] Qualify forward/reverse optical overlap and PSF, GUI serpentine transitions, camera/illumination grouping, and physical native line gating/ownership/buffering. These remain outside the completed bench scope.
 
 The phase-9 schedule remains one channel per shared pass. Hardware-interleaved
 channels or delayed/alternating view triggers are not represented as simultaneous
@@ -101,7 +220,7 @@ Phase-9 check procedure and limits:
 
 - All **244 newly added** scheduling, transition, multiview, native, integration and UI tests passed together in **5.61 seconds** after independent review. The final broad run passed **5,702 tests** with the source frozen, this checkout on `PYTHONPATH`, and `-m "not hardware and not integration"`.
 - The updated acquisition and reconstruction guides and the new `docs/NATIVE_RASTER_QUALIFICATION.rst` parse with warnings treated as errors. The latter records primary ASI command references, explicit same-card XY restrictions, and the missing physical line-event/DAQ/writer integration.
-- No physical camera, NI or ASI device was operated. Physical reverse/overlap qualification, actual native pixel acquisition, interleaved channels/view triggers and the previously postponed Fiji/PSF checks remain open.
+- At the 2026-11-28 phase-9 checkpoint, no physical camera, NI or ASI device was operated. See the December commissioning record for subsequent encoder tests; optical overlap, native pixel acquisition, interleaved channels/view triggers and Fiji/PSF checks remain open.
 
 Reproduce the phase-9 focused checks with:
 
@@ -124,7 +243,7 @@ Phase 10 progress:
 - [x] Add camera-neutral slab readiness integration and exact-format throughput/buffer budgeting with bounded sustained-run evidence checks. **67 readiness/UI tests and 121 throughput tests pass**. Both trigger banks enter readiness provenance; failed selector restoration retains model/UI ownership. External-trigger minimum interval remains unknown and physical readiness is always false.
 - [x] Add mocked acquisition/writer integration, lifecycle and failure tests; document installation and physical qualification. **Seven complete transport-to-writer tests pass**, preserving 8/10/12-bit intensities and signed destinations after producer-buffer reuse, and retaining gaps in failed volumes. **428 focused and related regression tests pass**. New-file typing, formatting, lint, repository hooks and both new RST guides pass.
 - [x] Complete the broad non-hardware regression with source frozen. **6,004 passed, 14 skipped, 26 deselected**, 1,080 warnings, 594.78 seconds. This includes all **302 new tests**: 297 in new files and five existing-lifecycle regressions. Restored the test-generated GUI configuration rewrite.
-- [ ] Validate the installed dual-Apollo producer topology, electrical trigger acceptance, full-frame pixel integrity, sustained host/storage throughput and moving-sample image quality on the acquisition computer. Physical testing remains postponed by the user.
+- [ ] Validate the Yooka/dual-Apollo producer topology, electrical trigger acceptance, full-frame pixel integrity, sustained host/storage throughput and moving-sample image quality on the acquisition computer. The December Quest USB3 results do not qualify this camera or transport.
 
 Initial capture support is unpacked Mono8/Mono10/Mono12, 1x1 binning, normal
 global-shutter area acquisition and supported centered vertical ROI. Packed
@@ -148,9 +267,10 @@ PYTHONPATH=src uv run --no-sync python -m pytest -p no:cov -o addopts= \
 
 ## Decisions to resolve during implementation
 
-- [ ] Confirm the physical fast, slow, height, and focus axis mappings and controller/card ownership.
-- [ ] Confirm whether the requested 1 µm sampling means mechanical travel or spacing normal to the detection plane.
-- [ ] Record installed DAQ hardware, routing, firmware, and supported camera timing readbacks.
+- [x] Confirm the bench fast axis: Navigate Z → physical Tiger X, card 1, axis ID 0.
+- [ ] Confirm slow, height and focus mappings and shared controller/card ownership for GUI acquisition.
+- [x] Record bench mechanical encoder spacing: divider 140 gives 1.400 µm; distinguish this from optical plane spacing and the original approximate request.
+- [x] Record installed encoder-bench DAQ hardware, routing, firmware and Quest timing readbacks (December commissioning record above).
 - [ ] Establish per-view calibration, usable field/depth coverage, overlap, and depth-dependent focus behavior.
 - [ ] Select channel/illumination-view groups and determine which cameras can acquire simultaneously.
 - [ ] Record measured timing margins, acceptable motion blur, spatial error, and sustained storage requirements.
@@ -355,7 +475,7 @@ Phase 2 validation (2026-11-27):
 - Broad regression run: **4,069 passed, 14 skipped, 26 deselected** using the phase-1 command with `-m "not hardware and not integration"` (553 seconds). The run emitted 1,042 warnings from existing code/dependencies. The GUI tests' configuration-file rewrite was restored afterward.
 - Repository pre-commit hooks passed. Current Ruff checks passed for the new modules/tests; Python 3.9-targeted basedpyright error checks passed for the new protocol and session modules. Existing stage-module type errors are outside this change.
 - Independent final review found no additional actionable issues. `git diff --check` passed.
-- No physical stage, camera, or DAQ qualification was performed. Serial fixtures model documented contracts; captured replies, pulse endpoints, achieved motion, and accepted frame counts remain hardware acceptance work.
+- At this phase-2 software checkpoint no physical stage, camera or DAQ qualification was performed. The December commissioning record adds installed replies, encoder endpoints and frame counts; complete GUI motion/stop qualification remains open.
 
 Run the new phase-2 tests with:
 
@@ -502,8 +622,8 @@ Phase 5 implementation decisions:
 - Raw position edges and physical frame-launch loopback edges use separate counters. Camera exposure-output counting is optional for a DAQ-only bench run and required evidence for camera acceptance. Software generated-sample totals are diagnostics, not a substitute for observed frame events.
 - The shared `NIDAQ` factory reserves the new executor separately from legacy tasks and must reject uncertain task ownership or conflicting configured NI devices. Standalone bench execution is performed with Navigate closed. Production handoff of independently owned laser, shutter, stage, galvo, or focus resources remains a separate integration requirement.
 - Native task-clear failures permanently retain unresolved ownership within the process. The NI wrapper can discard a task handle even when native release fails, so a later no-op `close()` is not recovery evidence. The executor reports `requires_external_recovery`; legacy task-clear failures also prevent a new process-local encoder reservation. Safe-value writes and owner callbacks can be retried only when native task release is otherwise confirmed. No private-handle repair or automatic device reset is attempted.
-- The quoted PXIe-1083/6363/6612/6738 equipment is not an installed-hardware inventory. The current development machine is macOS arm64; the read-only NI driver query reports that the native NI-DAQmx Python runtime is unsupported on `darwin`. No hardware tasks or physical qualification measurements have been performed here.
-- Evidence reports keep DAQ electrical behavior, camera acceptance, and illumination fault gating separate, and bind findings to the exact configuration and capture hashes. They do not unlock the physical slab coordinator; ASI endpoint mapping and stable camera copies remain separately unqualified.
+- At the phase-5 checkpoint the development machine was macOS arm64 and NI-DAQmx was unavailable. The December commissioning record supersedes that environment for physical encoder tests on the installed Linux PXIe-1083/6738/6612 system; the 6363 was present but unused.
+- Evidence reports keep DAQ electrical behavior, camera acceptance, and illumination fault gating separate, and bind findings to the exact configuration and capture hashes. The checker alone does not unlock the physical slab coordinator. The December bench supplies installed endpoint and owned-copy evidence, while production ownership, independent inhibition and GUI qualification remain open.
 - The adversarial endpoint probe deliberately leaves AO armed after the finite DO budget. Evidence must show that AO accepted the extra input while camera and every declared illumination output emitted only the planned prefix. Probe the DO terminals upstream of the independent inhibit so host shutdown cannot mask an extra pulse. This tests finite digital containment, not an automatic N-event AO stop; an excess-input acquisition remains invalid. `--probe-extra-input` keeps the bench runner open for this capture and never reports a complete acquisition.
 
 Implemented interfaces:
@@ -616,7 +736,7 @@ Phase 3 boundaries to retain during later integration:
 - The ledger validates receipts before creating frame records. Camera-order coordinates remain provisional: a camera may reject an input trigger while reporting consecutive transferred-image numbers. Completion requires independently observed launch and camera counts; encoder counts have a separately configured expectation. Unknown required counts, dropped images, or duplicate writes cannot produce a complete attempt.
 - Final reconciliation is performed after draining, not as a progress poll. Faults remain sticky. The writer must checkpoint the exact written ordinals, and every staging lease must be released before completion.
 - Staging buffers are preallocated and bounded. Exhaustion raises immediately so the future sweep coordinator can abort. A consumer retains exclusive ownership throughout writing; another owner cannot release or reuse that allocation midway through the write.
-- A Python lease cannot protect a vendor DMA ring. Synthetic copies are protected by the producer lock and checked source generation. Hamamatsu currently reports transfer-count receipts but advertises `stable_copy=False`; `copy_frame()` explicitly rejects the unqualified live-buffer path. A documented, qualified vendor copy/lease mechanism is required before physical continuous acquisition is enabled.
+- A Python lease cannot protect a vendor DMA ring. Synthetic copies are protected by the producer lock and checked source generation. At the phase-3 checkpoint Hamamatsu advertised `stable_copy=False` and rejected live-buffer copying. Phase 7 subsequently added opt-in SDK-owned copying; the December bench adds standalone full-frame disk evidence. Composing and qualifying that path with the production coordinator's ownership and frame identities remains required before physical GUI acquisition is enabled.
 - Available timestamps are labeled as host monotonic receipt observations, never exposure timestamps. Camera counter regression or unqualified rollover fails explicitly; no counter modulus or clock relationship is guessed.
 - The phase-3 raw store is local Zarr with pixel axes `(position, timepoint, channel, z, y, x)`, fixed declared shapes, per-frame JSON records, and an independent validity mask. Unwritten planes remain holes. Every attempt uses a new directory; existing paths and duplicate destinations are rejected. This is not an OME-Zarr/BDV export.
 - Storage/validation faults prevent a successful completion checkpoint. Full frozen-plan manifests, restart/resume policy, calibrated exports, and production-throughput qualification remain in later phases. This phase does not register an acquisition mode or replace the model's per-frame loop.
@@ -629,7 +749,7 @@ Phase 3 validation (2026-11-28):
 - Final broad regression run: **4,204 passed, 14 skipped, 26 deselected** using `-m "not hardware and not integration"` (557 seconds). The run emitted 1,064 warnings from existing code/dependencies. The GUI tests' configuration-file rewrite was restored afterward.
 - Repository pre-commit hooks passed. Current Ruff checks passed for new modules/tests; Python 3.9-targeted basedpyright error checks passed for the new pipeline, receipt helper, and indexed writer modules. `git diff --check` passed.
 - Independent review is complete. Review corrections retain shared cleanup failure state across legacy/receipt modes and ensure a failed final count query cannot bypass buffer release or prevent a later cleanup retry.
-- No physical camera, stage, or DAQ qualification was performed. The Hamamatsu stable-copy limitation is an explicit acquisition capability gate, not a validated DMA ownership mechanism.
+- No physical camera, stage or DAQ qualification was performed at this phase-3 checkpoint. Later copy support and standalone hardware results are recorded in phase 7 and the December commissioning section; neither bypasses the GUI integration gate.
 
 Run the phase-3 tests with:
 
@@ -903,3 +1023,7 @@ Use this table to record completed work, validation evidence, and the next actio
 | 2026-11-29 | Phase 10: readiness and throughput | Added both-bank readback fingerprints, camera-neutral slab/UI reports, exact-format payload/host/storage/memory budgeting and bounded sustained-run evidence checks. 67 readiness/UI and 121 throughput tests pass; selector cleanup faults retain application ownership | External trigger acceptance, actual throughput and physical readiness remain unqualified |
 | 2026-11-29 | Phase 10: interface and saved-data integration | Added five idle-exposure lifecycle regressions and seven tests using the real adapter/transport contracts through owned copies and reopened indexed Zarr. Combined focused/related run: 428 passed, 22 warnings, 4.75 seconds. New-file Python 3.9 types, formatting, lint, repository hooks and both new RST guides pass | Broad regression running with source frozen; physical testing remains postponed |
 | 2026-11-29 | Phase 10: final software regression | Source-frozen broad run with this checkout on PYTHONPATH and hardware/integration markers excluded: 6,004 passed, 14 skipped, 26 deselected, 1,080 warnings in 594.78 seconds. Includes all 302 new tests. Independent interface/readiness/transport reviews completed; restored the test-generated GUI configuration rewrite | Physical Yooka/dual-Apollo, electrical, sustained storage and image-quality qualification remains postponed; physical slab execution is disabled |
+| 2026-12-02 | Installed encoder hardware fixes, `e8c8ad59e` | Support individual unlabeled Tiger SCAN replies, restore selectors before slow-axis positions, validate exact firmware pulse budgets before start, and accept integral NI floating-point counter readbacks. Finite forward/reverse encoder tests established installed endpoint behavior | Readback guards are required; do not force SCANR F or generalize endpoint geometry to untested firmware |
+| 2026-12-02 | Bounded NI reads, `4530ae0bb` | A zero-timeout counter read failed during sustained acquisition. Added a bounded 10 ms allowance per counter while retaining fatal error handling; 928 DAQ/ASI software tests passed | GUI abort handling still needs motor-stop verification; SCAN idle alone did not stop motion in the failed bench attempt |
+| 2026-12-02 | Saved zero corrections and sustained hardware repeats | Saved card-1 X backlash/overshoot zero; public/internal readbacks stayed zero. Forward and reverse each matched 600 encoder/trigger/exposure/camera/saved frames with every saved page checksum verified, no host stop and no sampled return excursion outside the commanded segment | Cold-boot retention, model-owned physical backend, production writer/manifests, GUI acceptance, independent inhibition and optical qualification remain open; keep failed attempts separate |
+| 2026-12-02 | PR hardware-results update and regression | Documented installed wiring, endpoint/counter fixes, saved corrections, passing/failed acquisitions and ordered GUI integration work. Fresh focused run: 928 passed. Broad run: 6,035 passed / 7 failed / 8 skipped / 26 deselected; all seven failures reproduce on original PR head `1a97760bb` | Existing X11 input-grab and local `Mesoscale` configuration failures remain; physical GUI execution stays disabled |

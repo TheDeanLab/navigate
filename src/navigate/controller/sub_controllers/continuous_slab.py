@@ -40,7 +40,7 @@ DEFAULT_VALUES = {
     "spacing_um": "1",
     "spacing_mode": "normal",
     "spacing_view": "",
-    "frame_rate_hz": "120",
+    "frame_rate_hz": "10",
     "timing_mode": "encoder",
     "view_ids": "",
     "channels": "channel_1",
@@ -59,6 +59,7 @@ DEFAULT_VALUES = {
     "overscan_um": "0",
     "padding_frames": "0",
     "backend": "synthetic",
+    "scope_only": "no",
     "output_directory": "",
     "resume": "new",
     "acquisition_id": "",
@@ -98,6 +99,7 @@ class ContinuousSlabController:
         self._updating = False
         self._closed = False
         self._busy = False
+        self._recovery_required = False
         self._terminal_received = False
         self._request_id: str | None = None
         self._preview_settings: dict[str, Any] | None = None
@@ -116,6 +118,7 @@ class ContinuousSlabController:
             ("acquire", self.acquire),
             ("cancel", self.cancel),
             ("status", self.refresh_status),
+            ("recover", self.recover),
             ("close", self.close_popup),
             ("browse_calibration", self.browse_calibration),
             ("load_calibration", self.import_calibration),
@@ -177,6 +180,7 @@ class ContinuousSlabController:
         ):
             if settings.get(name) is not None:
                 values[name] = str(settings[name])
+        values["scope_only"] = "yes" if settings.get("scope_only") is True else "no"
         values["resume"] = "resume" if settings.get("resume", False) else "new"
         height_range = settings.get("height_range_um")
         if height_range:
@@ -288,9 +292,9 @@ class ContinuousSlabController:
             "channels": names("channels"),
             "slow_overlap": number("slow_overlap_percent") / 100,
             "height_overlap": number("height_overlap_percent") / 100,
-            "height_positions_um": numbers("height_positions_um")
-            if height_mode == "list"
-            else [],
+            "height_positions_um": (
+                numbers("height_positions_um") if height_mode == "list" else []
+            ),
             "focus_positions_um": numbers("focus_positions_um"),
             "direction": int(values["direction"]),
             "traversal": traversal,
@@ -325,23 +329,26 @@ class ContinuousSlabController:
             "axis_roles": roles if any(roles.values()) else None,
             "request": request,
             "height_mode": height_mode,
-            "height_range_um": [
-                number(name)
-                for name in ("height_start_um", "height_end_um", "height_step_um")
-            ]
-            if height_mode == "range"
-            else None,
+            "height_range_um": (
+                [
+                    number(name)
+                    for name in ("height_start_um", "height_end_um", "height_step_um")
+                ]
+                if height_mode == "range"
+                else None
+            ),
             "output_directory": values["output_directory"],
             "resume": values["resume"] == "resume",
             "backend": values["backend"],
+            "scope_only": values["scope_only"] == "yes",
             "acquisition_id": values["acquisition_id"],
             "exposure_time_ms": exposure,
         }
 
     def _persist(self, settings: dict[str, Any]) -> None:
-        self.parent_controller.configuration["experiment"][
-            "ContinuousSlab"
-        ] = _snapshot(settings)
+        self.parent_controller.configuration["experiment"]["ContinuousSlab"] = (
+            _snapshot(settings)
+        )
 
     def _changed(self, *_: Any) -> None:
         if self._updating or self._closed or self._busy:
@@ -382,7 +389,6 @@ class ContinuousSlabController:
             and self._preview_settings is not None
             and self._execution_allowed
             and bool(self._preview_settings.get("output_directory"))
-            and self._preview_settings.get("backend") == "synthetic"
         )
         self.view.buttons["acquire"].configure(
             state="normal" if can_acquire else "disabled"
@@ -392,6 +398,9 @@ class ContinuousSlabController:
         )
         self.view.buttons["status"].configure(
             state="normal" if self._busy else "disabled"
+        )
+        self.view.buttons["recover"].configure(
+            state="normal" if self._recovery_required else "disabled"
         )
 
     def preview(self) -> bool:
@@ -428,9 +437,6 @@ class ContinuousSlabController:
             or not self._preview_settings.get("output_directory")
         ):
             return False
-        if self._preview_settings.get("backend") != "synthetic":
-            self.view.status.set("Physical slab acquisition remains unqualified.")
-            return False
         self._busy = True
         self._update_buttons()
         self.view.status.set("Starting the frozen slab plan…")
@@ -461,6 +467,14 @@ class ContinuousSlabController:
         """Query the model after a delayed response or uncertain cleanup."""
         if self._busy:
             self.parent_controller.execute("slab_status")
+
+    def recover(self) -> None:
+        """Ask the model to verify hardware cleanup before releasing ownership."""
+        if self._recovery_required:
+            self._recovery_required = False
+            self._update_buttons()
+            self.parent_controller.execute("slab_recover")
+            self.view.status.set("Verifying hardware stop and cleanup…")
 
     def import_calibration(self) -> bool:
         """Read measured geometry on the worker independently of volume validity."""
@@ -537,16 +551,27 @@ class ContinuousSlabController:
             self._persist(frozen)
             self._render_preview(preview)
             self.view.status.set(
-                "Preview ready. Acquisition uses this frozen plan."
+                (
+                    "Physical — scope only. Nominal 100 ms; installed cadence approximately 101.8 ms. "
+                    if settings.get("backend") == "physical"
+                    else "Simulation. "
+                )
+                + "Preview ready. Acquisition uses this frozen plan."
                 if self._execution_allowed and settings.get("output_directory")
-                else "Choose a run folder and preview again before acquisition."
-                if self._execution_allowed
-                else "; ".join(preview.get("blockers", [])[:2]) + " See Readiness."
-                or "Physical acquisition remains unqualified."
+                else (
+                    "Choose a run folder and preview again before acquisition."
+                    if self._execution_allowed
+                    else "; ".join(preview.get("blockers", [])[:2]) + " See Readiness."
+                    or "Physical acquisition remains unqualified."
+                )
             )
-        elif status == "cancelling":
+        elif status in ("cancelling", "recovering"):
             self._busy = True
-            self.view.status.set("Cancellation requested. Waiting for cleanup…")
+            self.view.status.set(
+                "Verifying hardware cleanup…"
+                if status == "recovering"
+                else "Stopping. Waiting for verified cleanup…"
+            )
         elif status in ("running", "progress"):
             self._busy = True
             parts = [str(payload.get("message") or "Acquiring slab")]
@@ -564,11 +589,12 @@ class ContinuousSlabController:
                     f"{payload.get('expected_frames', '?')} frames"
                 )
             self.view.status.set(" · ".join(parts))
-        elif status in ("complete", "failed", "cancelled"):
+        elif status in ("complete", "failed", "cancelled", "recovered"):
             unsafe = (
                 payload.get("cleanup_safe") is False
                 or payload.get("recovery_required") is True
             )
+            self._recovery_required = unsafe
             self._busy = unsafe
             self._terminal_received = not unsafe
             self._preview_settings = None
@@ -578,6 +604,7 @@ class ContinuousSlabController:
                     or payload.get("message")
                     or {
                         "complete": "Slab complete.",
+                        "recovered": "Hardware cleanup verified. Preview again.",
                         "failed": "Slab failed.",
                         "cancelled": "Slab cancelled; partial results retained.",
                     }[status]
@@ -588,10 +615,18 @@ class ContinuousSlabController:
     def _render_preview(self, preview: dict[str, Any]) -> None:
         summary = preview.get("summary", preview)
         count = summary.get("sweep_count", summary.get("total_sweeps", "?"))
+        duration = summary.get("imaging_seconds")
+        duration_text = (
+            f"{duration:.2f}"
+            if isinstance(duration, (int, float))
+            and not isinstance(duration, bool)
+            and math.isfinite(duration)
+            else "?"
+        )
         self.view.preview_summary.set(
             f"{summary.get('pass_count', count)} passes · {count} camera sweeps · "
             f"{summary.get('total_frames', '?')} frames · "
-            f"{summary.get('imaging_seconds', '?')} s imaging time · "
+            f"{duration_text} s imaging time · "
             f"{summary.get('total_bytes', '?')} uncompressed bytes\n"
             "Imaging time excludes returns, moves, draining, and storage. "
             "Travel includes overscan; imaging includes padding.\n"
@@ -601,9 +636,15 @@ class ContinuousSlabController:
             "checked camera settings and qualification details are in Readiness."
         )
         readiness = [
-            "Synthetic preview: no physical hardware qualification."
-            if preview.get("simulation")
-            else "Physical acquisition remains unqualified.",
+            (
+                "Synthetic preview: no physical hardware qualification."
+                if preview.get("simulation")
+                else (
+                    "Physical scope-only profile: installed encoder timing; no optical qualification."
+                    if preview.get("execution_allowed")
+                    else "Physical acquisition blocked; resolve the listed readiness conditions."
+                )
+            ),
             "",
             "Execution blockers:",
             *["• " + item for item in preview.get("blockers", [])],

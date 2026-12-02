@@ -86,13 +86,14 @@ class CoordinatorOptions:
 
 @dataclass(frozen=True)
 class SweepCapabilities:
-    """Adapter capabilities; phase 4 accepts simulation backends only."""
+    """Adapter capabilities, including independently required exposure feedback."""
 
     camera_id: str
     dtype: str
     stable_copy: bool = True
     timing_modes: tuple[str, ...] = ("encoder", "cyclic")
     simulation: bool = True
+    exposure_feedback_required: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.camera_id, str) or not self.camera_id.strip():
@@ -105,6 +106,8 @@ class SweepCapabilities:
         if not modes or any(mode not in ("encoder", "cyclic") for mode in modes):
             raise ValueError("Unsupported sweep timing mode")
         object.__setattr__(self, "timing_modes", modes)
+        if not isinstance(self.exposure_feedback_required, bool):
+            raise TypeError("Exposure feedback requirement must be boolean")
         if not isinstance(self.stable_copy, bool) or not isinstance(
             self.simulation, bool
         ):
@@ -169,11 +172,17 @@ class SweepObservation:
     motion_done: bool
     daq_done: bool
     camera_done: bool
+    exposure_events: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.batch, FrameBatch):
             raise TypeError("Sweep observation requires a FrameBatch")
-        for name in ("position_events", "frame_launches", "camera_frames"):
+        for name in (
+            "position_events",
+            "frame_launches",
+            "camera_frames",
+            "exposure_events",
+        ):
             value = getattr(self, name)
             if value is not None:
                 object.__setattr__(self, name, _integer(value, name))

@@ -346,9 +346,7 @@ def test_menu_lock_skips_tearoffs_and_restores_cascades(bridge):
     menubar.entrycget.side_effect = lambda index, key: (
         (_ for _ in ()).throw(AssertionError("tearoff option queried"))
         if index == 0
-        else ("File" if index == 1 else "Window")
-        if key == "label"
-        else "normal"
+        else ("File" if index == 1 else "Window") if key == "label" else "normal"
     )
     parent.view = SimpleNamespace(menubar=menubar)
     value.dispatch("slab_acquire", {"request_id": "request"})
@@ -364,3 +362,27 @@ def test_control_reservation_failure_rolls_back_before_queueing(bridge):
         value.dispatch("slab_acquire", {"request_id": "request"})
     assert not value.busy and not parent.acquire_bar_controller.is_acquiring
     assert not jobs
+
+
+def test_explicit_backend_recovery_releases_bridge_only_after_confirmation(bridge):
+    value, parent, jobs, ui_calls = bridge
+    value.dispatch("slab_acquire", {"request_id": "request"})
+    value.handle_status(status(2, "failed", cleanup_safe=False, recovery_required=True))
+    assert value.busy
+    jobs.clear()
+    value.dispatch("slab_recover")
+    parent.model.run_command.return_value = status(
+        3, "recovering", operation="recover", cleanup_safe=False
+    )
+    run_job(jobs, ui_calls)
+    assert value.busy
+    value.handle_status(
+        status(
+            4,
+            "recovered",
+            operation="recover",
+            cleanup_safe=True,
+            recovery_required=False,
+        )
+    )
+    assert not value.busy and not value.recovery_required

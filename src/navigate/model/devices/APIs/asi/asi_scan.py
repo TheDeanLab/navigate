@@ -172,6 +172,38 @@ class ASIScanMixin:
             self._scan_transaction_thread = None
             self._end_transaction()
 
+    def resynchronize_scan_replies(self, *, timeout_s: float = 2.0) -> None:
+        """Discard uncertain traffic during exclusive stop/recovery ownership.
+
+        Parameters
+        ----------
+        timeout_s : float
+            Maximum time to drain serial traffic to a quiet interval. No command
+            is sent and discarded replies never supply motion evidence. Callers
+            must subsequently request and verify fresh state/position responses.
+        """
+        if not math.isfinite(timeout_s) or timeout_s < 0.1:
+            raise ScanError("Serial resynchronization deadline expired")
+        with self.scan_transaction():
+            port = self.serial
+            previous = port.timeout
+            if not isinstance(previous, (int, float)) or not 0 < previous <= 5:
+                raise ScanError("Resynchronization requires bounded serial timeout")
+            deadline = time.monotonic() + timeout_s
+            port.timeout = min(max(float(previous), 0.05), timeout_s / 2)
+            try:
+                for _ in range(128):
+                    raw = port.read_until(b"\n", 65536)
+                    if not raw:
+                        return
+                    remaining = deadline - time.monotonic()
+                    if remaining < 0.1:
+                        raise ScanError("Serial resynchronization deadline expired")
+                    port.timeout = min(float(port.timeout), remaining / 2)
+                raise ScanError("Excessive pending replies during stop recovery")
+            finally:
+                port.timeout = previous
+
     def _scan_exchange(self, command: str, *, multiline: bool = False) -> str:
         """Exchange a bounded ASCII reply, checking short writes and framing.
 
@@ -809,25 +841,186 @@ class PreparedScan:
             self.started = True
             self.controller._scan_ack(f"{self.capabilities.card_address}SCAN X=83")
 
-    def stop(self, *, timeout_s: float = 5.0) -> None:
-        """Request cleanup and wait boundedly for actual scan state I."""
-        if not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError("Stop timeout must be finite and positive")
+    @contextmanager
+    def _deadline_io(self, deadline: float) -> Iterator[None]:
+        """Bound each serial exchange by the remaining motion-check budget."""
+        remaining = deadline - time.monotonic()
+        if remaining < 0.05:
+            # Do not begin a new command with a sub-frame read budget. Cutting
+            # a reply at the grace deadline leaves its tail for the next command.
+            raise ScanError("Motor stop verification deadline expired")
+        port = self.controller.serial
+        previous = (port.timeout, port.write_timeout)
+        if any(not isinstance(value, (int, float)) or value <= 0 for value in previous):
+            raise ScanError("Motor verification requires bounded serial timeouts")
+        port.timeout = min(float(previous[0]), remaining / 2)
+        port.write_timeout = min(float(previous[1]), remaining / 2)
+        try:
+            yield
+            if time.monotonic() >= deadline:
+                raise ScanError("Motor stop verification deadline expired")
+        finally:
+            port.timeout, port.write_timeout = previous
+
+    def _resynchronize_stop_replies(self, deadline: float) -> None:
+        self.controller.resynchronize_scan_replies(
+            timeout_s=max(0.0, deadline - time.monotonic())
+        )
+
+    def _motion_sample(self, deadline: float) -> tuple[bool, tuple[float, ...]]:
+        """Read strict scan/busy states and individual positions in micrometers."""
+        with self._deadline_io(deadline):
+            idle = self.controller.scan_state(self.capabilities) == "I"
+        positions = []
+        for axis in self.capabilities.card_axes:
+            with self._deadline_io(deadline):
+                reply = self.controller._scan_exchange(f"RS {axis}?")
+            match = re.fullmatch(rf":A\s+(?:{axis}=)?([BN])", reply)
+            if match is None:
+                raise ScanError(f"Invalid motor status for {axis}: {reply!r}")
+            idle = idle and match[1] == "N"
+            with self._deadline_io(deadline):
+                reply = self.controller._scan_exchange(f"WHERE {axis}")
+            match = re.fullmatch(
+                rf":A\s+(?:{axis}=)?([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)",
+                reply,
+            )
+            if match is None or not math.isfinite(float(match[1])):
+                raise ScanError(f"Invalid motor position for {axis}: {reply!r}")
+            positions.append(float(match[1]) / 10.0)
+        return idle, tuple(positions)
+
+    def _wait_until_stopped(
+        self, deadline: float, stable_s: float, tolerance_um: float
+    ) -> None:
+        baseline: tuple[float, ...] | None = None
+        since = 0.0
+        while True:
+            idle, positions = self._motion_sample(deadline)
+            now = time.monotonic()
+            if not idle:
+                baseline = None
+            elif baseline is None or any(
+                abs(actual - expected) > tolerance_um
+                for actual, expected in zip(positions, baseline)
+            ):
+                baseline, since = positions, now
+            elif now - since >= stable_s:
+                return
+            remaining = deadline - now
+            if remaining <= 0:
+                raise ScanError("Motor stop verification deadline expired")
+            time.sleep(min(0.01, remaining))
+
+    def wait_until_stopped(
+        self,
+        *,
+        timeout_s: float = 5.0,
+        stable_s: float = 0.2,
+        tolerance_um: float = 0.1,
+    ) -> None:
+        """Verify stationary motors without issuing any motion command.
+
+        Parameters
+        ----------
+        timeout_s : float
+            Maximum verification time, including bounded serial exchanges.
+        stable_s : float
+            Required interval of non-busy, stable card-axis positions.
+        tolerance_um : float
+            Maximum displacement from the interval's initial position.
+        """
+        for value, name in ((timeout_s, "timeout"), (stable_s, "stable interval")):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f"Stop {name} must be finite and positive")
+        if not math.isfinite(tolerance_um) or tolerance_um < 0:
+            raise ValueError("Position tolerance must be finite and nonnegative")
+        if stable_s >= timeout_s:
+            raise ValueError("Stable interval must be shorter than stop timeout")
         with self.controller.scan_transaction():
             self._require_owner()
-            try:
-                self.controller._scan_ack(f"{self.capabilities.card_address}SCAN X=80")
-            except Exception:
-                # A lost ACK may still have stopped the device. Only an actual
-                # idle-state reply can establish that it is safe to restore.
-                if self.controller.scan_state(self.capabilities) == "I":
-                    return
-                raise
+            self._wait_until_stopped(
+                time.monotonic() + timeout_s, stable_s, tolerance_um
+            )
+
+    def stop(
+        self, *, timeout_s: float = 5.0, allow_controller_halt: bool = False
+    ) -> None:
+        """Stop and verify actual motion, retaining ownership on uncertainty.
+
+        Parameters
+        ----------
+        timeout_s : float
+            Overall stop/verification deadline; must exceed the 0.2 s settling
+            observation. Already stopped scans receive no stop command.
+        allow_controller_halt : bool
+            Permit global HALT after a failed scan stop. The caller must own all
+            motion on this controller and exclude other acquisition/move users;
+            this flag does not itself acquire that ownership. Other prepared
+            sessions prevent escalation. Default is no global HALT.
+        """
+        if not math.isfinite(timeout_s) or timeout_s <= 0.2:
+            raise ValueError("Stop timeout must be finite and greater than 0.2 s")
+        if type(allow_controller_halt) is not bool:
+            raise ValueError("Controller HALT authorization must be boolean")
+        with self.controller.scan_transaction():
+            self._require_owner()
             deadline = time.monotonic() + timeout_s
-            while self.controller.scan_state(self.capabilities) != "I":
-                if time.monotonic() >= deadline:
-                    raise ScanError("Scan did not reach idle before the stop deadline")
-                time.sleep(0.01)
+            try:
+                idle, _ = self._motion_sample(deadline)
+            except Exception:  # Unknown traffic must be drained before another command.
+                self._resynchronize_stop_replies(deadline)
+                idle = False
+            if idle:
+                try:
+                    self._wait_until_stopped(
+                        min(deadline, time.monotonic() + 0.5), 0.2, 0.1
+                    )
+                    return
+                except Exception:
+                    self._resynchronize_stop_replies(deadline)
+            try:
+                with self._deadline_io(deadline):
+                    self.controller._scan_ack(
+                        f"{self.capabilities.card_address}SCAN X=80"
+                    )
+            except Exception:
+                # A lost ACK cannot prove stopping, but subsequent strict
+                # stationary readback can still establish a successful stop.
+                pass
+            try:
+                verify_deadline = (
+                    min(deadline, time.monotonic() + 0.5)
+                    if allow_controller_halt
+                    else deadline
+                )
+                self._wait_until_stopped(verify_deadline, 0.2, 0.1)
+                return
+            except Exception as error:
+                if not allow_controller_halt:
+                    self.cleanup_errors = (str(error),)
+                    raise
+                if any(
+                    session is not self
+                    for session in self.controller._scan_sessions.values()
+                ):
+                    self.cleanup_errors = (
+                        "Controller HALT conflicts with another scan",
+                    )
+                    raise ScanError(self.cleanup_errors[0]) from error
+            self._resynchronize_stop_replies(deadline)
+            try:
+                with self._deadline_io(deadline):
+                    self.controller._scan_ack("HALT")
+            except Exception:
+                # Lost HALT acknowledgements also require actual motion proof.
+                pass
+            try:
+                self._resynchronize_stop_replies(deadline)
+                self._wait_until_stopped(deadline, 0.2, 0.1)
+            except Exception as error:
+                self.cleanup_errors = (str(error),)
+                raise
 
     def restore(self) -> None:
         """Stop, then attempt every saved setting; retain failures for retry."""
@@ -847,12 +1040,7 @@ class PreparedScan:
                     raise
             # Do not rewrite motion settings while the scan may still be active.
             try:
-                try:
-                    idle = self.controller.scan_state(self.capabilities) == "I"
-                except Exception:  # noqa: BLE001
-                    idle = False
-                if not idle:
-                    self.stop()
+                self.stop()
             except Exception as error:
                 self.cleanup_errors = (str(error),)
                 raise

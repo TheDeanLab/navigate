@@ -3,9 +3,9 @@
 
 """Frozen slab previews and cancellable model-worker acquisition jobs.
 
-The desktop integration deliberately enables the deterministic synthetic backend
-only. Camera readbacks can inform a physical preview, but do not qualify the
-electrical path, copying throughput, spatial accuracy, or complete instrument.
+The desktop supports deterministic simulation and the restricted installed
+encoder profile. Physical execution requires explicit scope-only confirmation,
+read-only preflight, exclusive model ownership and verified cleanup.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from navigate.model.frame_pipeline import FrameStream
 from navigate.model.slab_manifest import SlabProgress, load_slab_manifest
-from navigate.model.sweep_contract import CoordinatorOptions
+from navigate.model.sweep_contract import CoordinatorOptions, SweepBackend
 from navigate.model.sweep_coordinator import SweepCoordinator
 from navigate.model.synthetic_sweep import SyntheticSweepBackend, SyntheticSweepConfig
 from navigate.tools.slab_calibration import AxisRoles, SlabCalibration
@@ -207,6 +207,9 @@ class SlabAcquisitionService:
         Backward-compatible alias for the camera readiness provider.
     backend_factory : callable, optional
         Constructs a fresh deterministic backend; injectable for fault tests.
+    physical_backend_factory : callable, optional
+        Constructs an inert installed-device backend from the frozen settings.
+        Physical execution remains unavailable when no factory is supplied.
     """
 
     def __init__(
@@ -219,6 +222,9 @@ class SlabAcquisitionService:
         backend_factory: Callable[
             [SyntheticSweepConfig], SyntheticSweepBackend
         ] = SyntheticSweepBackend,
+        physical_backend_factory: (
+            Callable[[dict[str, Any]], SweepBackend] | None
+        ) = None,
     ) -> None:
         self._emit = emit
         self._active_changed = active_changed
@@ -226,15 +232,18 @@ class SlabAcquisitionService:
             raise ValueError("Provide only one camera readiness provider")
         self._camera_readiness = camera_readiness or quest_readiness
         self._backend_factory = backend_factory
+        self._physical_backend_factory = physical_backend_factory
+        self._execution_allowed = False
         self._lock = threading.RLock()
         self._cancel = threading.Event()
         self._worker: threading.Thread | None = None
         self._settings: dict[str, Any] | None = None
         self._plan: SlabPlan | None = None
-        self._backend: SyntheticSweepBackend | None = None
+        self._backend: SweepBackend | None = None
         self._coordinator: SweepCoordinator | None = None
         self._active = False
         self._recovery_required = False
+        self._non_device_recovery_errors: tuple[str, ...] = ()
         self._sequence = 0
         self._status: dict[str, Any] = {"status": "idle", "sequence": 0}
 
@@ -308,6 +317,16 @@ class SlabAcquisitionService:
                 calibration_path=value.get("calibration_path", ""),
             )
 
+    def _retain_preflight_failure(self, error: Exception) -> None:
+        """Retain uncertain readback cleanup without treating no sessions as proof."""
+        if getattr(error, "recovery_required", False) is not True:
+            return
+        self._recovery_required = True
+        self._execution_allowed = False
+        self._non_device_recovery_errors = ("preflight: " + str(error),)
+        if self._active_changed is not None:
+            self._active_changed(True)
+
     def preview(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """Freeze geometry and settings without moving, arming, or creating output."""
         with self._lock:
@@ -316,7 +335,32 @@ class SlabAcquisitionService:
             # A failed replacement preview must invalidate the previous token too.
             self._settings = None
             self._plan = None
-            normalized, plan = _normalize(settings)
+            self._execution_allowed = False
+            requested = _snapshot(dict(settings))
+            if (
+                requested.get("backend") == "physical"
+                and self._physical_backend_factory
+            ):
+                if requested.get("scope_only") is not True:
+                    raise ValueError(
+                        "Confirm scope-only wiring before physical preview"
+                    )
+                rate = requested["request"]["frame_rate_hz"]
+                installed_rate = 13.75 / 1.4
+                if (
+                    not isinstance(rate, (int, float))
+                    or min(abs(rate - 10), abs(rate - installed_rate)) > 1e-6
+                ):
+                    raise ValueError(
+                        "The installed profile requires the nominal 100 ms interval"
+                    )
+                if requested.get("exposure_time_ms") != 10.0:
+                    raise ValueError(
+                        "The installed scope-only profile requires 10 ms exposure"
+                    )
+                requested["request"]["frame_rate_hz"] = installed_rate
+            normalized, plan = _normalize(requested)
+            normalized["scope_only"] = requested.get("scope_only") is True
             blockers = []
             readiness = None
             if normalized["backend"] == "synthetic":
@@ -324,34 +368,30 @@ class SlabAcquisitionService:
                 coordinator.preflight(plan)
                 del backend
             else:
-                blockers.append(
-                    "Physical ASI/NI/camera slab execution requires electrical, "
-                    "buffer, spatial and sustained-acquisition qualification "
-                    "on the instrument"
-                )
-                if self._camera_readiness is not None:
-                    try:
-                        readiness = self._camera_readiness(
-                            round(1e9 / plan.sampling.frame_rate_hz),
-                            round(normalized["exposure_time_ms"] * 1e6),
-                        )
-                    except Exception as error:
-                        if getattr(error, "recovery_required", False) is True:
-                            self._recovery_required = True
-                            self._payload(
-                                "preview",
-                                "failed",
-                                request_id=normalized["request_id"],
-                                error=str(error),
-                                cleanup_safe=False,
-                                recovery_required=True,
+                if self._physical_backend_factory is None:
+                    blockers.append(
+                        "Physical slab acquisition remains unqualified: no installed backend"
+                    )
+                    if self._camera_readiness is not None:
+                        try:
+                            readiness = self._camera_readiness(
+                                round(1e9 / plan.sampling.frame_rate_hz),
+                                round(normalized["exposure_time_ms"] * 1e6),
                             )
-                            if self._active_changed is not None:
-                                self._active_changed(True)
-                        raise
-                    blockers.extend(readiness.get("blockers", []))
+                        except Exception as error:
+                            self._retain_preflight_failure(error)
+                            raise
+                        blockers.extend(readiness.get("blockers", []))
                 else:
-                    blockers.append("No active camera readback provider")
+                    backend, coordinator = self._execution(plan, normalized)
+                    self._backend = backend
+                    try:
+                        coordinator.preflight(plan)
+                        readiness = backend.confirmed_context()
+                    except Exception as error:
+                        self._retain_preflight_failure(error)
+                        raise
+            self._execution_allowed = not blockers
             self._settings = normalized
             self._plan = plan
             preview = _summary(plan)
@@ -368,7 +408,37 @@ class SlabAcquisitionService:
 
     def _execution(
         self, plan: SlabPlan, settings: dict[str, Any]
-    ) -> tuple[SyntheticSweepBackend, SweepCoordinator]:
+    ) -> tuple[SweepBackend, SweepCoordinator]:
+        if settings["backend"] == "physical":
+            if (
+                self._physical_backend_factory is None
+                or settings.get("scope_only") is not True
+            ):
+                raise ValueError("Physical slab acquisition remains unqualified")
+            if settings["resume"]:
+                raise ValueError(
+                    "Physical resume remains unqualified; choose a new run folder"
+                )
+            from navigate.model.sweep_coordinator import threaded_sweep_writer
+
+            backend = self._physical_backend_factory(settings)
+            duration = max(
+                abs(s.departure_um - s.approach_um) / s.speed_um_s for s in plan.sweeps
+            )
+            options = CoordinatorOptions(
+                ring_capacity=32,
+                pool_capacity=8,
+                max_buffer_bytes=1024 * 1024 * 1024,
+                sweep_timeout_ns=max(60_000_000_000, ceil((duration + 30) * 1e9)),
+                drain_timeout_ns=30_000_000_000,
+                writer_close_timeout_s=30.0,
+            )
+            return backend, SweepCoordinator(
+                backend,
+                options,
+                writer_factory=threaded_sweep_writer,
+                allow_physical=True,
+            )
         config = SyntheticSweepConfig(
             exposure_ns=round(settings["exposure_time_ms"] * 1e6)
         )
@@ -408,8 +478,10 @@ class SlabAcquisitionService:
                 )
             frozen = self._settings
             plan = self._plan
-            if frozen["backend"] != "synthetic":
-                raise ValueError("Physical slab acquisition remains unqualified")
+            if not self._execution_allowed:
+                raise ValueError(
+                    "Physical slab acquisition remains unqualified; preview blockers must be resolved"
+                )
             if not frozen["output_directory"]:
                 raise ValueError("Choose a new output directory before acquiring")
             if not frozen["resume"] and Path(frozen["output_directory"]).exists():
@@ -417,8 +489,14 @@ class SlabAcquisitionService:
                     "Slab output exists; choose resume or a new directory"
                 )
             backend, coordinator = self._execution(plan, frozen)
-            coordinator.preflight(plan)
             self._backend, self._coordinator = backend, coordinator
+            try:
+                coordinator.preflight(plan)
+            except Exception as error:
+                self._execution_allowed = False
+                self._plan = None
+                self._retain_preflight_failure(error)
+                raise
             self._cancel.clear()
             self._active = True
             try:
@@ -428,7 +506,7 @@ class SlabAcquisitionService:
                     "acquire",
                     "running",
                     total_sweeps=len(plan.sweeps),
-                    simulation=True,
+                    simulation=frozen["backend"] == "synthetic",
                     output_directory=frozen["output_directory"],
                 )
                 self._worker = threading.Thread(
@@ -450,7 +528,7 @@ class SlabAcquisitionService:
         self,
         plan: SlabPlan,
         settings: dict[str, Any],
-        backend: SyntheticSweepBackend,
+        backend: SweepBackend,
         coordinator: SweepCoordinator,
     ) -> None:
         previous: tuple[str, int, str] | None = None
@@ -476,16 +554,22 @@ class SlabAcquisitionService:
             "exposure_time_ms": settings["exposure_time_ms"],
             "uniform_exposure_across_channels": True,
         }
-        confirmed = {
-            "simulation": True,
-            "synthetic_config": asdict(backend.config),
-            "physical_camera_settings_confirmed": False,
-        }
+        simulation = settings["backend"] == "synthetic"
+        confirmed = {"simulation": simulation}
         try:
-            if backend.retain_stage_position:
+            confirmed.update(
+                {
+                    "synthetic_config": asdict(backend.config),
+                    "physical_camera_settings_confirmed": False,
+                }
+                if simulation
+                else backend.confirmed_context()
+            )
+            if getattr(backend, "retain_stage_position", False):
                 confirmed["retain_stage_position"] = True
-            if plan.request.view_groups or callable(
-                getattr(backend, "configuration_for", None)
+            if simulation and (
+                plan.request.view_groups
+                or callable(getattr(backend, "configuration_for", None))
             ):
                 configuration_for = getattr(
                     backend, "configuration_for", lambda _view: backend.config
@@ -522,9 +606,42 @@ class SlabAcquisitionService:
             recovery_required = any(
                 attempt.cleanup_errors for attempt in result.attempts
             )
+            device_cleanup = {
+                "inhibit_outputs",
+                "stop_stage",
+                "stop_camera",
+                "restore_camera",
+                "restore_daq",
+                "restore_stage",
+                "restore_polling",
+                "finalize_position",
+            }
+            self._non_device_recovery_errors = tuple(
+                item
+                for attempt in result.attempts
+                for item in attempt.cleanup_errors
+                if item.partition(":")[0] not in device_cleanup
+            )
         except Exception as exc:  # noqa: BLE001 - retain any failed worker outcome
             error = str(exc)
         finally:
+            if (
+                not simulation
+                and backend.sessions
+                and Path(settings["output_directory"]).is_dir()
+            ):
+                try:
+                    from navigate.model.slab_manifest import _atomic_json
+
+                    _atomic_json(
+                        Path(settings["output_directory"]) / "hardware-evidence.json",
+                        backend.confirmed_context(),
+                    )
+                except Exception as evidence_error:
+                    status = "failed"
+                    error = (
+                        error or f"Cannot persist hardware evidence: {evidence_error}"
+                    )
             recovery_required = recovery_required or any(
                 not session.restored for session in backend.sessions
             )
@@ -541,7 +658,7 @@ class SlabAcquisitionService:
                     complete_sweeps=complete_sweeps,
                     total_sweeps=len(plan.sweeps),
                     output_directory=settings["output_directory"],
-                    simulation=True,
+                    simulation=simulation,
                     cleanup_safe=not recovery_required,
                     recovery_required=recovery_required,
                     message=(
@@ -559,6 +676,96 @@ class SlabAcquisitionService:
                 return self.query_status()
             self._cancel.set()
             return self._payload("cancel", "cancelling")
+
+    def recover(self) -> dict[str, Any]:
+        """Retry verified device cleanup on a worker; never clear ownership blindly."""
+        with self._lock:
+            if self._active:
+                raise RuntimeError("Wait for acquisition or recovery to finish")
+            if not self._recovery_required:
+                return self.query_status()
+            if self._backend is None or not callable(
+                getattr(self._backend, "recover", None)
+            ):
+                raise RuntimeError(
+                    "No recoverable backend is available; device recovery remains required"
+                )
+            self._active = True
+            initial = self._payload(
+                "recover", "recovering", recovery_required=True, cleanup_safe=False
+            )
+            self._worker = threading.Thread(
+                target=self._run_recovery, name="slab-recovery", daemon=True
+            )
+            try:
+                self._worker.start()
+            except Exception:
+                self._active = False
+                self._worker = None
+                raise
+            return initial
+
+    def _run_recovery(self) -> None:
+        error = None
+        safe = False
+        try:
+            safe = self._backend.recover() is True and all(
+                session.restored for session in self._backend.sessions
+            )
+            if self._non_device_recovery_errors:
+                safe = False
+                raise RuntimeError(
+                    "Hardware cleanup cannot resolve retained writer/coordinator ownership: "
+                    + "; ".join(self._non_device_recovery_errors)
+                )
+            if not safe:
+                raise RuntimeError("Device cleanup remains unconfirmed")
+        except Exception as exc:
+            error = str(exc)
+        settings = self._settings or {}
+        if settings.get("backend") == "physical" and self._backend.sessions:
+            try:
+                from navigate.model.slab_manifest import _atomic_json
+
+                output = Path(settings["output_directory"])
+                if not output.is_dir():
+                    raise RuntimeError("The acquisition output folder is unavailable")
+                _atomic_json(
+                    output / "hardware-recovery.json",
+                    {
+                        "request_id": settings.get("request_id"),
+                        "completed_at_unix_ns": time.time_ns(),
+                        "cleanup_safe": safe,
+                        "error": error,
+                        "hardware": self._backend.confirmed_context(),
+                    },
+                )
+            except Exception as persistence_error:
+                error = (error + "; " if error else "") + (
+                    "Recovery record could not be saved; retry Recover hardware: "
+                    + str(persistence_error)
+                )
+                safe = False
+        with self._lock:
+            self._active = False
+            self._recovery_required = not safe
+            self._plan = None
+            self._execution_allowed = False
+            if self._active_changed is not None:
+                self._active_changed(not safe)
+            payload = self._payload(
+                "recover",
+                "recovered" if safe else "failed",
+                error=error,
+                cleanup_safe=safe,
+                recovery_required=not safe,
+                message=(
+                    "Hardware cleanup verified. Preview again before acquisition."
+                    if safe
+                    else "Recovery required before further acquisition"
+                ),
+            )
+        self._publish(payload)
 
     def query_status(self) -> dict[str, Any]:
         """Confirm idle ownership after an acquire RPC with an unknown outcome."""

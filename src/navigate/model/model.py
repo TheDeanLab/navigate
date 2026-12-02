@@ -449,9 +449,9 @@ class Model:
         }
         # append plugin acquisition mode
         for mode in self.plugin_acquisition_modes:
-            self.acquisition_modes_feature_setting[
-                mode
-            ] = self.plugin_acquisition_modes[mode].feature_list
+            self.acquisition_modes_feature_setting[mode] = (
+                self.plugin_acquisition_modes[mode].feature_list
+            )
 
         self.load_feature_records()
 
@@ -682,9 +682,9 @@ class Model:
                         ):
                             raise RuntimeError("Rollback readback failed")
                     except Exception as rollback_error:
-                        blocked[
-                            identity
-                        ] = "Camera restoration failed. Reconnect before acquiring."
+                        blocked[identity] = (
+                            "Camera restoration failed. Reconnect before acquiring."
+                        )
                         self._camera_format_errors = blocked
                         raise RuntimeError(blocked[identity]) from rollback_error
                     raise
@@ -769,9 +769,9 @@ class Model:
             try:
                 camera.restore_advanced_settings(previous)
             except Exception as rollback_error:
-                blocked[
-                    identity
-                ] = "Camera restoration failed. Reconnect before acquiring."
+                blocked[identity] = (
+                    "Camera restoration failed. Reconnect before acquiring."
+                )
                 self._camera_format_errors = blocked
                 raise RuntimeError(blocked[identity]) from rollback_error
             raise
@@ -864,6 +864,7 @@ class Model:
         dict
             Main microscope identity and negotiated shared image buffer.
         """
+        Model._require_slab_idle(self)
         if self.is_acquiring or any(
             m.camera.is_acquiring for m in self.microscopes.values()
         ):
@@ -921,6 +922,7 @@ class Model:
         bool
             False when preparation was canceled before this serialized RPC.
         """
+        Model._require_slab_idle(self)
         name = self.configuration["experiment"]["MicroscopeState"]["microscope_name"]
         if (
             token is None
@@ -940,6 +942,7 @@ class Model:
     @suspend_stage_polling
     def cancel_prepared_capture(self) -> None:
         """Invalidate pending capture and release waiting auxiliary displays."""
+        Model._require_slab_idle(self)
         self._prepared_camera_token = None
         for name in getattr(self, "virtual_microscopes", {}):
             pipe = getattr(self, f"{name}_show_img_pipe", None)
@@ -990,6 +993,7 @@ class Model:
         None
             Completes after the data buffer is resized and reinitialized.
         """
+        Model._require_slab_idle(self)
         if self.is_acquiring or any(
             microscope.camera.is_acquiring for microscope in self.microscopes.values()
         ):
@@ -1110,6 +1114,7 @@ class Model:
         microscope : Microscope
             Active microscope.
         """
+        Model._require_slab_idle(self)
 
         self.active_microscope_name = self.configuration["experiment"][
             "MicroscopeState"
@@ -1127,6 +1132,14 @@ class Model:
         """
 
         return self.active_microscope.camera.get_offset_variance_maps()
+
+    def _require_slab_idle(self) -> None:
+        """Reject direct RPC mutations while a slab owns shared devices."""
+        slab = getattr(self, "_slab_service", None)
+        if slab is not None and slab.busy:
+            raise RuntimeError(
+                "A slab owns the devices; stop it and verify cleanup first"
+            )
 
     def _run_slab_command(self, command: str, settings: Any = None) -> dict[str, Any]:
         """Route slab work outside the legacy per-frame acquisition engine."""
@@ -1154,10 +1167,39 @@ class Model:
                     frame_period_ns=period_ns, exposure_time_ns=exposure_ns
                 ).to_dict()
 
+            def physical_backend(settings: dict[str, Any]) -> Any:
+                from navigate.model.physical_sweep import PhysicalEncoderBackend
+
+                microscope = self.active_microscope
+                stage = microscope.stages.get("z")
+                monitor = getattr(self, "_stage_position_monitor", None)
+                suspension = []
+
+                def suspend_polling() -> None:
+                    if monitor is not None and not suspension:
+                        context = monitor.suspended()
+                        context.__enter__()
+                        suspension.append(context)
+
+                def resume_polling() -> None:
+                    if suspension:
+                        suspension.pop().__exit__(None, None, None)
+
+                return PhysicalEncoderBackend(
+                    camera=microscope.camera,
+                    stage=stage,
+                    daq=microscope.daq,
+                    scope_only=settings.get("scope_only") is True,
+                    controller_exclusive=True,
+                    suspend_polling=suspend_polling,
+                    resume_polling=resume_polling,
+                )
+
             service = SlabAcquisitionService(
                 emit=emit,
                 active_changed=active_changed,
                 camera_readiness=camera_readiness,
+                physical_backend_factory=physical_backend,
             )
             self._slab_service = service
         if command in ("slab_preview", "slab_acquire", "slab_calibration"):
@@ -1190,6 +1232,8 @@ class Model:
             return service.start(settings)
         if command == "slab_cancel":
             return service.cancel()
+        if command == "slab_recover":
+            return service.recover()
         return service.query_status()
 
     @suspend_stage_polling
@@ -1218,6 +1262,7 @@ class Model:
             "slab_preview",
             "slab_acquire",
             "slab_cancel",
+            "slab_recover",
             "slab_status",
             "slab_calibration",
         ):
@@ -1537,6 +1582,7 @@ class Model:
         flatten : bool
             Flatten the mirror? Default is False.
         """
+        Model._require_slab_idle(self)
         if coef:
             self.active_microscope.mirror.display_modes(coef)
         elif flatten:
@@ -1577,6 +1623,7 @@ class Model:
         success : bool
             Was the move successful?
         """
+        Model._require_slab_idle(self)
         try:
             r = self.active_microscope.move_stage(
                 pos_dict, wait_until_done, cancel_event=cancel_event
@@ -1602,6 +1649,7 @@ class Model:
         ret_pos_dict : dict
             Dictionary of stage positions.
         """
+        Model._require_slab_idle(self)
         if require_fresh:
             if self.active_microscope is None:
                 raise RuntimeError("A microscope must be loaded before reading stages")
@@ -1611,6 +1659,7 @@ class Model:
     @suspend_stage_polling
     def query_select_microscope(self, *args: List[Any]) -> Dict[str, Any]:
         """Query the selected stage."""
+        Model._require_slab_idle(self)
         microscope_name = args[0]
         self.microscopes[microscope_name].stop_stage()
         ret_pos_dict = self.microscopes[microscope_name].get_stage_position()
@@ -1625,6 +1674,7 @@ class Model:
         microscope_name : str
             Microscope name
         """
+        Model._require_slab_idle(self)
         microscope = self.microscopes[microscope_name]
         microscope.update_stage_limits()
 
@@ -1644,6 +1694,10 @@ class Model:
         hardware stop call. Former, target, and active microscope configurations share
         one device-ID set so each physical stage receives one best-effort stop attempt.
         """
+        slab = getattr(self, "_slab_service", None)
+        if slab is not None and slab.busy:
+            slab.cancel()
+            return
         task = getattr(self, "_resolution_change_task", None)
         if cancel_resolution_change and task is not None:
             lock = getattr(self, "_resolution_change_lock", None)
@@ -1710,6 +1764,7 @@ class Model:
 
         Sets the current channel to 0, clears the signal and data containers,
         disconnects buffer in live mode and closes the shutters."""
+        Model._require_slab_idle(self)
         self.is_acquiring = False
         self._relative_stack_plan = None
         self._stack_progress_token = None
@@ -2019,6 +2074,7 @@ class Model:
         bool
             Was the preparation successful?
         """
+        Model._require_slab_idle(self)
         relative_prepared = False
         if turn_off_flags:
             self._relative_stack_plan = None
@@ -2610,6 +2666,7 @@ class Model:
         that require cancellation should use the existing resolution command rather
         than starting a second movement lifecycle.
         """
+        Model._require_slab_idle(self)
         return self._change_resolution(resolution_value)
 
     @suspend_stage_polling
@@ -2620,6 +2677,7 @@ class Model:
         task: Optional[_ResolutionChangeTask] = None,
     ) -> bool:
         """Apply microscope and stage changes with cooperative cancellation."""
+        Model._require_slab_idle(self)
         self.active_microscope.central_focus = None
 
         former_microscope = (
@@ -2723,6 +2781,7 @@ class Model:
             - full_chip_exposure_time : float
                 Updated full chip exposure time (s).
         """
+        Model._require_slab_idle(self)
         return self.active_microscope.camera.calculate_light_sheet_exposure_time(
             exposure_time, number_of_pixel
         )
@@ -2801,6 +2860,7 @@ class Model:
         data_buffer : list
             List of data buffer.
         """
+        Model._require_slab_idle(self)
         img_height = self.configuration["experiment"]["CameraParameters"][
             microscope_name
         ]["img_y_pixels"]
@@ -2896,6 +2956,7 @@ class Model:
         microscope_name : str
             Name of microscope.
         """
+        Model._require_slab_idle(self)
         data_buffer = self.virtual_microscopes[microscope_name].data_buffer
         del self.virtual_microscopes[microscope_name]
         # delete shared_buffer
@@ -3131,6 +3192,7 @@ class ASIModel(Model):
 
     @suspend_stage_polling
     def prepare_acquisition(self, turn_off_flags: bool = True) -> bool:
+        Model._require_slab_idle(self)
         result = super().prepare_acquisition(turn_off_flags)
         self.active_microscope.daq.zstack = self.imaging_mode == "z-stack"
         self.active_microscope.daq.single = self.imaging_mode == "single"

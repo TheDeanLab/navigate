@@ -59,6 +59,7 @@ def make_controller(settings=None):
                 "acquire",
                 "cancel",
                 "status",
+                "recover",
                 "close",
                 "browse_calibration",
                 "load_calibration",
@@ -324,13 +325,41 @@ def test_cancel_waits_for_terminal_cleanup_and_ignores_late_progress(ui, termina
     assert not controller._busy and view.status.get() == message
 
 
-def test_physical_preview_never_enables_acquisition(ui):
+def test_physical_preview_requires_model_execution_permission(ui):
     controller, parent, view, _ = ui
     ready(ui, backend="physical")
-    assert view.buttons["acquire"].options["state"] == "disabled"
+    assert view.buttons["acquire"].options["state"] == "normal"
+    assert controller.acquire()
+    assert parent.execute.call_args.args[0] == "slab_acquire"
+
+
+def test_recovery_button_waits_for_verified_model_cleanup(ui):
+    controller, parent, view, _ = ui
+    ready(ui, backend="physical")
+    controller.acquire()
+    controller.handle_status(
+        {
+            "request_id": controller._request_id,
+            "status": "failed",
+            "cleanup_safe": False,
+            "recovery_required": True,
+        }
+    )
+    assert view.buttons["recover"].options["state"] == "normal"
+    controller.recover()
+    parent.execute.assert_called_with("slab_recover")
+    assert controller._busy
+    controller.handle_status(
+        {
+            "request_id": controller._request_id,
+            "status": "recovered",
+            "cleanup_safe": True,
+            "recovery_required": False,
+        }
+    )
+    assert not controller._busy
+    assert view.buttons["recover"].options["state"] == "disabled"
     assert not controller.acquire()
-    assert parent.execute.call_args.args[0] == "slab_preview"
-    assert "unqualified" in view.status.get()
 
 
 def test_preview_distinguishes_imaging_travel_and_lower_bound_estimates(ui):
@@ -472,3 +501,13 @@ def test_output_browse_creates_no_directory_and_selects_resume_exactly(
     view.variables["resume"].set("resume")
     controller.browse_output()
     assert view.variables["output_directory"].get() == str(tmp_path)
+
+
+def test_preview_rounds_imaging_duration_without_changing_plan(ui):
+    controller, parent, view, _ = ui
+    ready(ui)
+    response = preview_response(controller, parent)
+    response["preview"]["imaging_seconds"] = 10.181818181818182
+    controller.handle_status(response)
+    assert "10.18 s imaging time" in view.preview_summary.get()
+    assert response["preview"]["imaging_seconds"] == 10.181818181818182

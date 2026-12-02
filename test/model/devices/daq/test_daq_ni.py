@@ -36,7 +36,6 @@ import types
 import numpy as np
 import pytest
 
-
 MODULE_PATH = "navigate.model.devices.daq.ni"
 NIDAQMX_MODULE_PATH = "nidaqmx"
 NIDAQMX_CONSTANTS_PATH = "nidaqmx.constants"
@@ -944,3 +943,63 @@ def test_del_closes_all_tasks_and_handles_stop_errors(ni_module):
     daq.master_trigger_task = None
     daq.laser_switching_task = None
     daq.analog_output_tasks = {}
+
+
+@pytest.mark.parametrize("port", [None, "", "   "])
+def test_optional_empty_laser_switcher_allocates_no_task(ni_module, port):
+    module, tasks, _ = ni_module
+    config = _build_configuration()
+    config["configuration"]["microscopes"]["ScopeA"]["daq"][
+        "laser_port_switcher"
+    ] = port
+    daq = module.NIDAQ(config)
+    daq.enable_microscope("ScopeA")
+    assert not tasks.created
+    assert daq.laser_switching_task is None
+
+
+def test_switch_to_scope_without_switcher_releases_previous_task(ni_module):
+    module, tasks, _ = ni_module
+    daq = _build_ni_daq(module)
+    previous = _FakeTask()
+    daq.laser_switching_task = previous
+    daq.configuration["configuration"]["microscopes"]["ScopeB"]["daq"][
+        "laser_port_switcher"
+    ] = ""
+    daq.enable_microscope("ScopeB")
+    assert previous.close_calls == 1
+    assert daq.laser_switching_task is None
+    assert not tasks.created
+
+
+@pytest.mark.parametrize("phase", ["channel", "write"])
+def test_failed_laser_switch_creation_closes_partial_task(ni_module, phase):
+    module, tasks, _ = ni_module
+    daq = _build_ni_daq(module)
+    task = _FakeTask()
+    if phase == "write":
+        task.write_exception = _FakeDaqError("switch write failed")
+    else:
+
+        def fail(*args, **kwargs):
+            raise _FakeDaqError("switch channel failed")
+
+        task.do_channels.add_do_chan = fail
+    tasks.queue(task)
+    with pytest.raises(_FakeDaqError, match="switch"):
+        daq.enable_microscope("ScopeA")
+    assert task.close_calls == 1
+    assert daq.laser_switching_task is None
+
+
+def test_failed_switch_cleanup_retains_uncertain_task(ni_module):
+    module, tasks, _ = ni_module
+    daq = _build_ni_daq(module)
+    task = _FakeTask()
+    task.write_exception = _FakeDaqError("write failed")
+    task.close_exception = _FakeDaqError("clear failed")
+    tasks.queue(task)
+    with pytest.raises(_FakeDaqError, match="clear failed"):
+        daq.enable_microscope("ScopeA")
+    assert daq.laser_switching_task is task
+    assert daq._legacy_uncertain

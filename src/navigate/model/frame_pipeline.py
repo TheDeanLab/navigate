@@ -241,6 +241,8 @@ class FrameReconciliation:
     expected_position_events: int | None = None
     expected_frame_launches: int | None = None
     written_ordinals: tuple[int, ...] = ()
+    exposure_events: int | None = None
+    expected_exposure_events: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.stream, FrameStream):
@@ -254,6 +256,8 @@ class FrameReconciliation:
             "camera_frames",
             "expected_position_events",
             "expected_frame_launches",
+            "exposure_events",
+            "expected_exposure_events",
         ):
             value = getattr(self, name)
             if value is not None:
@@ -287,6 +291,8 @@ class FrameReconciliation:
                 "camera_frames",
                 "expected_position_events",
                 "expected_frame_launches",
+                "exposure_events",
+                "expected_exposure_events",
             ),
         )
 
@@ -302,6 +308,10 @@ class FrameReconciliation:
             and (
                 self.expected_position_events is None
                 or self.position_events == self.expected_position_events
+            )
+            and (
+                self.expected_exposure_events is None
+                or self.exposure_events == self.expected_exposure_events
             )
             and self.written_ordinals == tuple(range(self.expected_frames))
         )
@@ -342,6 +352,7 @@ class FrameLedger:
         first_camera_sequence: int = 0,
         expected_position_events: int | None = None,
         expected_frame_launches: int | None = None,
+        expected_exposure_events: int | None = None,
     ) -> None:
         if not isinstance(stream, FrameStream):
             raise TypeError("stream must be a FrameStream")
@@ -357,6 +368,9 @@ class FrameLedger:
         self.first_camera_sequence = first_camera_sequence
         self.expected_position_events = expected_position_events
         self.expected_frame_launches = expected_frame_launches
+        if expected_exposure_events is not None:
+            _integer(expected_exposure_events, "expected_exposure_events", 1)
+        self.expected_exposure_events = expected_exposure_events
         self._received: dict[int, FrameReceipt] = {}
         self._records: dict[int, FrameRecord] = {}
         self._destinations: set[FrameDestination] = set()
@@ -493,6 +507,7 @@ class FrameLedger:
         position_events: int | None = None,
         frame_launches: int | None = None,
         camera_frames: int | None = None,
+        exposure_events: int | None = None,
     ) -> FrameReconciliation:
         """Reconcile final, drained event counts without inventing missing values.
 
@@ -503,6 +518,7 @@ class FrameLedger:
             ("position_events", position_events, self.expected_position_events),
             ("frame_launches", frame_launches, self.expected_frame_launches),
             ("camera_frames", camera_frames, self.expected_frames),
+            ("exposure_events", exposure_events, self.expected_exposure_events),
         ):
             if value is not None:
                 _integer(value, name)
@@ -552,6 +568,8 @@ class FrameLedger:
             self.expected_position_events,
             self.expected_frame_launches,
             tuple(sorted(self._written)),
+            exposure_events,
+            self.expected_exposure_events,
         )
         return self._last_report
 

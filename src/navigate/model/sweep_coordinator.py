@@ -40,7 +40,7 @@ from navigate.model.sweep_contract import (
     SweepSpec,
     SweepWriter,
 )
-from navigate.model.sweep_writer import ScheduledSweepWriter
+from navigate.model.sweep_writer import ScheduledSweepWriter, ThreadedSweepWriter
 from navigate.tools.slab_geometry import SlabPlan, plan_slab, plan_sweep_groups
 
 WriterFactory = Callable[
@@ -79,6 +79,28 @@ def _simulation_writer(
         raise
 
 
+def threaded_sweep_writer(
+    path: Path,
+    spec: SweepSpec,
+    capabilities: SweepCapabilities,
+    options: CoordinatorOptions,
+    clock: SweepClock,
+) -> SweepWriter:
+    """Create the bounded disk worker used by physical acquisition."""
+    sink = IndexedFrameWriter(
+        path,
+        spec.stream,
+        spec.destination_bounds,
+        spec.sweep.view.shape,
+        capabilities.dtype,
+    )
+    try:
+        return ThreadedSweepWriter(sink, options.writer_capacity)
+    except BaseException:
+        sink.close()
+        raise
+
+
 class SweepCoordinator:
     """Run a frozen slab on a hardware worker using bounded, explicit interfaces.
 
@@ -91,7 +113,9 @@ class SweepCoordinator:
     writer_factory : callable, optional
         Creates an asynchronous owned-frame sink for each new attempt. The
         default models disk delay on the simulation clock; real physical runs
-        must use a qualified backend and an actual writer worker in a later phase.
+        must use a qualified backend and an actual writer worker.
+    allow_physical : bool, optional
+        Explicitly permit a commissioned physical backend with a disk worker.
     """
 
     def __init__(
@@ -99,11 +123,18 @@ class SweepCoordinator:
         backend: SweepBackend,
         options: CoordinatorOptions | None = None,
         writer_factory: WriterFactory | None = None,
+        *,
+        allow_physical: bool = False,
     ) -> None:
         if options is None:
             options = CoordinatorOptions()
         if not isinstance(options, CoordinatorOptions):
             raise TypeError("options must be CoordinatorOptions")
+        if type(allow_physical) is not bool:
+            raise TypeError("Physical execution permission must be boolean")
+        if allow_physical and writer_factory is None:
+            raise ValueError("Physical execution requires an explicit disk worker")
+        self.allow_physical = allow_physical
         self.backend = backend
         self.options = options
         self.writer_factory = writer_factory or _simulation_writer
@@ -125,7 +156,7 @@ class SweepCoordinator:
             caps = self.backend.describe(sweep)
             if not isinstance(caps, SweepCapabilities):
                 raise TypeError("Backend must return explicit sweep capabilities")
-            if not caps.simulation:
+            if not caps.simulation and not self.allow_physical:
                 raise ValueError("Physical sweep execution is not qualified")
             if (
                 not caps.stable_copy
@@ -415,6 +446,9 @@ class SweepCoordinator:
             spec.stream,
             spec.sweep.frame_count,
             expected_position_events=spec.sweep.frame_count,
+            expected_exposure_events=(
+                spec.sweep.frame_count if caps.exposure_feedback_required else None
+            ),
         )
         pool = OwnedFramePool(options.pool_capacity, spec.sweep.view.shape, caps.dtype)
         session = None
@@ -668,7 +702,6 @@ class SweepCoordinator:
                 "restore_camera",
                 "restore_daq",
                 "restore_stage",
-                "restore_polling",
             ):
                 cleanup(name)
             if writer is not None:
@@ -679,6 +712,7 @@ class SweepCoordinator:
                         position_events=counts.position_events if counts else None,
                         frame_launches=counts.frame_launches if counts else None,
                         camera_frames=counts.camera_frames if counts else None,
+                        exposure_events=counts.exposure_events if counts else None,
                     )
                     if writer.pending or pool.outstanding:
                         raise RuntimeError(
@@ -705,6 +739,27 @@ class SweepCoordinator:
                     ledger.report_issue(
                         FrameIssue("cleanup_failed", cleanup_errors[-1])
                     )
+            if session is not None:
+                finalize = getattr(session, "finalize_position", None)
+                if callable(finalize):
+                    try:
+                        finalize(
+                            success=(
+                                error is None
+                                and not cleanup_errors
+                                and reconciliation is not None
+                                and reconciliation.complete
+                                and not ledger.issues
+                            )
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        cleanup_errors.append(f"finalize_position: {exc}")
+                        ledger.report_issue(
+                            FrameIssue("cleanup_failed", cleanup_errors[-1])
+                        )
+            # Keep device/polling ownership until the writer has relinquished all
+            # frames and any verified final return has finished.
+            cleanup("restore_polling")
             if session is not None:
                 try:
                     finished_ns = clock_now()

@@ -1045,24 +1045,35 @@ class NIDAQ(DAQBase):
             microscope_name
         ]["daq"]["sample_rate"]
 
+        settings = self.configuration["configuration"]["microscopes"][
+            self.microscope_name
+        ]["daq"]
+        switching_port = settings.get("laser_port_switcher")
+        if switching_port is not None and not isinstance(switching_port, str):
+            raise ValueError("Laser port switcher must be a channel string or unset")
+        switching_port = switching_port.strip() if switching_port else ""
+        # The optional schema default is an empty string, not a physical NI
+        # channel. Retire any previous scope's switch task before returning.
+        if self.laser_switching_task is not None:
+            self._close_legacy_task(self.laser_switching_task)
+            self.laser_switching_task = None
+        if not switching_port:
+            return
+        switching_on_state = settings.get("laser_switch_state", False)
+        task = nidaqmx.Task()
+        self.laser_switching_task = task
         try:
-            switching_port = self.configuration["configuration"]["microscopes"][
-                self.microscope_name
-            ]["daq"]["laser_port_switcher"]
-            switching_on_state = self.configuration["configuration"]["microscopes"][
-                self.microscope_name
-            ]["daq"]["laser_switch_state"]
-
-            if self.laser_switching_task:
-                self._close_legacy_task(self.laser_switching_task)
-            self.laser_switching_task = nidaqmx.Task()
-            self.laser_switching_task.do_channels.add_do_chan(
+            task.do_channels.add_do_chan(
                 switching_port,
                 line_grouping=nidaqmx.constants.LineGrouping.CHAN_FOR_ALL_LINES,
             )
-            self.laser_switching_task.write(switching_on_state, auto_start=True)
-        except KeyError:
-            pass
+            task.write(switching_on_state, auto_start=True)
+        except BaseException:
+            # Keep the task reference and uncertain-release latch if native
+            # clear fails; a later Python no-op close is not release evidence.
+            self._close_legacy_task(task)
+            self.laser_switching_task = None
+            raise
 
     @_legacy_operation
     def update_analog_task(self, board_name: str) -> bool:

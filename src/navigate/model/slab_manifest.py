@@ -348,7 +348,14 @@ class SlabManifest:
             "acquisition_id": self.acquisition_id,
             "plan": plan_to_dict(self.plan),
             "options": asdict(self.options),
-            "capabilities": [asdict(item) for item in self.capabilities],
+            "capabilities": [
+                {
+                    key: value
+                    for key, value in asdict(item).items()
+                    if key != "exposure_feedback_required" or value is not False
+                }
+                for item in self.capabilities
+            ],
             "requested_context": self.requested_context,
             "confirmed_context": self.confirmed_context,
         }
@@ -616,11 +623,19 @@ def _verify_complete(
         "capabilities": asdict(manifest.capabilities[index]),
         "options": asdict(manifest.options),
     }
-    if _canonical(_read_json(path / "sweep.json")) != _canonical(expected):
+    saved_sweep = _read_json(path / "sweep.json")
+    # Older synthetic attempts predate optional exposure feedback. Preserve their
+    # identity while requiring the explicit true flag for physical profiles.
+    if isinstance(saved_sweep.get("capabilities"), dict):
+        saved_sweep["capabilities"].setdefault("exposure_feedback_required", False)
+    if _canonical(saved_sweep) != _canonical(expected):
         raise ValueError(
             "Saved sweep geometry, settings or frame stream does not match"
         )
     checkpoint = _read_json(path / "checkpoint.json")
+    if isinstance(checkpoint.get("reconciliation"), dict):
+        checkpoint["reconciliation"].setdefault("exposure_events", None)
+        checkpoint["reconciliation"].setdefault("expected_exposure_events", None)
     if (
         attempt.result is None
         or attempt.result.reconciliation is None

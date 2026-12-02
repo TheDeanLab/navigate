@@ -550,3 +550,30 @@ def test_consumption_is_exclusive_and_failure_releases_ownership(stream):
         record(receipt(stream, 1)), np.zeros((2, 3), dtype=np.uint16)
     )
     replacement.release()
+
+
+@pytest.mark.parametrize("observed", [None, 0, 1, 3])
+def test_required_exposure_feedback_rejects_missing_or_mismatched_count(
+    stream, observed
+):
+    ledger = FrameLedger(
+        stream, 2, expected_position_events=2, expected_exposure_events=2
+    )
+    receive_and_write(ledger, stream, 2)
+    report = ledger.reconcile(
+        position_events=2, frame_launches=2, camera_frames=2, exposure_events=observed
+    )
+    assert not report.ready_for_checkpoint
+    assert any("exposure_events" in issue.detail for issue in report.issues)
+
+
+def test_required_exposure_feedback_is_preserved_in_checkpoint(stream):
+    ledger = FrameLedger(
+        stream, 2, expected_position_events=2, expected_exposure_events=2
+    )
+    receive_and_write(ledger, stream, 2)
+    report = ledger.reconcile(
+        position_events=2, frame_launches=2, camera_frames=2, exposure_events=2
+    )
+    assert report.ready_for_checkpoint
+    assert report.exposure_events == report.expected_exposure_events == 2

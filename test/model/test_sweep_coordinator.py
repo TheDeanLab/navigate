@@ -548,3 +548,70 @@ def test_original_camera_daq_and_polling_settings_are_restored_after_a_slab(tmp_
     for name in ("camera_armed", "daq_armed", "polling", "channel", "view"):
         assert backend.settings[name] == initial[name]
     assert all(session.restored for session in backend.sessions)
+
+
+def test_physical_opt_in_requires_explicit_disk_worker():
+    with pytest.raises(ValueError, match="disk worker"):
+        SweepCoordinator(SyntheticSweepBackend(), allow_physical=True)
+
+
+def test_physical_opt_in_retains_exposure_requirement(tmp_path):
+    from navigate.model.sweep_coordinator import threaded_sweep_writer
+
+    backend = SyntheticSweepBackend()
+    describe = backend.describe
+    backend.describe = lambda sweep: replace(
+        describe(sweep), simulation=False, exposure_feedback_required=True
+    )
+    coordinator = SweepCoordinator(
+        backend, writer_factory=threaded_sweep_writer, allow_physical=True
+    )
+    # The synthetic device has no independent exposure observation. Opt-in must
+    # not manufacture this evidence, even when all its other counters agree.
+    result = coordinator.run_slab(
+        make_slab(), tmp_path / "missing-exposure", "exposure"
+    )
+    assert not result.complete
+    report = result.attempts[0].reconciliation
+    assert report.expected_exposure_events > 0
+    assert report.exposure_events is None
+
+
+@pytest.mark.parametrize("close_ok", [True, False])
+def test_final_position_only_allowed_after_verified_writer_checkpoint(
+    tmp_path, close_ok
+):
+    from navigate.model.sweep_coordinator import _simulation_writer
+
+    backend = SyntheticSweepBackend()
+    original_create = backend.create_session
+    decisions = []
+
+    def create(spec, ring_capacity):
+        session = original_create(spec, ring_capacity)
+
+        def finalize(*, success):
+            assert list(tmp_path.rglob("checkpoint.json"))
+            decisions.append(success)
+
+        session.finalize_position = finalize
+        return session
+
+    backend.create_session = create
+
+    def writer_factory(*args):
+        writer = _simulation_writer(*args)
+        close = writer.close
+
+        def checked_close(timeout):
+            closed = close(timeout)
+            return closed and close_ok
+
+        writer.close = checked_close
+        return writer
+
+    result = SweepCoordinator(backend, writer_factory=writer_factory).run_slab(
+        make_slab(), tmp_path / "run", "final-position"
+    )
+    assert decisions == [close_ok]
+    assert result.complete == close_ok

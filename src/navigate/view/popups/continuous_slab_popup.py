@@ -9,6 +9,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from navigate.view.custom_widgets.popup import PopUp
+from navigate.view.theme import get_theme_color
 
 
 class ContinuousSlabPopup:
@@ -33,8 +34,8 @@ class ContinuousSlabPopup:
 
         ttk.Label(
             frame,
-            text="Synthetic acquisition is available. "
-            "Physical slab acquisition is not qualified.",
+            text="Simulation or installed encoder profile: nominal 100 ms, "
+            "scope-only output. Physical acquisition requires verified readiness.",
             wraplength=850,
         ).grid(row=0, column=0, sticky="w", padx=12, pady=8)
         self.notebook = ttk.Notebook(frame)
@@ -133,6 +134,18 @@ class ContinuousSlabPopup:
         self.buttons["browse_output"] = ttk.Button(acquisition, text="Browse…")
         self.buttons["browse_output"].grid(row=12, column=2, padx=6)
 
+        self.variables["scope_only"] = tk.StringVar(master=frame, value="no")
+        self.inputs["scope_only"] = ttk.Checkbutton(
+            acquisition,
+            text="I confirm illumination TTL is connected only to the oscilloscope",
+            variable=self.variables["scope_only"],
+            onvalue="yes",
+            offvalue="no",
+        )
+        self.inputs["scope_only"].grid(
+            row=15, column=0, columnspan=3, sticky="w", pady=8
+        )
+
         scheduling = tabs["Scheduling"]
         self._field(
             scheduling,
@@ -173,7 +186,40 @@ class ContinuousSlabPopup:
             row=0, column=0, sticky="w", pady=(0, 12)
         )
         columns = ("height", "row", "view", "channel", "frames", "imaging", "travel")
-        self.sweeps = ttk.Treeview(preview, columns=columns, show="headings", height=12)
+        style = ttk.Style(preview)
+        background = style.lookup("TFrame", "background") or get_theme_color("panel_bg")
+        foreground = style.lookup("TLabel", "foreground") or get_theme_color("text")
+        selection = get_theme_color("accent")
+        components = [value / 65535 for value in preview.winfo_rgb(selection)]
+        linear = [
+            value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+            for value in components
+        ]
+        luminance = sum(
+            value * weight for value, weight in zip(linear, (0.2126, 0.7152, 0.0722))
+        )
+        selection_text = (
+            "#000000"
+            if (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05)
+            else "#ffffff"
+        )
+        style.configure(
+            "Slab.Treeview",
+            background=background,
+            fieldbackground=background,
+            foreground=foreground,
+        )
+        style.configure(
+            "Slab.Treeview.Heading", background=background, foreground=foreground
+        )
+        style.map(
+            "Slab.Treeview",
+            background=[("selected", selection)],
+            foreground=[("selected", selection_text)],
+        )
+        self.sweeps = ttk.Treeview(
+            preview, columns=columns, show="headings", height=12, style="Slab.Treeview"
+        )
         labels = (
             "Height",
             "Row",
@@ -212,7 +258,7 @@ class ContinuousSlabPopup:
             master=frame, value="Load a calibration and preview the slab."
         )
         ttk.Label(footer, textvariable=self.status, wraplength=820).grid(
-            row=0, column=0, columnspan=5, sticky="w", pady=(0, 8)
+            row=0, column=0, columnspan=6, sticky="w", pady=(0, 8)
         )
         for column, (name, label) in enumerate(
             (
@@ -220,6 +266,7 @@ class ContinuousSlabPopup:
                 ("acquire", "Acquire slab"),
                 ("cancel", "Cancel"),
                 ("status", "Refresh status"),
+                ("recover", "Recover hardware"),
                 ("close", "Close"),
             )
         ):
@@ -252,11 +299,11 @@ class ContinuousSlabPopup:
         """Disable editable settings while a frozen acquisition is active."""
         for name, widget in self.inputs.items():
             widget.configure(
-                state="disabled"
-                if busy
-                else "readonly"
-                if name in self._choice_fields
-                else "normal"
+                state=(
+                    "disabled"
+                    if busy
+                    else "readonly" if name in self._choice_fields else "normal"
+                )
             )
         for name in ("browse_calibration", "load_calibration", "browse_output"):
             self.buttons[name].configure(state="disabled" if busy else "normal")

@@ -23,10 +23,11 @@ class SlabCommandBridge:
             "slab_preview",
             "slab_acquire",
             "slab_cancel",
+            "slab_recover",
             "slab_status",
         )
     )
-    TERMINAL = frozenset(("complete", "failed", "cancelled"))
+    TERMINAL = frozenset(("complete", "failed", "cancelled", "recovered"))
 
     def __init__(self, parent_controller: Any) -> None:
         self.parent = parent_controller
@@ -157,7 +158,7 @@ class SlabCommandBridge:
             return
         if payload.get("status") == "idle":
             if (
-                response_command not in ("slab_status", "slab_cancel")
+                response_command not in ("slab_status", "slab_cancel", "slab_recover")
                 or payload.get("cleanup_safe") is not True
                 or payload.get("recovery_required") is not False
             ):
@@ -188,7 +189,7 @@ class SlabCommandBridge:
                     + "; cleanup remains unconfirmed. "
                     "Recovery is required before continuing.",
                 }
-        elif status == "cancelling":
+        elif status in ("cancelling", "recovering"):
             if not self.busy:
                 return
         elif status in ("running", "progress"):

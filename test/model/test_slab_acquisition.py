@@ -463,3 +463,308 @@ def test_model_stop_routes_to_slab_and_terminate_retains_unreleased_devices():
     with pytest.raises(RuntimeError, match="devices remain owned"):
         model.run_command("terminate")
     assert calls == ["cancel", "cancel"]
+
+
+def test_installed_physical_service_requires_scope_confirmation(tmp_path):
+    service = SlabAcquisitionService(physical_backend_factory=lambda settings: None)
+    value = settings_for(tmp_path)
+    value["backend"] = "physical"
+    value["request"]["frame_rate_hz"] = 10.0
+    with pytest.raises(ValueError, match="scope-only"):
+        service.preview(value)
+
+
+def test_physical_service_uses_backend_and_reports_actual_cadence(tmp_path):
+    class Backend(SyntheticSweepBackend):
+        def create_session(self, spec, ring_capacity):
+            # Allow the production writer thread to run as virtual events advance.
+            import time
+
+            session = super().create_session(spec, ring_capacity)
+            advance = session.clock.advance_to
+
+            def yield_and_advance(target):
+                time.sleep(0.001)
+                advance(target)
+
+            session.clock.advance_to = yield_and_advance
+            return session
+
+        def confirmed_context(self):
+            return {
+                "simulation": False,
+                "scope_only": True,
+                "physical_camera_settings_confirmed": True,
+            }
+
+    seen = []
+
+    def factory(settings):
+        seen.append(settings)
+        return Backend()
+
+    service = SlabAcquisitionService(physical_backend_factory=factory)
+    value = settings_for(tmp_path)
+    value.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
+    value["request"]["frame_rate_hz"] = 10.0
+    preview = service.preview(value)["preview"]
+    assert preview["execution_allowed"] and not preview["simulation"]
+    assert preview["normalized_settings"]["request"]["frame_rate_hz"] == pytest.approx(
+        13.75 / 1.4
+    )
+    service.start(preview["normalized_settings"])
+    assert service.join(10)
+    assert service.status()["status"] == "complete", service.status()
+    assert service.status()["simulation"] is False
+    manifest = load_slab_manifest(tmp_path / "slab")
+    assert manifest.confirmed_context["scope_only"] is True
+    assert manifest.confirmed_context["simulation"] is False
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_recovery_only_releases_ownership_after_backend_verification(verified):
+    events, ownership = [], []
+    service = SlabAcquisitionService(
+        emit=events.append, active_changed=ownership.append
+    )
+    backend = SimpleNamespace(
+        sessions=[SimpleNamespace(restored=verified)], recover=lambda: verified
+    )
+    service._backend = backend
+    service._settings = {"request_id": "recover"}
+    service._recovery_required = True
+    service.recover()
+    service.join(5)
+    assert service.busy is not verified
+    assert service.status()["cleanup_safe"] is verified
+    assert ownership[-1] is not verified
+    assert service.status()["status"] == ("recovered" if verified else "failed")
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("move_stage", ({"z_abs": 0},)),
+        ("get_stage_position", ()),
+        ("query_select_microscope", ("scope",)),
+        ("update_stage_limits", ("scope",)),
+        ("change_resolution", ("scope",)),
+        ("prepare_camera_buffers", ("scope",)),
+        ("cancel_prepared_capture", ()),
+        ("update_mirror", ()),
+        ("prepare_acquisition", ()),
+        ("end_acquisition", ()),
+    ],
+)
+def test_direct_model_calls_cannot_bypass_slab_device_ownership(method, args):
+    from navigate.model.model import Model
+
+    model = Model.__new__(Model)
+    model._slab_service = SimpleNamespace(busy=True)
+    with pytest.raises(RuntimeError, match="slab owns"):
+        getattr(model, method)(*args)
+
+
+def test_direct_stage_stop_requests_coordinated_slab_cancel():
+    from unittest.mock import Mock
+    from navigate.model.model import Model
+
+    model = Model.__new__(Model)
+    model._slab_service = SimpleNamespace(busy=True, cancel=Mock())
+    model.stop_stage()
+    model._slab_service.cancel.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "field,value,match",
+    [("frame_rate_hz", 20.0, "100 ms"), ("exposure_time_ms", 1.0, "10 ms exposure")],
+)
+def test_installed_profile_rejects_unsupported_timing_before_backend(
+    tmp_path, field, value, match
+):
+    from unittest.mock import Mock
+
+    factory = Mock()
+    service = SlabAcquisitionService(physical_backend_factory=factory)
+    request = settings_for(tmp_path)
+    request.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
+    request["request"]["frame_rate_hz"] = 10.0
+    if field == "frame_rate_hz":
+        request["request"][field] = value
+    else:
+        request[field] = value
+    with pytest.raises(ValueError, match=match):
+        service.preview(request)
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "cleanup_name, recoverable", [("writer.close", False), ("finalize_position", True)]
+)
+def test_hardware_recovery_distinguishes_device_return_from_writer_ownership(
+    tmp_path, cleanup_name, recoverable
+):
+    from unittest.mock import Mock
+
+    backend = SyntheticSweepBackend()
+    backend.recover = Mock(return_value=True)
+    service = SlabAcquisitionService()
+    service._backend = backend
+    settings = settings_for(tmp_path)
+    settings["acquisition_id"] = "writer-failure"
+    settings["resume"] = False
+    service._settings = settings
+    attempt = SimpleNamespace(
+        complete=False,
+        error="writer timeout",
+        cleanup_errors=(cleanup_name + ": cleanup unconfirmed",),
+    )
+    coordinator = SimpleNamespace(
+        run_slab=Mock(
+            return_value=SimpleNamespace(
+                complete=False, cancelled=False, attempts=[attempt]
+            )
+        )
+    )
+    service._run(make_slab(), settings, backend, coordinator)
+    assert service.busy
+    service.recover()
+    assert service.join(5) is recoverable
+    backend.recover.assert_called_once_with()
+    assert service.busy is not recoverable
+    assert service.status()["cleanup_safe"] is recoverable
+    if not recoverable:
+        assert "writer/coordinator ownership" in service.status()["error"]
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_start_rechecks_preflight_and_preserves_new_backend_on_failure(
+    tmp_path, uncertain
+):
+    class ReadbackFailure(RuntimeError):
+        recovery_required = uncertain
+
+    class Backend(SyntheticSweepBackend):
+        fail = False
+
+        def preflight(self, plan):
+            if self.fail:
+                raise ReadbackFailure("device changed since preview")
+            super().preflight(plan)
+
+        def confirmed_context(self):
+            return {"simulation": False}
+
+        def recover(self):
+            return True
+
+    initial, changed = Backend(), Backend()
+    changed.fail = True
+    backends = iter((initial, changed))
+    service = SlabAcquisitionService(physical_backend_factory=lambda _: next(backends))
+    value = settings_for(tmp_path)
+    value.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
+    value["request"]["frame_rate_hz"] = 10.0
+    frozen = service.preview(value)["preview"]["normalized_settings"]
+    with pytest.raises(ReadbackFailure):
+        service.start(frozen)
+    assert service._backend is changed
+    assert service._plan is None
+    assert not (tmp_path / "slab").exists()
+    assert service.busy is uncertain
+    if uncertain:
+        service.recover()
+        assert not service.join(5)
+        assert service.busy  # An empty session list cannot prove readback cleanup.
+    else:
+        with pytest.raises(ValueError, match="preview again"):
+            service.start(frozen)
+
+
+def test_failed_coordinator_reservation_does_not_write_other_run_evidence(tmp_path):
+    from unittest.mock import Mock
+
+    backend = SyntheticSweepBackend()
+    backend.confirmed_context = lambda: {"simulation": False}
+    service = SlabAcquisitionService()
+    settings = settings_for(tmp_path)
+    settings.update(backend="physical", acquisition_id="not-owned", resume=False)
+    output = tmp_path / "slab"
+    output.mkdir()
+    evidence = output / "hardware-evidence.json"
+    evidence.write_text("other acquisition")
+    coordinator = SimpleNamespace(
+        run_slab=Mock(side_effect=RuntimeError("directory already owned"))
+    )
+    service._run(make_slab(), settings, backend, coordinator)
+    assert evidence.read_text() == "other acquisition"
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_physical_recovery_records_outcome_without_overwriting_failed_attempt(
+    tmp_path, restored
+):
+    from unittest.mock import Mock
+
+    output = tmp_path / "run"
+    output.mkdir()
+    original = output / "hardware-evidence.json"
+    original.write_text("original failure")
+    backend = SimpleNamespace(
+        sessions=[SimpleNamespace(restored=restored)],
+        recover=Mock(return_value=restored),
+        confirmed_context=lambda: {
+            "simulation": False,
+            "sessions": [{"restored": restored}],
+        },
+    )
+    service = SlabAcquisitionService()
+    service._backend = backend
+    service._settings = {
+        "backend": "physical",
+        "request_id": "recovery",
+        "output_directory": str(output),
+    }
+    service._recovery_required = True
+    service.recover()
+    service.join(5)
+    record = json.loads((output / "hardware-recovery.json").read_text())
+    assert record["cleanup_safe"] is restored
+    assert record["hardware"]["sessions"][0]["restored"] is restored
+    assert bool(record["error"]) is not restored
+    assert record["completed_at_unix_ns"] > 0
+    assert original.read_text() == "original failure"
+
+
+def test_recovery_persistence_failure_retains_ownership_until_retry(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import Mock
+    import navigate.model.slab_manifest as manifest_module
+
+    backend = SimpleNamespace(
+        sessions=[SimpleNamespace(restored=True)],
+        recover=Mock(return_value=True),
+        confirmed_context=lambda: {"simulation": False},
+    )
+    service = SlabAcquisitionService()
+    service._backend = backend
+    service._settings = {
+        "backend": "physical",
+        "request_id": "recovery",
+        "output_directory": str(tmp_path),
+    }
+    service._recovery_required = True
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            manifest_module,
+            "_atomic_json",
+            Mock(side_effect=OSError("disk write failed")),
+        )
+        service.recover()
+        assert not service.join(5)
+        assert service.busy and "record could not be saved" in service.status()["error"]
+    service.recover()
+    assert service.join(5)
+    assert service.status()["cleanup_safe"] is True
+    assert (tmp_path / "hardware-recovery.json").is_file()

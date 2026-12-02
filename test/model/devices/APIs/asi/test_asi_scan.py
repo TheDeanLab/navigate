@@ -38,6 +38,8 @@ class ScanSerial:
         self.short_writes = set()
         self.on_write = None
         self.close_count = 0
+        self.motor_busy = set()
+        self.positions = {axis: 0.0 for axis in "XYZ"}
         self.settings = {
             ("", "SPEED"): {"X": 0.5, "Y": 0.5, "Z": 0.5},
             ("", "ACCEL"): {"X": 10.0, "Y": 10.0, "Z": 10.0},
@@ -136,12 +138,18 @@ class ScanSerial:
         if operation == "CNTS":
             return [f":A {arguments[0]}=100000\r\n".encode("ascii")]
         if operation == "RS":
-            return [f":A {arguments[0]}=N\r\n".encode("ascii")]
-        if operation == "WHERE":
             return [
-                (":A " + " ".join("0" for _ in arguments.split()) + "\r\n").encode(
+                f":A {arguments[0]}={'B' if arguments[0] in self.motor_busy else 'N'}\r\n".encode(
                     "ascii"
                 )
+            ]
+        if operation == "WHERE":
+            return [
+                (
+                    ":A "
+                    + " ".join(str(self.positions[axis]) for axis in arguments.split())
+                    + "\r\n"
+                ).encode("ascii")
             ]
         if operation in ("MOVE", "HOME", "HERE"):
             self.mutations.append(command)
@@ -149,6 +157,7 @@ class ScanSerial:
         if operation == "HALT":
             self.mutations.append(command)
             self.states[card] = "I"
+            self.motor_busy.clear()
             return [b":A\r\n"]
         if operation == "SCAN" and arguments == "X?" and not self.ms2000:
             return [f":A X={self.states[card]}\r\n".encode("ascii")]
@@ -593,6 +602,7 @@ def test_stuck_scan_stop_times_out_without_releasing_owned_settings(tiger, monke
         handle.stop(timeout_s=0.5)
     assert not handle.closed and tiger._scan_sessions["2"] is handle
     tiger.serial.overrides.clear()
+    monkeypatch.undo()
     handle.restore()
 
 
@@ -897,3 +907,219 @@ def test_encoder_budget_above_firmware_limit_is_rejected_before_mutation(tiger):
     with pytest.raises(ScanError, match="pulse count exceeds"):
         tiger.prepare_scan(capabilities(tiger), program(expected_encoder_pulses=65535))
     assert not tiger.serial.mutations
+
+
+@pytest.fixture
+def motion_clock(monkeypatch):
+    """Advance verification deadlines deterministically without physical hardware."""
+    now = [0.0]
+    monkeypatch.setattr(
+        "navigate.model.devices.APIs.asi.asi_scan.time.monotonic", lambda: now[0]
+    )
+    monkeypatch.setattr(
+        "navigate.model.devices.APIs.asi.asi_scan.time.sleep",
+        lambda delay: now.__setitem__(0, now[0] + delay),
+    )
+    return now
+
+
+def test_natural_completion_restores_only_after_stationary_card_without_stop(
+    tiger, motion_clock
+):
+    handle = tiger.prepare_scan(capabilities(tiger, "X"), program())
+    handle.start()
+    tiger.serial.states["1"] = "I"
+    tiger.serial.commands.clear()
+    writes = []
+    tiger.serial.on_write = lambda command: writes.append((command, motion_clock[0]))
+    handle.restore()
+    assert handle.closed
+    assert "1SCAN X=80" not in tiger.serial.commands
+    assert "HALT" not in tiger.serial.commands
+    assert "RS X?" in tiger.serial.commands and "RS Y?" in tiger.serial.commands
+    assert all(t >= 0.2 for command, t in writes if command.startswith("SPEED X="))
+
+
+def test_scan_idle_does_not_prove_motor_stopped_and_retains_owner(tiger, motion_clock):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    tiger.serial.motor_busy.add("Z")
+    before = deepcopy(tiger.serial.settings)
+    with pytest.raises(ScanError, match="deadline"):
+        handle.stop(timeout_s=0.6)
+    assert tiger.serial.states["2"] == "I"
+    assert tiger.serial.settings == before
+    assert "HALT" not in tiger.serial.commands
+    assert not handle.closed and tiger._scan_sessions["2"] is handle
+    assert tiger.serial.timeout == tiger.serial.write_timeout == 0.01
+    tiger.serial.motor_busy.clear()
+    handle.restore()
+    assert handle.closed
+
+
+def test_explicit_whole_controller_authorization_allows_halt_recovery(
+    tiger, motion_clock
+):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    handle.start()
+    tiger.serial.motor_busy.add("Z")
+    handle.stop(timeout_s=2, allow_controller_halt=True)
+    assert tiger.serial.commands.index("2SCAN X=80") < tiger.serial.commands.index(
+        "HALT"
+    )
+    assert motion_clock[0] >= 0.6
+    assert not tiger.serial.motor_busy
+    assert not handle.closed  # Motion proof does not release saved-setting ownership.
+    handle.restore()
+    assert handle.closed
+
+
+def test_global_halt_is_refused_while_another_prepared_card_is_owned(
+    tiger, motion_clock
+):
+    first = tiger.prepare_scan(capabilities(tiger, "X"), program())
+    second = tiger.prepare_scan(capabilities(tiger), program())
+    tiger.serial.motor_busy.add("X")
+    with pytest.raises(ScanError, match="another scan"):
+        first.stop(timeout_s=2, allow_controller_halt=True)
+    assert "HALT" not in tiger.serial.commands
+    assert not first.closed and not second.closed
+    tiger.serial.motor_busy.clear()
+    first.restore()
+    second.restore()
+
+
+@pytest.mark.parametrize("reply", [b":A\r\n", b":A Z=?\r\n", b":A NOTBUSY\r\n"])
+def test_malformed_motor_status_never_allows_restore(tiger, motion_clock, reply):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    tiger.serial.overrides["RS Z?"] = reply
+    before = deepcopy(tiger.serial.settings)
+    with pytest.raises(ScanError, match="Invalid motor status"):
+        handle.restore()
+    assert not handle.closed and tiger._scan_sessions["2"] is handle
+    assert tiger.serial.settings == before
+    tiger.serial.overrides.clear()
+    handle.restore()
+
+
+@pytest.mark.parametrize("reply", [b":A nan\r\n", b":A 0 1\r\n", b":A 1e999\r\n"])
+def test_invalid_position_cannot_establish_stationarity(tiger, motion_clock, reply):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    tiger.serial.overrides["WHERE Z"] = reply
+    with pytest.raises(ScanError, match="Invalid motor position"):
+        handle.wait_until_stopped()
+    assert not handle.closed
+    assert "2SCAN X=80" not in tiger.serial.commands
+
+
+def test_nonbusy_but_drifting_position_cannot_finish_or_restore(tiger, motion_clock):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+
+    def drift(command):
+        if command == "WHERE Z":
+            tiger.serial.positions["Z"] += 10
+
+    tiger.serial.on_write = drift
+    with pytest.raises(ScanError, match="deadline"):
+        handle.wait_until_stopped(timeout_s=0.5)
+    assert not handle.closed and "2SCAN X=80" not in tiger.serial.commands
+    tiger.serial.on_write = None
+    handle.restore()
+    assert handle.closed
+
+
+def test_lost_stop_ack_requires_motor_proof_before_halt_recovery(tiger, motion_clock):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    handle.start()
+    tiger.serial.motor_busy.add("Z")
+
+    def lost_ack(command):
+        if command == "2SCAN X=80":
+            tiger.serial.states["2"] = "I"
+
+    tiger.serial.on_write = lost_ack
+    tiger.serial.fail_once["2SCAN X=80"] = b""
+    handle.stop(timeout_s=2, allow_controller_halt=True)
+    assert tiger.serial.commands.count("HALT") == 1
+    assert not tiger.serial.motor_busy
+    handle.restore()
+
+
+def test_halt_ack_alone_never_releases_uncertain_motion(tiger, motion_clock):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    tiger.serial.motor_busy.add("Z")
+    tiger.serial.overrides["HALT"] = b":A\r\n"
+    with pytest.raises(ScanError, match="deadline"):
+        handle.stop(timeout_s=1, allow_controller_halt=True)
+    assert tiger._scan_sessions["2"] is handle and not handle.closed
+    assert handle.cleanup_errors
+
+
+def test_stop_serial_deadline_restores_original_port_timeouts(tiger, motion_clock):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    tiger.serial.timeout = tiger.serial.write_timeout = 5.0
+    observed = []
+
+    def slow_reply(command):
+        if command == "WHERE Z":
+            observed.append(tiger.serial.timeout)
+            motion_clock[0] += tiger.serial.timeout * 2
+
+    tiger.serial.on_write = slow_reply
+    with pytest.raises(ScanError, match="deadline"):
+        handle.wait_until_stopped(timeout_s=0.5)
+    assert observed and max(observed) <= 0.25
+    assert tiger.serial.timeout == tiger.serial.write_timeout == 5.0
+    assert not handle.closed
+
+
+def test_stop_does_not_start_serial_query_with_truncated_frame_budget(
+    tiger, motion_clock
+):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    commands = list(tiger.serial.commands)
+    with pytest.raises(ScanError, match="deadline"):
+        handle._motion_sample(motion_clock[0] + 0.049)
+    assert tiger.serial.commands == commands
+
+
+def test_halt_extra_ack_is_drained_before_fresh_motion_proof(tiger, motion_clock):
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    tiger.serial.motor_busy.add("Z")
+    original = tiger.serial.respond
+    drained = []
+    original_read = tiger.serial.read_until
+
+    def respond(command):
+        result = original(command)
+        if command == "HALT":
+            return result + [b":A\r\n"]
+        return result
+
+    def read(*args, **kwargs):
+        value = original_read(*args, **kwargs)
+        if tiger.serial.commands[-1] == "HALT":
+            drained.append(value)
+        return value
+
+    tiger.serial.respond = respond
+    tiger.serial.read_until = read
+    handle.stop(timeout_s=2, allow_controller_halt=True)
+    assert drained == [b":A\r\n", b":A\r\n", b""]
+    assert tiger.serial.commands.count("HALT") == 1
+    assert tiger.serial.commands[-1] == "WHERE Z"
+    assert not handle.closed
+
+
+def test_natural_stop_check_allows_serial_latency_without_host_stop(
+    tiger, motion_clock
+):
+    handle = tiger.prepare_scan(capabilities(tiger, "X"), program())
+    handle.start()
+    tiger.serial.states["1"] = "I"
+    tiger.serial.commands.clear()
+    tiger.serial.on_write = lambda command: motion_clock.__setitem__(
+        0, motion_clock[0] + 0.008
+    )
+    handle.stop()
+    assert "1SCAN X=80" not in tiger.serial.commands
+    assert "HALT" not in tiger.serial.commands

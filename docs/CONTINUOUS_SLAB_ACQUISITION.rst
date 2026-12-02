@@ -2,13 +2,13 @@ Continuous Slab: software commissioning
 =======================================
 
 The separate Continuous Slab mode in **navigate** previews calibrated fast
-sweeps, slow-axis rows, and physical sample heights. The current desktop path
-acquires and saves deterministic synthetic data. Physical ASI/NI/Quest execution
-remains disabled while instrument qualification is postponed to the microscope
-computer. A synthetic run does not establish camera, stage, or storage speed.
-Composing the physical sweep backend with the installed ASI ownership, NI
-resource/waveform profiles, and Quest capture adapter remains part of the open
-instrument gate. A passing camera settings report alone cannot enable it.
+sweeps, slow-axis rows, and physical sample heights. It provides deterministic
+simulation and a restricted physical encoder profile for the installed
+Tiger/NI/Quest setup. The physical profile uses scope-only output and one sweep;
+other physical acquisition modes remain unavailable. Software tests do not
+establish camera, stage, optical or storage performance. Hardware acceptance
+results and remaining work are recorded in
+``TEMP_CONTINUOUS_SLAB_IMPLEMENTATION_PLAN.md`` at the repository root.
 
 Try a small synthetic slab
 --------------------------
@@ -54,6 +54,159 @@ can be processed separately using the offline
 `reconstruction and calibrated export workflow <CONTINUOUS_SLAB_RECONSTRUCTION.rst>`_.
 Live image display and automatic reconstruction during acquisition remain
 separate work.
+
+Run the installed scope-only encoder profile
+--------------------------------------------
+
+This profile is specific to Quest serial 000473, full-frame 4096 by 2304
+MONO16 USB3 readout, physical Tiger X mapped to Navigate Z, PXIe-6738
+``PXI1Slot4`` waveform outputs and PXIe-6612 ``PXI1Slot3`` feedback counters.
+It does not control a laser, galvo or focus actuator. The independent inhibit
+request is not a qualified physical illumination gate, so illumination TTL
+must go only to the oscilloscope for this profile.
+
+1. Start **navigate** with the real camera, ASI stage and **NI DAQ** configured.
+   A configuration that uses real camera/stage devices but ``daq.hardware.type:
+   Synthetic`` cannot run this profile. Do not start in Virtual Devices mode.
+   Close separate bench scripts and other device-control applications first.
+2. Open Window -> Continuous Slab. Load the installed commissioning calibration,
+   including the current slow/height coordinates. Do not use the synthetic
+   demonstration calibration: its image dimensions and axis scale differ.
+3. Choose one view and channel, one slow row and one height, encoder timing,
+   mechanical pitch 1.400 micrometers, 10 Hz and 10 ms exposure. Leave focus
+   commands blank. Choose forward or reverse direction and a volume producing
+   2 to 600 frames. The slow and height targets must match current positions;
+   this profile moves only the fast axis.
+4. Select ``physical`` and check the scope-only wiring confirmation. The
+   nominal 100 ms setting is explicitly normalized in the frozen preview to
+   the installed 13.75 micrometers/s speed: approximately 101.8 ms per encoder
+   event. Other requested rates/exposures are rejected.
+5. Choose a new output folder and Preview. Review the complete travel envelope,
+   frame count, installed cadence and Readiness report. The backend verifies
+   camera format, axis mapping, all-controller idle state, saved zero X
+   corrections and encoder calibration before enabling acquisition. It does
+   not change stage tuning or save temporary scan settings to flash.
+6. Acquire the frozen preview. The camera uses external positive-edge triggers;
+   exposure activity comes from Timing Output 1. The production writer saves
+   indexed Zarr frames and manifests. The backend records measured encoder,
+   trigger and exposure counts alongside camera and saved-frame counts.
+   ``hardware-evidence.json`` adds hardware/session details without rewriting
+   the immutable initial manifest.
+
+Natural completion requires motor non-busy and stable position, the stationary
+counter tail, camera draining and durable writer completion. A normal completed
+sweep does not require a host-issued scan-stop command. Serial position samples
+verify the return segment and settled endpoint; they are not independent
+high-bandwidth position metrology.
+
+Configure a separate scope-only launch profile
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Copy the working microscope configuration and its companion experiment, GUI,
+waveform, REST API and multi-position files into a separate profile directory.
+Merge this fragment into that configuration, replacing ``YourMicroscope`` with
+the existing microscope name and retaining its other camera and ASI stage
+settings:
+
+.. code-block:: yaml
+
+   microscopes:
+     YourMicroscope:
+       camera:
+         hardware:
+           type: hamamatsu.HamamatsuOrcaQuest2
+           serial_number: "000473"
+         reinitialize_on_restart: true
+       daq:
+         hardware:
+           type: NI
+           name: daq
+         trigger_source: /PXI1Slot4/PFI0
+         master_trigger_out_line: PXI1Slot4/port0/line2
+         camera_trigger_out_line: /PXI1Slot4/ctr0
+         laser_port_switcher: ""
+         laser_switch_state: false
+         sample_rate: 100000
+
+``reinitialize_on_restart`` belongs directly under ``camera``, alongside
+``hardware``. It enables the installed single-camera Quest USB restart
+workaround before arming another capture; putting it inside ``hardware`` does
+not enable that behavior. The quoted camera serial preserves leading zeroes.
+
+These DAQ fields allow the real NI device wrapper to initialize. The physical
+slab backend uses its fixed, preflight-checked routes: camera TTL on
+``PXI1Slot4/port0/line0``, scope TTL on ``port0/line1`` and the three
+``PXI1Slot3`` counters described in the commissioning plan. The configuration's
+``camera_trigger_out_line`` is a legacy-wrapper field, not a replacement for
+that encoder-trigger route.
+
+In this separate profile, leave unused laser, shutter, galvo, remote-focus and
+filter-wheel devices Synthetic. Laser power and on/off interfaces must also be
+Synthetic; remove real laser ``software_control`` entries, including Vortran,
+so application startup cannot open or configure those devices. Keep the ASI
+stage real with its installed axis mapping. The scope-only confirmation in the
+slab window records wiring intent; it does not convert real configured laser
+hardware into synthetic devices.
+
+Launch with the ordinary alternate-configuration options (all files below must
+already exist):
+
+.. code-block:: bash
+
+   SLAB_PROFILE="$HOME/.navigate/scope-only-encoder"
+   navigate \
+     --config-file "$SLAB_PROFILE/configuration.yaml" \
+     --experiment-file "$SLAB_PROFILE/experiment.yml" \
+     --gui-config-file "$SLAB_PROFILE/gui_configuration.yml" \
+     --waveform-constants-file "$SLAB_PROFILE/waveform_constants.yml" \
+     --waveform-templates-file "$SLAB_PROFILE/waveform_templates.yml" \
+     --rest-api-file "$SLAB_PROFILE/rest_api_config.yml" \
+     --multi-positions-file "$SLAB_PROFILE/multi_positions.yml"
+
+Run this from the environment containing the reviewed **navigate** checkout.
+Do not add ``--synthetic-hardware``: that would replace the camera, stage and NI
+DAQ as well. This launch keeps the regular microscope configuration available
+for its existing workflow.
+
+Stop and recover
+----------------
+
+Cancel, Stop acquisition and Stop stages all request the same coordinated slab
+cleanup. Because the inhibit-request wire is unconnected in this profile,
+setting that line alone cannot suppress pulses. The backend closes the NI output
+tasks and confirms task closure and successful safe-value writes before
+reporting outputs inhibited. It then requests motion stop, while accepted camera
+readouts are drained when possible. A failure to confirm NI task cleanup
+remains an error and does not skip the independent stage-stop attempt. SCAN idle alone is not
+proof that the motor stopped. Cleanup checks actual motor state and position
+stability, and may use HALT under exclusive controller ownership when stopping
+requires escalation. HALT affects the controller's axes, not just the fast
+scan axis.
+
+The native camera-stop and final-receipt operation has a five-second wait
+limit. If it is still running, the application retains that one operation,
+its buffers and device ownership. Recovery waits for the same operation;
+it does not launch a second stop or access the camera concurrently. A late
+completion must be acknowledged through recovery before resources are released.
+This contains a blocked call; it does not repair the underlying USB driver.
+Other vendor operations are not covered by a universal shutdown time limit.
+
+If cleanup cannot be verified, the window retains acquisition ownership and
+shows **Recovery required**. Do not start a second controller application to
+continue an acquisition whose stop is unconfirmed. Resolve the reported device
+condition, then choose **Recover hardware**. Recovery retries and verifies
+cleanup on the model worker; it does not clear a lock without checking the
+devices, restart capture, or automatically return an uncertain stage position.
+If recovery succeeds, Preview again and use a new output folder. Failed runs
+retain their partial data and failure reason. ``hardware-recovery.json`` records
+the latest recovery outcome and device evidence separately from the original
+failed attempt. If that record cannot be saved, ownership remains held and
+Recover hardware can be retried after resolving the storage problem.
+
+Physical resume, multiple rows/heights, focus motion, cyclic timing,
+simultaneous cameras and native raster are blocked for this installed profile.
+They require additional backend work and physical acceptance beyond the initial
+scope-only single-sweep GUI path.
 
 Plan traversals and shared passes
 ---------------------------------
@@ -138,11 +291,11 @@ encoder mode requires a corresponding new calibration. A cyclic role change
 discards the former fast-axis encoder scale; it does not transfer that scale to
 another motor. Geometry and focus changes are validated before execution.
 
-Choosing the physical backend can inspect the connected Quest camera's actual
-readbacks, including timing and exposure, without changing settings. Readiness
-reports retain missing readings and qualification blockers. They do not unlock
-physical acquisition or replace the electrical and sustained-run evidence
-described in ``QUEST_SLAB_QUALIFICATION.rst``.
+The installed physical backend checks the connected devices without changing
+settings during preview. Passing preflight permits only the restricted
+scope-only profile described above. It does not establish optical calibration,
+independent illumination inhibition or qualification of other instruments;
+those acceptance requirements remain in ``QUEST_SLAB_QUALIFICATION.rst``.
 
 Saved data and resume
 ---------------------
@@ -182,10 +335,12 @@ directory-fsync guarantee through this implementation's Python interface.
 Validation still required on the microscope computer
 ----------------------------------------------------
 
-The installed Quest/CoaXPress frame grabber, ASI scan firmware, NI routes and
-waveforms, camera busy intervals, first/last-frame correspondence, SDK buffer
-copy rate, and sustained disk throughput all require physical testing. Begin
-with electrical captures and one short sweep, then compare a bead volume against
+The December 2 installed USB3 GUI tests verified counted forward/reverse
+acquisition, saved-frame checksums and coordinated cancel/recovery. Repeat these
+checks after changing hardware, drivers or timing. This does not establish
+optical first/last-frame correspondence or independent illumination inhibition.
+CoaXPress/frame-grabber operation remains a separate target. Begin additional
+qualification with electrical captures and one short sweep, then compare a bead volume against
 a stationary reference, verify overlapping rows/heights, and finally run a
 representative sustained slab. Keep those results separate from synthetic and
 mocked software test results.

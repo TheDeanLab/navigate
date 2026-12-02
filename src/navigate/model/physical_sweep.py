@@ -70,6 +70,7 @@ def scope_encoder_program(frames: int) -> EncoderProgram:
     return EncoderProgram.from_dict(
         {
             "schema_version": 1,
+            "input_filter_ns": 5120,
             "ao_channels": [
                 {
                     "channel": "PXI1Slot4/ao0",
@@ -357,6 +358,7 @@ class PhysicalEncoderSession:
         self._delivery_stalled_since: float | None = None
         self.allow_return = False
         self._stage_stopped = False
+        self._position_speed_saved: float | None = None
         self.restored = False
         self.evidence: dict[str, Any] = {
             "host_stop_issued": False,
@@ -452,10 +454,7 @@ class PhysicalEncoderSession:
         if low - margin_um < limits[0] or high + margin_um > limits[1]:
             raise ValueError("Physical scan envelope exceeds configured limits")
         if abs(self.origin_um - sweep.fast_start_um) > 0.3:
-            self._stage_stopped = False
-            self.tiger.move_axis("X", sweep.fast_start_um * 10)
-            self._wait_position(sweep.fast_start_um, start=self.origin_um)
-            self._stage_stopped = True
+            self._move_position(sweep.fast_start_um, start=self.origin_um)
         try:
             self.scan = self.tiger.prepare_scan(caps, program)
         except BaseException:
@@ -897,6 +896,7 @@ class PhysicalEncoderSession:
             )
         if self.scan is not None:
             self.scan.restore()
+        self._restore_position_speed()
         if self.saved_t is not None:
             self.tiger._scan_ack(f"1SCANV T={self.saved_t:.6f}")
             actual = number_assignment(self.tiger._scan_exchange("1SCANV T?"), "T")
@@ -911,6 +911,41 @@ class PhysicalEncoderSession:
             self.backend._corrections()
         self._stage_restored = True
 
+    def _restore_position_speed(self) -> None:
+        """Restore a temporary move speed only after confirmed motor stop."""
+        if self._position_speed_saved is None:
+            return
+        if not self._stage_stopped:
+            raise RuntimeError("Confirm motor stop before restoring position speed")
+        saved = self._position_speed_saved
+        self.tiger._scan_ack(f"S X={saved:.6f}")
+        actual = number_assignment(self.tiger._scan_exchange("S X?"), "X")
+        if not math.isclose(actual, saved, rel_tol=0.0, abs_tol=1e-8):
+            raise RuntimeError("Position speed restoration readback mismatch")
+        self._position_speed_saved = None
+
+    def _move_position(self, target: float, *, start: float) -> None:
+        """Use a checked slow approach/return without changing saved tuning."""
+        saved = number_assignment(self.tiger._scan_exchange("S X?"), "X")
+        if not math.isfinite(saved) or saved <= 0:
+            raise RuntimeError("Invalid position speed readback")
+        self._position_speed_saved = saved
+        speed = min(saved, 0.1)  # mm/s; avoid the rapid-return servo excursion.
+        self.tiger._scan_ack(f"S X={speed:.6f}")
+        actual = number_assignment(self.tiger._scan_exchange("S X?"), "X")
+        if not math.isclose(actual, speed, rel_tol=0.0, abs_tol=1e-8):
+            raise RuntimeError("Position speed readback mismatch")
+        self.evidence.setdefault("position_moves", []).append(
+            {"start_um": start, "target_um": target, "speed_mm_s": actual}
+        )
+        self._stage_stopped = False
+        self.tiger.move_axis("X", target * 10)
+        self._wait_position(
+            target, start=start, timeout=abs(target - start) / (actual * 1000) + 5
+        )
+        self._stage_stopped = True
+        self._restore_position_speed()
+
     def finalize_position(self, *, success: bool) -> None:
         """Return only after the coordinator durably closes a successful writer."""
         if not success or not self._natural or self._returned:
@@ -924,10 +959,7 @@ class PhysicalEncoderSession:
         self.evidence["return_start_um"] = position
         self.evidence["return_samples"] = []
         if abs(position - self.origin_um) > 0.3:
-            self._stage_stopped = False
-            self.tiger.move_axis("X", self.origin_um * 10)
-            self._wait_position(self.origin_um, start=position)
-            self._stage_stopped = True
+            self._move_position(self.origin_um, start=position)
         self._returned = True
         samples = self.evidence["return_samples"]
         self.evidence["return_final_error_um"] = (

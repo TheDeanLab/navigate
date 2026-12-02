@@ -159,6 +159,10 @@ class EncoderProgram:
         establish that this margin is sufficient for the installed hardware.
     camera_min_interval_ns : int
         Minimum camera trigger interval for the selected mode/readout settings.
+    input_filter_ns : int, optional
+        Hardware debounce width for encoder start and feedback counters; zero
+        leaves filtering disabled. Qualify both high and low pulse widths on
+        the installed wiring before enabling. Filtered counts are not raw counts.
     """
 
     ao_channels: tuple[AnalogOutput, ...]
@@ -172,8 +176,14 @@ class EncoderProgram:
     minimum_trigger_interval_ns: int
     rearm_margin_ns: int
     camera_min_interval_ns: int
+    input_filter_ns: int = 0
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "input_filter_ns",
+            _integer(self.input_filter_ns, "input_filter_ns", 0),
+        )
         for name, kind in (
             ("ao_channels", AnalogOutput),
             ("pulses", DigitalPulse),
@@ -194,6 +204,8 @@ class EncoderProgram:
             "camera_min_interval_ns",
         ):
             object.__setattr__(self, name, _integer(getattr(self, name), name, 1))
+        if self.input_filter_ns >= self.minimum_trigger_interval_ns:
+            raise ValueError("Input filter must be shorter than the trigger interval")
         if self.expected_frames >= 2**32:
             raise ValueError("Sweep count exceeds the unwrapped 32-bit counter range")
         if not isinstance(self.inhibit_level, bool):
@@ -223,6 +235,12 @@ class EncoderProgram:
             item.role == "illumination" for item in self.pulses
         ):
             raise ValueError("A camera pulse and an illumination gate are required")
+        camera_pulse = next(pulse for pulse in self.pulses if pulse.role == "camera")
+        camera_width_ns = (
+            (camera_pulse.stop_sample - camera_pulse.start_sample) * 1e9 / rate
+        )
+        if self.input_filter_ns >= camera_width_ns:
+            raise ValueError("Input filter must preserve the camera feedback pulse")
         if any(item.stop_sample >= self.samples_per_frame for item in self.pulses):
             raise ValueError("Digital pulses must leave a dark final sample")
         if canonical_resource(inhibit).rsplit("/", 1)[0] == board + "/port0":
@@ -296,7 +314,10 @@ class EncoderProgram:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a versioned specification suitable for a bench-run artifact."""
-        return {"schema_version": 1, **asdict(self)}
+        fields = asdict(self)
+        if not self.input_filter_ns:
+            fields.pop("input_filter_ns")  # Preserve existing unfiltered identities.
+        return {"schema_version": 1, **fields}
 
     def fingerprint(self) -> str:
         """Bind channel order, wiring, samples, safe states, and timing by SHA-256."""

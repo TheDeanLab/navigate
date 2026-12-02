@@ -260,6 +260,11 @@ class NIEncoderExecutor:
                 count_direction=constants.CountDirection.COUNT_UP,
             )
             channel.ci_count_edges_term = counter.terminal
+            if getattr(self.program, "input_filter_ns", 0):
+                channel.ci_count_edges_dig_fltr_min_pulse_width = (
+                    self.program.input_filter_ns / 1e9
+                )
+                channel.ci_count_edges_dig_fltr_enable = True
             self._counter_channels[counter.role] = channel
 
     def _record_task_done(self, role: str, done: bool) -> None:
@@ -412,6 +417,11 @@ class NIEncoderExecutor:
                     self._trigger_terminal(), trigger_edge=constants.Edge.RISING
                 )
                 ao.triggers.start_trigger.retriggerable = self._ao_retriggerable()
+                if getattr(self.program, "input_filter_ns", 0):
+                    ao.triggers.start_trigger.dig_edge_dig_fltr_min_pulse_width = (
+                        self.program.input_filter_ns / 1e9
+                    )
+                    ao.triggers.start_trigger.dig_edge_dig_fltr_enable = True
 
                 do = self._new_task("do")
                 self._needs_safe_do = True
@@ -517,6 +527,19 @@ class NIEncoderExecutor:
             channel = self._counter_channels[counter.role]
             if not self._has(channel.ci_count_edges_term, [counter.terminal]):
                 raise NIEncoderError("Counter input routing readback mismatch")
+        if getattr(self.program, "input_filter_ns", 0):
+            expected = self.program.input_filter_ns / 1e9
+            filters = [(ao.triggers.start_trigger, "dig_edge")] + [
+                (channel, "ci_count_edges")
+                for channel in self._counter_channels.values()
+            ]
+            for target, prefix in filters:
+                enabled = getattr(target, prefix + "_dig_fltr_enable")
+                width = getattr(target, prefix + "_dig_fltr_min_pulse_width")
+                if enabled is not True or not isclose(
+                    width, expected, rel_tol=1e-9, abs_tol=1e-12
+                ):
+                    raise NIEncoderError("Input filter readback mismatch")
         version = self._system.driver_version
         self.hardware = NIEncoderHardware(
             self.program.device,

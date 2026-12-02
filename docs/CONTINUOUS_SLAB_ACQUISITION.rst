@@ -93,11 +93,33 @@ must go only to the oscilloscope for this profile.
    ``hardware-evidence.json`` adds hardware/session details without rewriting
    the immutable initial manifest.
 
+The installed scope profile enables a 5.12 microsecond hardware input filter
+on the encoder trigger and all three feedback counters. The requested width is
+saved as ``input_filter_ns`` in the NI program; acquisition refuses a mismatched
+driver readback. These are **filtered event counts**, not raw electrical edge
+counts. Other encoder programs keep filtering disabled by default. Before
+changing the wiring, speed or pulse widths, verify both high and low durations
+at the receivers: filtering can suppress valid pulses as well as glitches.
+The filter adds trigger latency and does not repair missing source pulses or
+camera USB delivery failures.
+
+For simultaneous electrical diagnosis, tee illumination TTL to scope CH1,
+encoder to CH2, camera external trigger to CH3 and camera exposure-active to
+CH4, keeping the existing DAQ/camera connections intact. Change connections
+only while acquisition is stopped. The commissioned direct BNC inputs use 1x
+attenuation, DC coupling and 1 megohm termination. A short waveform capture
+does not establish the integrity of an entire sweep.
+
 Natural completion requires motor non-busy and stable position, the stationary
 counter tail, camera draining and durable writer completion. A normal completed
 sweep does not require a host-issued scan-stop command. Serial position samples
 verify the return segment and settled endpoint; they are not independent
-high-bandwidth position metrology.
+high-bandwidth position metrology. Approach and return moves temporarily cap
+Tiger X speed at 0.1 mm/s (or retain a lower existing speed), with speed
+readbacks checked before motion and after restoration. Their deadlines include
+travel time. The existing excursion limits remain enforced; a failed move
+retains ownership and its pending speed restoration for explicit recovery.
+This does not change scan speed, backlash, overshoot or flash settings.
 
 Configure a separate scope-only launch profile
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

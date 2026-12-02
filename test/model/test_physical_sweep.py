@@ -59,8 +59,17 @@ def setup(monkeypatch):
     tiger.move_axis.side_effect = lambda axis, value: positions.__setitem__(
         axis, value / 10
     )
+    speeds = {"X": 1.34}
+
+    def acknowledge(command):
+        if command.startswith("S X="):
+            speeds["X"] = float(command.split("=")[1])
+
+    tiger._scan_ack.side_effect = acknowledge
 
     def exchange(command, **kwargs):
+        if command == "S X?":
+            return f":A X={speeds['X']}"
         if command.startswith("RS "):
             return ":A N"
         if command == "INFO X":
@@ -348,6 +357,9 @@ def test_successful_writer_outcome_allows_bounded_return_before_release(setup):
     assert session.evidence["return_final_error_um"] == 0
     assert session.evidence["return_outside_segment_um"] == 0
     assert session.evidence["return_samples"]
+    assert session.evidence["position_moves"][-1]["speed_mm_s"] == 0.1
+    assert session._position_speed_saved is None
+    setup.tiger._scan_ack.assert_any_call("S X=1.340000")
     session.restore_polling()
     assert session.restored
 
@@ -364,7 +376,9 @@ def test_failed_return_retains_owner_and_recovery_does_not_retry_move(setup):
         session.restore_polling()
     assert setup.tiger._physical_sweep_owner is session
     assert setup.scan.closed
+    assert session._position_speed_saved == 1.34
     assert setup.backend.recover()
+    assert session._position_speed_saved is None
     assert setup.tiger.move_axis.call_count == 1
     assert setup.positions["X"] == 100
 
@@ -770,3 +784,27 @@ def test_scope_position_tolerance_accepts_decimal_boundary(setup, offset, allowe
     else:
         with pytest.raises(ValueError, match="does not move"):
             setup.session.backend.preflight(plan)
+
+
+def test_position_speed_mismatch_blocks_motion_and_retains_restore(setup):
+    session = drained_natural_session(setup)
+    setup.positions["X"] = 3
+    original = setup.tiger._scan_exchange.side_effect
+    setup.tiger._scan_exchange.side_effect = lambda command, **kw: (
+        ":A X=1.34" if command == "S X?" else original(command, **kw)
+    )
+    with pytest.raises(RuntimeError, match="Position speed readback mismatch"):
+        session.finalize_position(success=True)
+    setup.tiger.move_axis.assert_not_called()
+    assert session._position_speed_saved == 1.34
+    assert setup.backend.recover()
+    assert session._position_speed_saved is None
+
+
+def test_position_move_deadline_includes_slow_travel_time(setup, monkeypatch):
+    session = drained_natural_session(setup)
+    setup.positions["X"] = 840
+    wait = MagicMock()
+    monkeypatch.setattr(session, "_wait_position", wait)
+    session.finalize_position(success=True)
+    wait.assert_called_once_with(0, start=840, timeout=pytest.approx(13.4))

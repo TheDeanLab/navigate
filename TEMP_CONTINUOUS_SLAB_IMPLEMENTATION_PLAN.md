@@ -422,6 +422,126 @@ fix or successful final forward/reverse qualification is claimed. Tektronix's
 was used for the USB and waveform-query interface. No production source changed
 in this repeat.
 
+### Four-channel capture and filtered-input commissioning — 2026-12-02
+
+With acquisition stopped, the user teed CH2 to the encoder, CH3 to camera
+external trigger and CH4 to Timing Output 1 exposure-active, keeping CH1 on
+illumination and all existing device connections intact. All four inputs use
+direct BNC cables, 1× attenuation, DC coupling and 1 MΩ termination. Signals
+are measured at the tees, not independently at every receiver.
+
+The unfiltered `four-channel-forward-10` GUI attempt passed all five counts,
+all ten saved checksums and natural completion with zero actual host stops.
+Its simultaneous scope capture measured two normal events: encoder high widths
+146/116 µs, camera triggers 100 µs, illumination gates 500 µs and exposure-active
+high widths 18.295 ms. The exposure-active envelope is not the configured
+per-row exposure time (camera readback about 10.0008 ms). Encoder-to-trigger
+latency was about 10–11 µs and encoder-to-illumination about 200 µs.
+A short normal-event capture cannot establish whole-sweep electrical integrity.
+
+Added optional `EncoderProgram.input_filter_ns`, default zero. The installed
+scope-only profile requests **5120 ns** on the 6738 AO encoder start trigger
+and all three 6612 count inputs. Every enabled/width readback must match after
+task commit. The serialized program records nonzero filtering; legacy zero
+programs retain their original serialized identity. Invalid widths and widths
+that would reject the programmed camera feedback pulse are refused. Other
+profiles do not acquire a filter implicitly. NI documents filtering for these
+inputs in the [6738/6739 manual](https://docs-be.ni.com/bundle/ni-6738-6739-features/raw/resource/enus/375140b.pdf),
+[6738 specifications](https://download.ni.com/support/manuals/375391a.pdf) and
+[6612 specifications](https://download.ni.com/support/manuals/374074b.pdf).
+
+This is a pulse-qualification mitigation, **not a demonstrated root-cause fix**.
+Counts with filtering enabled are filtered event counts, not raw edge counts.
+Valid source pulses must satisfy both high/low duration requirements. The filter
+cannot repair absent source events or USB image delivery. The filtered short
+capture showed encoder high widths 138/24 µs, 100 µs camera pulses and 500 µs
+illumination. Trigger latency increased to about 15 µs and illumination latency
+to about 205 µs. The scope captured ordinary pulses only; the narrowest observed
+valid pulse across the short records was 23 µs. Requalify different wiring/rates.
+
+A subsequent pulse-width-triggered record, `filtered-reverse-narrow`, captured
+falling-edge rebounds on CH2 and CH3 at 0.8 ns/sample. At the **2.5 V analysis
+threshold**, the additional positive intervals were approximately **13.6 ns**
+(encoder) and **8.8 ns** (camera trigger). The scope's trigger-level readback was
+2.48 V. Both traces begin high, fall, briefly rebound, then settle low; these
+are not additional 100 µs commanded camera pulses. CH4 remained exposure-active.
+[The captured transition plot](docs/source/images/continuous_slab_encoder_rebounds.png)
+shows both rebounds. This is electrical
+ringing at the scope tees, not proof of extra edges recognized by the NI/camera
+receivers: their thresholds/hysteresis differ, and the tees can affect the
+waveform. It neither identifies the source nor explains the earlier 599-event
+source-shortfall attempt. No cable termination was changed to 50 Ω.
+
+Initial filtered GUI results:
+
+| Attempt | Encoder / trigger / exposure / camera / saved | Saved checksums | Outcome |
+| --- | --- | --- | --- |
+| `filtered-forward-10` | 10 each | 10 | Complete, natural completion, no host stop, no sampled return excursion |
+| `filtered-forward-600` | 600 each | 600 | Complete, natural completion, no host stop, no sampled return excursion |
+| `filtered-reverse-600` | 600 each | 600 | Capture/counts passed, but return crossed its commanded segment; retained as failed |
+
+The reverse return moved from −1494.1 µm toward the original −2335.8 µm and
+was sampled at −2338.8 µm while busy. The unchanged 0.5 µm segment guard rejected
+that roughly **3 µm** excursion. No SCAN stop or HALT was sent in the attempt;
+subsequent explicit GUI Recover verified cleanup without retrying the return.
+This is much smaller than the historical 170 µm correction, but is not a
+successful return. All 600 saved images and the final SDK count were correct.
+
+Approach/return moves now temporarily cap Tiger X at **0.1 mm/s**, preserving
+any lower pre-existing speed. Readbacks gate motion and verify restoration;
+failed moves retain the saved speed for recovery after a confirmed stop. The
+move deadline includes distance/speed plus five seconds. Existing position and
+excursion tolerances, scan speed, saved zero B/O corrections, and flash settings
+are unchanged. Software tests cover normal restoration, failed-return recovery,
+refused speed readbacks and the travel-time allowance. A fresh GUI preview
+subsequently rejected a stationary Y offset of 0.4 µm; the local commissioning
+Y reference was refreshed from −4735.3 to −4734.9 µm using a fresh read, without
+moving Y or widening the tolerance. Physical Z remained 3072.4 µm.
+
+Final source-frozen GUI pair with filtering and the temporary move-speed cap:
+
+| Attempt | Encoder / trigger / exposure / camera / saved | Saved checksums | Return excursion / final error | Actual host stop |
+| --- | --- | --- | --- | --- |
+| `filtered-final-reverse-600` | 600 each | 600/600 | 0.0 / 0.0 µm | None |
+| `filtered-final-forward-600` | 600 each | 600/600 | 0.0 / 0.0 µm | None |
+
+Both attempts completed naturally and closed the production Zarr writer without
+cleanup errors. The reverse run began in a fresh GUI/model process; the forward
+run exercised camera reinitialization in the same process. Final stopped-camera
+counts were 600 with no receipt issues. Each saved 11,324,620,800 raw image bytes.
+The reverse approach and long return both read back 0.1 mm/s; all speed
+restorations passed. Serial return samples establish these reported values,
+not independent high-bandwidth position metrology. No Y or physical Z movement
+was commanded. The final fresh read was Tiger X −2338.1 µm, Y −4734.9 µm,
+Z 3072.4 µm. The ordinary local scope-launch profile's stationary Y reference
+was also refreshed with its previous calibration file backed up.
+
+The final forward waveform record again showed 100 µs camera pulses, 500 µs
+illumination, approximately 15 µs encoder-to-trigger and 205 µs encoder-to-light
+latency; the two encoder highs were 27/23 µs. These records do not qualify every
+pulse or every receiver. The earlier zero-image USB failure did not recur.
+Kernel logs retain camera USB resets around the existing restart workaround and
+`usbfs` interface-claim warnings; no vendor-level repair is claimed. The original
+USB stall, missing source event, and attribution of electrical ringing remain
+open. Acquisition and the GUI/model were closed cleanly after validation; the
+scope is stopped on its final four-channel capture with 1 MΩ inputs.
+
+Current software validation with `PYTHONPATH=src`, coverage/addopts disabled:
+**599 DAQ/backend tests passed**; **584 related motion/camera/coordinator/frame/
+writer tests passed, 10 deselected**. Black passed for all five changed Python
+files; the RST guide parsed without warnings (syntax highlighting disabled for
+the parser-only check); `git diff --check` passed. These focused regressions are
+separate from the historical broad suite and the physical runs above. The user's
+existing `gui_configuration.yml` edit is unchanged and excluded.
+
+Frozen evidence, source, harness, waveforms, verification records and software
+logs are under `four-channel-investigation-frozen/` in the existing artifact
+root. Its `sha256.json` digest is
+`0624a186b448d2c054651cce4e794bc2bbd2911c3c3f2531f56d6dd27ecb29f0`.
+The frozen `summary.json` separates the failed return from the successful final
+pair. Raw Zarr images remain in the original run directories outside Git; the
+transition plot is included in the repository for review.
+
 ### Remaining physical gates
 
 1. Diagnose the missing USB frames, intermittent restart failure and isolated excess-edge observation. The controlled stop delay and subsequent capture passed, but do not establish the root cause or a reliable fix for the vendor USB wait. Complete additional fault injections for disconnected/unresponsive devices, camera overrun and writer/storage failure; distinguish software tests from physical observations.

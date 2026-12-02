@@ -806,3 +806,50 @@ def test_invalid_generic_edge_counts_fault_and_inhibit(value):
     assert status.errors and status.outputs_inhibited
     assert status.position_events == 0
     assert executor.close()
+
+
+def test_input_filter_is_applied_to_trigger_and_all_feedback_inputs():
+    executor, driver, _ = make_executor(input_filter_ns=5120)
+    executor.prepare()
+    trigger = executor._tasks["ao"].triggers.start_trigger
+    assert trigger.dig_edge_dig_fltr_enable is True
+    assert trigger.dig_edge_dig_fltr_min_pulse_width == pytest.approx(5.12e-6)
+    for channel in executor._counter_channels.values():
+        assert channel.ci_count_edges_dig_fltr_enable is True
+        assert channel.ci_count_edges_dig_fltr_min_pulse_width == pytest.approx(5.12e-6)
+    trigger.dig_edge_dig_fltr_min_pulse_width = 6.4e-6
+    with pytest.raises(NIEncoderError, match="filter readback"):
+        executor._verify_readbacks()
+    executor.close()
+
+
+@pytest.mark.parametrize("width", [-1, True, 1.5, 10000, 120000])
+def test_invalid_or_feedback_rejecting_filter_is_refused(width):
+    with pytest.raises((ValueError, TypeError)):
+        make_program(input_filter_ns=width)
+
+
+def test_filter_serialization_preserves_unfiltered_program_identity():
+    program = make_program()
+    assert "input_filter_ns" not in program.to_dict()
+    assert EncoderProgram.from_dict(program.to_dict()) == program
+    filtered = replace(program, input_filter_ns=5120)
+    assert EncoderProgram.from_dict(filtered.to_dict()) == filtered
+    assert filtered.to_dict() != program.to_dict()
+
+
+@pytest.mark.parametrize("role", ["position", "frame_launch", "camera_exposure"])
+@pytest.mark.parametrize(
+    "attribute,value", [("enable", False), ("min_pulse_width", 6.4e-6)]
+)
+def test_feedback_filter_readback_mismatch_is_refused(
+    role: str, attribute: str, value: object
+) -> None:
+    executor, _, _ = make_executor(input_filter_ns=5120)
+    executor.prepare()
+    setattr(
+        executor._counter_channels[role], "ci_count_edges_dig_fltr_" + attribute, value
+    )
+    with pytest.raises(NIEncoderError, match="filter readback"):
+        executor._verify_readbacks()
+    executor.close()

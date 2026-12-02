@@ -743,3 +743,29 @@ def test_bench_runner_with_actual_executor_and_fake_ni_saves_unqualified_run(
         assert len(driver.latest[role].writes) == 1
         assert sum(event[:2] == (role, "start") for event in driver.events) == 1
     assert releases == ["released"]
+
+
+def test_generic_daqmx_float_edge_counts_arm_and_complete():
+    executor, driver, _ = make_executor()
+    driver.counts = dict.fromkeys(driver.counts, 0.0)
+    start(executor)
+    driver.complete_frames()
+    driver.counts = {role: float(value) for role, value in driver.counts.items()}
+    status = executor.finish()
+    assert status.state == "finished"
+    assert status.camera_exposures == 3
+    assert type(status.camera_exposures) is int
+    assert not status.errors
+
+
+@pytest.mark.parametrize(
+    "value", [True, -1.0, 0.5, float("nan"), float("inf"), float(2**32), "0"]
+)
+def test_invalid_generic_edge_counts_fault_and_inhibit(value):
+    executor, driver, _ = make_executor()
+    start(executor)
+    driver.counts["position"] = value
+    status = executor.poll()
+    assert status.errors and status.outputs_inhibited
+    assert status.position_events == 0
+    assert executor.close()

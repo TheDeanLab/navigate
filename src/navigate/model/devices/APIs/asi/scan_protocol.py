@@ -431,6 +431,10 @@ class ScanProgram:
         Requested nonnegative Tiger settling time, not MS2000's overshoot factor.
     extra_margin_mm : float, optional
         Additional nonnegative travel margin for the caller's envelope check.
+    expected_encoder_pulses : int or None, optional
+        Require an exact SCANR F pulse-count readback after configuration and
+        before starting. This does not derive a count from geometric endpoints
+        or write F, which can change the stop position on some firmware.
     """
 
     start_mm: float
@@ -441,6 +445,7 @@ class ScanProgram:
     acceleration_ms: float | None = None
     settling_ms: float = 0.0
     extra_margin_mm: float = 0.0
+    expected_encoder_pulses: int | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -477,6 +482,19 @@ class ScanProgram:
             ):
                 raise ValueError("Encoder divider must be a positive integer")
             object.__setattr__(self, "encoder_divider", int(self.encoder_divider))
+        if self.expected_encoder_pulses is not None:
+            if (
+                isinstance(self.expected_encoder_pulses, bool)
+                or not isinstance(self.expected_encoder_pulses, Integral)
+                or self.expected_encoder_pulses <= 0
+                or self.encoder_divider is None
+            ):
+                raise ValueError(
+                    "Expected encoder pulses require a positive integer count and divider"
+                )
+            object.__setattr__(
+                self, "expected_encoder_pulses", int(self.expected_encoder_pulses)
+            )
         if self.acceleration_ms is not None:
             acceleration = _finite(self.acceleration_ms, "Acceleration time")
             if acceleration < 0:

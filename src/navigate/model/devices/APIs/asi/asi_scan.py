@@ -228,10 +228,34 @@ class ASIScanMixin:
             raise ScanError(f"Missing ASI acknowledgement for {command}: {reply!r}")
 
     def _scan_values(
-        self, caps: ScanCapabilities, command: str, keys: str
+        self,
+        caps: ScanCapabilities,
+        command: str,
+        keys: str,
+        *,
+        addressed: bool = True,
     ) -> tuple[tuple[str, float], ...]:
+        """Read numeric settings, including Tiger's unlabeled SCAN replies.
+
+        Query SCAN selectors individually: firmware can omit axis labels, so a
+        single requested selector establishes its identity without assuming the
+        order of a multi-value response. Other commands retain labeled parsing.
+        """
+        prefix = (caps.card_address or "") if addressed else ""
+        if caps.family == "tiger" and command == "SCAN":
+            values = []
+            for key in keys:
+                reply = self._scan_exchange(f"{prefix}{command} {key}?")
+                if re.fullmatch(r":A\s+[-+]?(?:\d+(?:\.\d*)?|\.\d+)", reply):
+                    value = float(reply.split()[1])
+                    if not math.isfinite(value):
+                        raise ScanError("Nonfinite SCAN selector")
+                else:
+                    value = number_assignment(reply, key)
+                values.append((key, value))
+            return tuple(values)
         reply = self._scan_exchange(
-            f"{caps.card_address or ''}{command} " + " ".join(f"{key}?" for key in keys)
+            f"{prefix}{command} " + " ".join(f"{key}?" for key in keys)
         )
         return tuple((key, number_assignment(reply, key)) for key in keys)
 
@@ -572,6 +596,13 @@ class ASIScanMixin:
                     / program.encoder_divider
                 )
                 maximum = fresh.divider_limits[1] if fresh.divider_limits else 0
+                if (
+                    program.expected_encoder_pulses is not None
+                    and program.expected_encoder_pulses > maximum
+                ):
+                    raise ScanError(
+                        "Expected encoder pulse count exceeds firmware limit"
+                    )
                 if pulses < 1 or pulses > maximum:
                     raise ScanError(
                         "Scan interval count is outside firmware line-length limits"
@@ -691,10 +722,13 @@ class PreparedScan:
             f"{key}={format_number(value)}" for key, value in values.items()
         )
         self.controller._scan_ack(f"{prefix}{command} {fields}")
-        query = f"{prefix}{command} " + " ".join(f"{key}?" for key in values)
-        reply = self.controller._scan_exchange(query)
         self.controller._check_values(
-            {key: number_assignment(reply, key) for key in values}, values
+            dict(
+                self.controller._scan_values(
+                    self.capabilities, command, "".join(values), addressed=addressed
+                )
+            ),
+            values,
         )
 
     def _configure(self) -> None:
@@ -727,6 +761,22 @@ class PreparedScan:
                     motion = reply.removeprefix(":A").strip()
                 if motion != "N":
                     raise ScanError("Scan axis moved during preparation")
+        self._verify_encoder_pulse_count()
+
+    def _verify_encoder_pulse_count(self) -> None:
+        """Reject a mismatched firmware pulse budget without changing endpoints."""
+        expected = self.program.expected_encoder_pulses
+        if expected is None:
+            return
+        actual = dict(self.controller._scan_values(self.capabilities, "SCANR", "F"))[
+            "F"
+        ]
+        if not actual.is_integer() or actual != expected:
+            raise ScanError(
+                f"Encoder pulse count mismatch: requested {expected}, "
+                f"firmware SCANR F reports {actual:g}; adjust scan endpoints "
+                "before arming the acquisition"
+            )
 
     def start(self) -> None:
         """Start once, after checking that the prepared settings remain intact."""
@@ -742,17 +792,18 @@ class PreparedScan:
                 {axis: backlash}, {axis: self.snapshot.backlash_mm}
             )
             for command, expected in self._expected.items():
-                prefix = (
-                    ""
-                    if command in ("SPEED", "ACCEL")
-                    else self.capabilities.card_address
-                )
-                reply = self.controller._scan_exchange(
-                    f"{prefix}{command} " + " ".join(f"{key}?" for key in expected)
-                )
                 self.controller._check_values(
-                    {key: number_assignment(reply, key) for key in expected}, expected
+                    dict(
+                        self.controller._scan_values(
+                            self.capabilities,
+                            command,
+                            "".join(expected),
+                            addressed=command not in ("SPEED", "ACCEL"),
+                        )
+                    ),
+                    expected,
                 )
+            self._verify_encoder_pulse_count()
             # Mark before the write: a lost acknowledgement must never cause a
             # second start. The caller can stop/restore this same handle.
             self.started = True
@@ -808,9 +859,11 @@ class PreparedScan:
             commands = [
                 ("SPEED", {caps.fast_axis: saved.speed}, False),
                 ("ACCEL", {caps.fast_axis: saved.acceleration}, False),
+                # Tiger forces slow-axis positions to zero while Z=9 disables
+                # that axis. Restore its selector before its saved positions.
+                ("SCAN", dict(saved.scan), True),
                 ("SCANR", dict(saved.scanr), True),
                 ("SCANV", dict(saved.scanv), True),
-                ("SCAN", dict(saved.scan), True),
             ]
             errors = []
             for command, values, addressed in commands:

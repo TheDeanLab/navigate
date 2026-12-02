@@ -26,6 +26,8 @@ class ScanSerial:
 
     def __init__(self, *, ms2000=False, ttl=0, module="ENC_INT_2"):
         self.ms2000 = ms2000
+        self.unlabeled_scan = False
+        self.mask_disabled_slow_positions = False
         self.module = module
         self.version = "v3.45" if not ms2000 else "Version: USB-9.52"
         self.commands = []
@@ -158,6 +160,22 @@ class ScanSerial:
             operation = "SPEED"
         values = self.settings[card, operation]
         if "?" in arguments:
+            if (
+                operation == "SCANV"
+                and self.mask_disabled_slow_positions
+                and self.settings[card, "SCAN"]["Z"] == 9
+            ):
+                values = dict(values, X=0, Y=0)
+            if operation == "SCAN" and self.unlabeled_scan:
+                return [
+                    (
+                        ":A "
+                        + " ".join(
+                            f"{values[token[0]]:g}" for token in arguments.split()
+                        )
+                        + "\r\n"
+                    ).encode("ascii")
+                ]
             result = ":A " + " ".join(
                 f"{token[0]}={values[token[0]]:g}" for token in arguments.split()
             )
@@ -414,7 +432,11 @@ def test_mfc_scan_discovery_is_explicitly_unsupported():
 
 
 @pytest.mark.parametrize("ttl", [0, 1, 100])
-def test_managed_scan_snapshots_verifies_starts_stops_and_restores(tiger, ttl):
+@pytest.mark.parametrize("unlabeled", [False, True])
+def test_managed_scan_snapshots_verifies_starts_stops_and_restores(
+    tiger, ttl, unlabeled
+):
+    tiger.serial.unlabeled_scan = unlabeled
     tiger.serial.settings["2", "TTL"]["X"] = ttl
     before = deepcopy(tiger.serial.settings)
     caps = capabilities(tiger)
@@ -448,6 +470,17 @@ def test_managed_scan_snapshots_verifies_starts_stops_and_restores(tiger, ttl):
     count = len(tiger.serial.commands)
     handle.restore()
     assert len(tiger.serial.commands) == count
+
+
+@pytest.mark.parametrize(
+    "reply", [b":A 0 1\r\n", b":A nan\r\n", b":A\r\n", b":N-5\r\n"]
+)
+def test_scan_selector_rejects_ambiguous_or_invalid_unlabeled_reply(tiger, reply):
+    caps = capabilities(tiger)
+    tiger.serial.overrides["2SCAN Y?"] = reply
+    with pytest.raises(ScanError):
+        tiger.prepare_scan(caps, program())
+    assert not tiger.serial.mutations
 
 
 def test_prepare_preserves_current_acceleration_when_not_requested(tiger):
@@ -807,3 +840,60 @@ def test_changed_backlash_is_detected_before_start_and_not_overwritten_on_restor
     handle.restore()
     assert tiger.serial.settings["", "BACKLASH"]["Z"] == 0.02
     assert not any("BACKLASH" in command for command in tiger.serial.mutations)
+
+
+def test_restore_enables_slow_axis_before_verifying_saved_positions(tiger):
+    tiger.serial.mask_disabled_slow_positions = True
+    tiger.serial.settings["2", "SCAN"]["Z"] = 1
+    before = deepcopy(tiger.serial.settings)
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    handle.restore()
+    assert tiger.serial.settings == before
+    assert handle.closed
+
+
+def test_expected_encoder_budget_is_read_back_without_writing_f(tiger):
+    tiger.serial.overrides["2SCANR F?"] = b":A F=10\r\n"
+    handle = tiger.prepare_scan(
+        capabilities(tiger), program(expected_encoder_pulses=10)
+    )
+    handle.start()
+    assert tiger.serial.commands.count("2SCANR F?") == 2
+    assert not any(
+        command.startswith("2SCANR ") and "F=" in command
+        for command in tiger.serial.mutations
+    )
+    handle.restore()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [b":A F=9\r\n", b":A F=11\r\n", b":A F=10.5\r\n", b":A F=nan\r\n", b":N-5\r\n"],
+)
+def test_mismatched_or_unknown_encoder_budget_prevents_start_and_restores(tiger, reply):
+    before = deepcopy(tiger.serial.settings)
+    tiger.serial.overrides["2SCANR F?"] = reply
+    with pytest.raises(ScanError):
+        tiger.prepare_scan(capabilities(tiger), program(expected_encoder_pulses=10))
+    assert "2SCAN X=83" not in tiger.serial.mutations
+    assert tiger.serial.settings == before
+    assert not tiger._scan_sessions
+
+
+def test_changed_encoder_budget_is_rejected_immediately_before_motion(tiger):
+    tiger.serial.overrides["2SCANR F?"] = b":A F=10\r\n"
+    handle = tiger.prepare_scan(
+        capabilities(tiger), program(expected_encoder_pulses=10)
+    )
+    tiger.serial.overrides["2SCANR F?"] = b":A F=11\r\n"
+    with pytest.raises(ScanError, match="pulse count mismatch"):
+        handle.start()
+    assert "2SCAN X=83" not in tiger.serial.mutations
+    assert not handle.started
+    handle.restore()
+
+
+def test_encoder_budget_above_firmware_limit_is_rejected_before_mutation(tiger):
+    with pytest.raises(ScanError, match="pulse count exceeds"):
+        tiger.prepare_scan(capabilities(tiger), program(expected_encoder_pulses=65535))
+    assert not tiger.serial.mutations

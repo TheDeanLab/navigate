@@ -111,6 +111,23 @@ def _count(value: object, name: str, maximum: int | None = None) -> int:
     return result
 
 
+def _edge_count(value: object, name: str) -> int:
+    """Validate a uint32 count returned through DAQmx's generic float reader.
+
+    Every uint32 value is exactly representable as a double. Reject fractional,
+    nonfinite and out-of-range values before conversion; never round a count.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Real)
+        or not isfinite(value)
+        or not 0 <= value <= 2**32 - 1
+        or value != int(value)
+    ):
+        raise NIEncoderError(f"Invalid {name} counter: {value!r}")
+    return int(value)
+
+
 class NIEncoderExecutor:
     """Prepare one immutable program, arm once, and clean up independently.
 
@@ -588,7 +605,7 @@ class NIEncoderExecutor:
                 if task is None:
                     continue
                 try:
-                    value = _count(task.read(timeout=0.0), counter.role, 2**32 - 1)
+                    value = _edge_count(task.read(timeout=0.0), counter.role)
                     if value < self._counts.get(counter.role, 0):
                         raise NIEncoderError(
                             f"{counter.role} counter regressed or wrapped"

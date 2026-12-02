@@ -388,3 +388,16 @@ def test_command_number_format_has_no_scientific_notation(value, expected):
 def test_command_number_format_rejects_invalid_or_unrepresentable_values(value):
     with pytest.raises(ValueError):
         format_number(value)
+
+
+@pytest.mark.parametrize("count", [0, -1, True, 1.5, float("nan")])
+def test_expected_encoder_pulses_require_positive_integer(count):
+    with pytest.raises(ValueError):
+        ScanProgram(
+            0, 1, 0.1, (-1, 2), encoder_divider=140, expected_encoder_pulses=count
+        )
+
+
+def test_expected_encoder_pulses_require_divided_encoder_output():
+    with pytest.raises(ValueError):
+        ScanProgram(0, 1, 0.1, (-1, 2), expected_encoder_pulses=10)

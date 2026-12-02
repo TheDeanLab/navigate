@@ -726,3 +726,47 @@ def test_camera_stop_thread_start_failure_can_be_retried_by_recovery(
     assert len(attempts) == 2
     setup.dcam.stop_acquisition.assert_called_once()
     assert session.restored
+
+
+def test_camera_delivery_watchdog_preserves_observed_counts(setup, monkeypatch):
+    session = armed(setup)
+    session._natural = True
+    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=0)
+    now = [10.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    session.collect_status(8)
+    now[0] = 10.1
+    session.collect_status(8)
+    now[0] = 12.2
+    with pytest.raises(RuntimeError, match="image delivery stalled"):
+        session.collect_status(8)
+    assert session.evidence["camera_delivery_stall"]["camera_frames"] == 0
+    assert session.evidence["camera_delivery_stall"]["exposure_events"] == 10
+
+
+def test_camera_delivery_watchdog_resets_on_progress_and_abort(setup, monkeypatch):
+    session = armed(setup)
+    session._natural = True
+    now = [10.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    for count in (0, 1, 2, 3):
+        setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=count)
+        session.collect_status(8)
+        now[0] += 3
+    session._inhibited = True
+    session.collect_status(8)
+    assert "camera_delivery_stall" not in session.evidence
+
+
+@pytest.mark.parametrize("offset,allowed", [(0.3, True), (-0.3, True), (0.31, False)])
+def test_scope_position_tolerance_accepts_decimal_boundary(setup, offset, allowed):
+    sweep = replace(setup.plan.sweeps[0], slow_um=-4735.3)
+    plan = replace(setup.plan, sweeps=(sweep,))
+    setup.positions["Z"] = -4735.3 + offset
+    setup.session.backend.sessions.clear()  # No prepared or armed hardware.
+    # The fixture's slow role maps to physical Z.
+    if allowed:
+        setup.session.backend.preflight(plan)
+    else:
+        with pytest.raises(ValueError, match="does not move"):
+            setup.session.backend.preflight(plan)

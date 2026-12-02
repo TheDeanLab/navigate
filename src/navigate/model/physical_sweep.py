@@ -7,6 +7,8 @@ scope-only wiring is an explicit operator assertion, not a measured interlock.
 
 from __future__ import annotations
 
+from dataclasses import asdict
+
 import hashlib
 import math
 import re
@@ -248,9 +250,12 @@ class PhysicalEncoderBackend:
             (plan.calibration.roles.height, sweep.height_um),
         ):
             axis = self.stage.axes_mapping.get(role)
-            if (
-                axis is None
-                or abs(self.tiger.get_axis_position_um(axis) - target) > 0.3
+            if axis is None or not math.isclose(
+                self.tiger.get_axis_position_um(axis),
+                target,
+                rel_tol=0.0,
+                # Preserve the 0.3 um limit at decimal readback boundaries.
+                abs_tol=0.3 + 1e-9,
             ):
                 raise ValueError(f"Scope profile does not move the {role} axis")
         self.plan = plan
@@ -348,6 +353,8 @@ class PhysicalEncoderSession:
         self._abort_camera_quiet_since = self._abort_camera_count = None
         self._status = None
         self._camera_count = 0
+        self._delivery_progress_count = 0
+        self._delivery_stalled_since: float | None = None
         self.allow_return = False
         self._stage_stopped = False
         self.restored = False
@@ -586,6 +593,26 @@ class PhysicalEncoderSession:
         issues = list(batch.issues)
         if status is not None:
             issues.extend(FrameIssue("ni_failed", error) for error in status.errors)
+        if self._started and not self._inhibited and status is not None:
+            now = time.monotonic()
+            if (
+                self._camera_count != self._delivery_progress_count
+                or status.camera_exposures <= self._camera_count
+            ):
+                self._delivery_stalled_since = None
+            elif self._delivery_stalled_since is None:
+                self._delivery_stalled_since = now
+            elif now - self._delivery_stalled_since >= 2.0:
+                self.evidence["camera_delivery_stall"] = {
+                    "camera_frames": self._camera_count,
+                    "exposure_events": status.camera_exposures,
+                    "no_progress_seconds": now - self._delivery_stalled_since,
+                }
+                raise RuntimeError(
+                    "Camera image delivery stalled for two seconds despite "
+                    "exposure feedback; acquisition requires verified cleanup"
+                )
+            self._delivery_progress_count = self._camera_count
         if self._started and not self._inhibited and not self._natural:
             position = self.tiger.get_axis_position_um("X")
             lo, hi = self.scan.travel_envelope_mm
@@ -610,8 +637,11 @@ class PhysicalEncoderSession:
                     now if self._quiet_since is None else self._quiet_since
                 )
                 if now - self._quiet_since >= 0.5:
+                    self.evidence["before_stationary_verification"] = asdict(status)
                     self.scan.wait_until_stopped()
+                    self.evidence["before_ni_finish"] = asdict(self.ni.poll())
                     self._status = status = self.ni.finish()
+                    self.evidence["after_ni_finish"] = asdict(status)
                     self._ni_closed = status.state == "finished"
                     if status.errors or status.state != "finished":
                         raise RuntimeError(

@@ -335,6 +335,57 @@ its older code. The controlled delay in the new session does not reproduce
 that vendor failure. Native NI cleanup and other camera property/buffer
 operations are not claimed to have universal time limits.
 
+### Follow-up USB / extra-edge investigation — 2026-12-02
+
+The underlying intermittent faults are **not fixed or qualified as resolved**.
+The follow-up adds two-second detection of exposure feedback without camera
+frame-count progress, preserving actual counts and entering the existing verified
+abort/recovery path. It does not reset a busy SDK connection, fabricate frames,
+or impose a time limit on a blocked native call. Completion evidence now records
+NI snapshots before stationary verification, before finish, and after finish.
+A separate decimal-boundary bug in scope preflight was fixed: a measured Y offset
+of exactly 0.3 µm was rejected by binary rounding. The comparison retains the
+0.3 µm tolerance with a 1e-9 µm rounding allowance; offsets of 0.31 µm still fail.
+
+- `diagnosis-first-10` passed all counts and saved checksums. A following short
+  reverse test delivered 10 images, but the model segfaulted during diagnostic
+  SIGUSR1 stack collection (kernel timestamp 13:08:34); no successful completion
+  is claimed. The diagnostic signal hook was removed before further testing.
+- `watchdog-forward-600` passed all five counts and 600 saved checksums with no
+  host stop. Counter snapshots remained 600 through stationary verification and
+  NI finish. Sampled return excursion was 0.1 µm, final error zero. The planned
+  reverse run was blocked before motion by the decimal-boundary issue above.
+- After that fix, `investigation-final-forward-600` **reproduced the edge fault
+  during motion**, before finish or inhibit changes. Near 13:14:31 the counters
+  diverged from matching values around event 447; a further burst occurred near
+  13:14:42. Final counts were **601 encoder / 599 trigger / 595 exposure /
+  592 camera / 592 saved**; all 592 saved checksums passed. AO and DO generated
+  59,400 samples each. The attempt correctly failed, sent one SCAN stop and one
+  HALT, and completed cleanup without errors. No automatic return followed.
+  The reverse continuation was stopped pending investigation. This disproves an
+  exclusively end-of-scan/deceleration explanation for this recurrence, but
+  sequential counter observations cannot distinguish electrical glitches from
+  real rapid encoder pulses without waveform measurements.
+- With acquisition closed and the stage stationary, a separate test toggled
+  only the unwired PFI7 inhibit 200 times. All three counters stayed zero during
+  the baseline, one-second idle observation and transitions. Camera capture and
+  AO/DO waveform generation were inactive; this does not reproduce active-scan
+  loading or qualify signal integrity.
+- Camera USB runtime power control was already `on` / `active`. No autosuspend
+  workaround was applied. The earlier zero-image USB delivery fault did not
+  recur in these completed captures; its root cause remains open.
+- The user connected a Tektronix MSO24; Linux enumerated it at 13:15:13 as
+  `/dev/usbtmc0`, after the recorded counter bursts. Access is currently root-only.
+  Device access and simultaneous encoder/trigger/exposure waveform capture are
+  the next steps. No scope-derived electrical result is claimed yet.
+
+Validation: **229 focused tests passed** after the final comparison fix; a related
+DAQ/ASI/camera/frame/writer selection passed **1,006 tests, 10 deselected** before
+that comparison-only change. Black and whitespace checks pass. This is not a
+new full-suite run. Raw transition logs, failed attempts, image checksums and
+`inhibit-coupling-result.json` remain under the existing commissioning artifact
+root. The user's GUI configuration edit remains unchanged and uncommitted.
+
 ### Remaining physical gates
 
 1. Diagnose the missing USB frames, intermittent restart failure and isolated excess-edge observation. The controlled stop delay and subsequent capture passed, but do not establish the root cause or a reliable fix for the vendor USB wait. Complete additional fault injections for disconnected/unresponsive devices, camera overrun and writer/storage failure; distinguish software tests from physical observations.

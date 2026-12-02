@@ -599,6 +599,74 @@ metadata are copied into `frozen-evidence/`, with index SHA-256
 directories outside Git. Acquisition was stopped and devices released at the
 end of the test.
 
+### Forward/reverse GUI Cancel and Recover — 2026-12-02
+
+Tested eight consecutive physical GUI cases in one Navigate/model process
+(PID 3324259), with checkout `65692880dc5a9681772b3b1598563b01934646fd` and
+acquisition code unchanged from `79fb20780`. Nominal 100 ms cadence, 10 ms
+exposure, disk writing, scope-only illumination, 5.12 µs feedback filtering and
+the existing approach/return speed cap were retained. Each cancellation was
+requested after at least 25 received frames of a planned 600-frame sweep.
+Every cancellation or recovery was followed by a new 100-frame sweep in the
+same direction, without restarting Navigate.
+
+| Cancel test | Preserved encoder / trigger / exposure / camera / saved | Cleanup / Recover | Subsequent complete scan |
+| --- | --- | --- | --- |
+| Normal forward | 28 each | Automatic verified cleanup in 6.51 s; Recover correctly disabled | 100 each, all checksums verified |
+| Normal reverse | 28 each | Automatic verified cleanup in 6.41 s; Recover correctly disabled | 100 each, all checksums verified |
+| Forward with one-shot camera restoration failure | 27 each | Recover available at 5.81 s; cleanup verified by 7.12 s from Cancel | 100 each, all checksums verified |
+| Reverse with one-shot camera restoration failure | 27 each | Recover available at 5.81 s; cleanup verified by 7.02 s from Cancel | 100 each, all checksums verified |
+
+The recovery cases deliberately raised one exception **after camera capture
+had stopped, before camera-settings restoration**. This exercised the real
+Recover button and retained ownership; it did not simulate or reproduce a
+blocked USB/SDK call. Before Recover, both Preview and Acquire were disabled.
+After Recover, `hardware-recovery.json` confirmed safe cleanup without an error,
+Recover became disabled and Preview became available. The original cancelled
+attempts and their injected cleanup errors remain intact; recovery does not
+relabel partial data as a complete sweep.
+
+All **510 saved images** passed independent checksums. The final audit also
+checked unique contiguous frame identities, validity masks, manifest direction,
+all five counts and final stopped-camera counts. All four new scans completed
+naturally with no host-issued stop and no cleanup error. They had maximum
+sampled return excursion and final absolute return error of approximately
+0.1 µm. These position observations are serial samples, not independent
+high-bandwidth metrology.
+
+Each cancellation sent one `1SCAN X=80` and one `HALT`, as required by verified
+stop escalation. Command submission traces place SCAN stop 0.053–0.266 s and
+HALT 1.514–1.728 s after the harness submitted Cancel; these are host-command
+times, not electrical shutdown measurements. No cancelled attempt initiated
+an automatic return. All eight native camera-stop/final-receipt calls returned
+in 72.20–72.38 ms, one operation per attempt; Recover did not repeat an already
+confirmed camera stop. All seven intervening camera reinitializations succeeded.
+No USB image-delivery failure was observed.
+
+One test-harness assertion initially misclassified pre-scan approach samples
+in the existing `return_samples` evidence field as an automatic post-cancel
+return. Inspection showed that the reverse samples ended at the scan start and
+that no `return_start_um` was recorded. The assertion was corrected to check
+whether a return actually started; the original harness/summary were retained.
+Testing resumed in the same Navigate process. No production code was changed
+or software regression suite rerun for this hardware-only qualification.
+
+Fresh idle reads set the local commissioning reference to the user's current
+stage location before the matrix. Tiger Y and Z were not commanded to move.
+Initial X/Y/Z were −3159.1/−6221.4/3069.2 µm; final X/Y/Z were
+−2378.3/−6221.4/3069.2 µm. Cancellation intentionally preserves the stopped
+position, and the subsequent complete scans return to their own starting
+positions. The GUI/model closed cleanly after the final audit.
+
+Evidence is retained at
+`/home/mindspan/Downloads/usb4-diagnostics/gui-cancel-recover-20261202-162244/`.
+`cancel-recover-audit.json` summarizes all eight cases; `stop-latency-audit.json`
+records command timing. The frozen harness, UI states, recovery records,
+metadata, logs and per-run verification are indexed under `frozen-evidence/`,
+with `sha256.json` digest
+`c00f33605b34e1d9276c23b2c1cbf4f82a7043a51d72d760920dfd9716a242a4`. Raw Zarr images remain outside Git.
+The user's pre-existing GUI configuration edit remained unchanged.
+
 ### Remaining physical gates
 
 1. Diagnose the missing USB frames, intermittent restart failure and isolated excess-edge observation. The controlled stop delay and subsequent capture passed, but do not establish the root cause or a reliable fix for the vendor USB wait. Complete additional fault injections for disconnected/unresponsive devices, camera overrun and writer/storage failure; distinguish software tests from physical observations.

@@ -542,6 +542,63 @@ The frozen `summary.json` separates the failed return from the successful final
 pair. Raw Zarr images remain in the original run directories outside Git; the
 transition plot is included in the repository for review.
 
+### Repeated GUI restart stress test — 2026-12-02
+
+With acquisition source unchanged at `79fb20780d008f11c043d2ec9cbdf423139e80c6`,
+completed **20 consecutive alternating GUI scans in one model process**. The
+actual Continuous Slab controls drove the physical backend and production Zarr
+writer. No failure injection, recovery, application restart, or source change
+was used during this matrix. Nominal interval remained 100 ms (installed cadence
+about 101.8 ms), exposure 10 ms, spacing 1.400 µm, and illumination scope-only.
+The existing 5.12 µs input filters and temporary approach/return speed cap stayed
+enabled. These are filtered feedback counts, not raw electrical edge counts.
+
+| Direction / length | Runs | Encoder / trigger / exposure / camera / saved per run | Independently verified images |
+| --- | --- | --- | --- |
+| Forward, 100 frames | 8 | 100 each | 800 |
+| Reverse, 100 frames | 8 | 100 each | 800 |
+| Forward, 600 frames | 2 | 600 each | 1,200 |
+| Reverse, 600 frames | 2 | 600 each | 1,200 |
+
+All **4,000** saved full-frame images passed independent SHA-256 verification.
+A final audit additionally checked unique contiguous camera ordinals, saved
+validity masks, signed directions in each manifest, scope-only/filter settings,
+and final SDK counts. Total raw pixel data: **75,497,472,000 bytes** (75.5 GB).
+The matrix took approximately **18.8 minutes**, including setup, restarts,
+returns and independent disk checks.
+
+- **19/19 camera reinitializations returned successfully**, all in the same
+  model PID. Measured durations were **3.8666–3.8700 s**.
+- All **20 camera-stop/final-receipt operations** returned in
+  **72.13–72.64 ms**, without pending-stop recovery or receipt issues.
+- All scans completed naturally with **zero actual SCAN stop/HALT commands**,
+  no cleanup errors and no recovery requests.
+- Maximum sampled return excursion outside the commanded segment was **0.0 µm**;
+  maximum absolute settled return error was **0.2 µm**. These remain serial
+  samples, not independent high-bandwidth position measurements.
+- Fresh idle position reads preceded previews. Only the local commissioning
+  stationary-Y reference was refreshed when needed; no Y/Z move or tolerance
+  change was introduced. Final Tiger X/Y/Z were −2338.4/−4735.0/3072.4 µm.
+- The **USB image-delivery failure did not recur**. Kernel logs contained the
+  existing restart-associated USB resets/interface-claim warnings, but no new
+  timeout, segfault or IOMMU fault matched the stress interval. This finite
+  passing matrix does not establish a vendor-level root cause or universal
+  restart reliability.
+
+The GUI/model closed cleanly after the final audit. No production code changed,
+so the prior software regression results are not relabeled as a new test run.
+The user's pre-existing GUI configuration edit remained unchanged.
+
+Artifacts are retained at
+`/home/mindspan/Downloads/usb4-diagnostics/gui-restart-stress-20261202-134539/`.
+`stress-audit.json` contains the aggregate and per-run results;
+`stress-summary.json` preserves each five-count/checksum result. Restart and
+camera-stop traces, GUI evidence, kernel logs, configuration, harness and run
+metadata are copied into `frozen-evidence/`, with index SHA-256
+`5ac3ac1fbdad501d8bac9265841b75de68197dec72ddaa8ca4134e09ee52b24b`. Raw Zarr images remain in the original run
+directories outside Git. Acquisition was stopped and devices released at the
+end of the test.
+
 ### Remaining physical gates
 
 1. Diagnose the missing USB frames, intermittent restart failure and isolated excess-edge observation. The controlled stop delay and subsequent capture passed, but do not establish the root cause or a reliable fix for the vendor USB wait. Complete additional fault injections for disconnected/unresponsive devices, camera overrun and writer/storage failure; distinguish software tests from physical observations.

@@ -386,6 +386,42 @@ new full-suite run. Raw transition logs, failed attempts, image checksums and
 `inhibit-coupling-result.json` remain under the existing commissioning artifact
 root. The user's GUI configuration edit remains unchanged and uncommitted.
 
+### Connected-scope repeat — 2026-12-02
+
+The user reported that a connection may have been bumped during the earlier
+bursts, and connected the MSO24 over USB. Access is now working (firmware
+2.14.3.2448). Only illumination TTL was connected, by direct BNC cable. The
+scope's existing external attenuation was 10×; it was corrected to 1× with
+1 MΩ input termination retained.
+
+`stable-wiring-forward-600` completed stage motion naturally but observed
+**599 encoder / trigger / exposure / camera / saved** events. All 599 saved
+checksums passed. Counts were already 599 before stationary verification and
+before NI finish, and stayed there afterward; both waveform tasks generated
+59,900 samples. Final camera count was 599 without receipt issues. Cleanup
+completed without errors and no SCAN stop/HALT was transmitted. The attempt
+correctly remains failed/incomplete; no automatic return or subsequent reverse
+run was performed. This observation does not show USB image loss, and neither
+it nor the earlier bursts establish a root cause.
+
+A short CH1 capture (`stable-wiring-scope.bin` and its JSON preamble) contains
+one 500 µs illumination pulse. After correcting the historical 10× display
+factor for the confirmed direct cable, its low/high medians are 0/5 V, with
+brief extrema −3.04/+6.4 V and smaller pre-pulse transients. These observations
+are at the scope input, not at the encoder or camera receivers. A later long
+capture contained only idle noise under AUTO triggering and is explicitly
+marked invalid for pulse timing; its threshold crossings are not physical
+pulse counts. The capture helper now requires NORMAL triggering and rejects
+insufficient signal amplitude.
+
+Acquisition is stopped pending tees to CH2 encoder, CH3 camera trigger and CH4
+exposure-active, preserving the existing device connections and CH1 illumination.
+Four-channel capture is needed to locate missing or extra events; no electrical
+fix or successful final forward/reverse qualification is claimed. Tektronix's
+[2 Series programmer manual](https://download.tek.com/manual/2-Series-MSO-Programmer_077177604.pdf)
+was used for the USB and waveform-query interface. No production source changed
+in this repeat.
+
 ### Remaining physical gates
 
 1. Diagnose the missing USB frames, intermittent restart failure and isolated excess-edge observation. The controlled stop delay and subsequent capture passed, but do not establish the root cause or a reliable fix for the vendor USB wait. Complete additional fault injections for disconnected/unresponsive devices, camera overrun and writer/storage failure; distinguish software tests from physical observations.

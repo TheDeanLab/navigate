@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import hashlib
+import threading
 import numpy as np
 import pytest
 
@@ -457,21 +458,25 @@ def test_no_scan_halt_cannot_interfere_with_a_new_foreign_owner(setup, closed_sc
     assert setup.tiger._scan_sessions["2"] is foreign
 
 
+@pytest.mark.parametrize("natural", [False, True])
+@pytest.mark.parametrize("camera_count", [0, 3])
 def test_abort_drains_partial_camera_count_without_requiring_expected_total(
-    setup, monkeypatch
+    setup, monkeypatch, natural, camera_count
 ):
     session = armed(setup)
+    session._natural = natural
     session.inhibit_outputs()
     clock = [0.0]
     monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
-    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=3)
+    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=camera_count)
     assert not session.collect_status(8).camera_done
     clock[0] = 0.49
     assert not session.collect_status(8).camera_done
     clock[0] = 0.5
     observation = session.collect_status(8)
     assert observation.camera_done
-    assert observation.camera_frames == 3
+    assert observation.camera_frames == camera_count
+    assert observation.camera_frames != session.spec.sweep.frame_count
     assert not session._camera_stopped
     setup.dcam.stop_acquisition.assert_not_called()
 
@@ -587,3 +592,137 @@ def test_final_camera_stop_accepts_a_drained_cancelled_partial_capture(setup):
     assert session._camera_stopped
     assert session.evidence["camera_final_stop_count"] == 3
     assert session._camera_count == 3
+
+
+@pytest.mark.parametrize("blocked_call", ["stop", "final_receipts"])
+def test_pending_camera_stop_is_bounded_retained_and_reused_by_recovery(
+    setup, blocked_call
+):
+    session = armed(setup)
+    session._CAMERA_STOP_TIMEOUT_S = 0.01
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked():
+        entered.set()
+        assert release.wait(2), "test must release the retained SDK operation"
+
+    if blocked_call == "stop":
+        setup.dcam.stop_acquisition.side_effect = lambda: blocked() or True
+    else:
+        setup.camera.get_frame_receipts.side_effect = (
+            lambda **kwargs: blocked() or FrameBatch(camera_count=10)
+        )
+    setup.dcam.set_property_value.reset_mock()
+    setup.camera.disarm_frame_receipts.reset_mock()
+    setup.camera.get_frame_receipts.reset_mock()
+    try:
+        with pytest.raises(TimeoutError, match="same operation"):
+            session.stop_camera()
+        assert entered.is_set()
+        operation = session._camera_stop_operation
+        assert operation.thread.daemon and not operation.done.is_set()
+        assert not session._camera_stopped
+        assert setup.camera.is_acquiring
+        assert session.evidence["camera_stop_pending"]
+        assert session.evidence["camera_stop_wait_timed_out"]
+
+        for call in (
+            session.restore_camera,
+            session.arm_camera,
+            session.arm_receiver,
+            lambda: session.collect_status(8),
+            lambda: session.copy_frame(None, None),
+        ):
+            with pytest.raises(RuntimeError, match="pending"):
+                call()
+        with pytest.raises(RuntimeError, match="recovery"):
+            setup.backend.preflight(setup.plan)
+        with pytest.raises(RuntimeError, match="pending"):
+            setup.backend.recover()
+        assert session._camera_stop_operation is operation
+        setup.dcam.stop_acquisition.assert_called_once()
+        setup.camera.disarm_frame_receipts.assert_not_called()
+        setup.dcam.set_property_value.assert_not_called()
+        assert setup.camera.get_frame_receipts.call_count == (
+            1 if blocked_call == "final_receipts" else 0
+        )
+        assert not session.restored
+        assert setup.tiger._physical_sweep_owner is session
+    finally:
+        release.set()
+        assert session._camera_stop_operation.done.wait(2)
+
+    # Native completion alone neither releases ownership nor resumes SDK use.
+    assert not session._camera_stopped
+    assert not session.restored
+    setup.camera.disarm_frame_receipts.assert_not_called()
+    with pytest.raises(RuntimeError, match="pending"):
+        session.restore_camera()
+    assert setup.backend.recover()
+    assert session.restored and session._camera_stopped
+    assert session._camera_stop_operation is operation
+    setup.dcam.stop_acquisition.assert_called_once()
+    setup.camera.disarm_frame_receipts.assert_called_once()
+    assert not session.evidence["camera_stop_pending"]
+    assert session.evidence["camera_stop_capture_confirmed"]
+    assert session.evidence["camera_stop_attempts"] == 1
+
+
+def test_failed_camera_stop_retries_only_during_explicit_recovery(setup):
+    session = armed(setup)
+    setup.dcam.stop_acquisition.return_value = False
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="stop unconfirmed"):
+            session.stop_camera()
+    first = session._camera_stop_operation
+    assert first.done.is_set() and first.applied
+    setup.dcam.stop_acquisition.assert_called_once()
+    assert not session._camera_stopped
+    with pytest.raises(RuntimeError, match="Stop camera"):
+        session.restore_camera()
+    setup.dcam.stop_acquisition.return_value = True
+    assert setup.backend.recover()
+    assert session._camera_stop_operation is not first
+    assert setup.dcam.stop_acquisition.call_count == 2
+    assert session.evidence["camera_stop_attempts"] == 2
+    assert session.restored
+
+
+def test_final_receipt_exception_retains_confirmed_stop_for_cleanup(setup):
+    session = armed(setup)
+    setup.camera.get_frame_receipts.side_effect = RuntimeError("final query failed")
+    with pytest.raises(RuntimeError, match="final query failed"):
+        session.stop_camera()
+    assert session._camera_stopped
+    assert not setup.camera.is_acquiring
+    session.stop_camera()
+    setup.dcam.stop_acquisition.assert_called_once()
+    session.restore_camera()
+    assert session._camera_restored
+
+
+def test_camera_stop_thread_start_failure_can_be_retried_by_recovery(
+    setup, monkeypatch
+):
+    session = armed(setup)
+    original_start = threading.Thread.start
+    attempts = []
+
+    def start(thread):
+        attempts.append(thread)
+        if len(attempts) == 1:
+            raise RuntimeError("could not start stop worker")
+        original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(RuntimeError, match="could not start stop worker"):
+        session.stop_camera()
+    operation = session._camera_stop_operation
+    assert operation.done.is_set() and operation.applied
+    assert not session._camera_stopped and not session.restored
+    assert setup.tiger._physical_sweep_owner is session
+    setup.dcam.stop_acquisition.assert_not_called()
+    assert setup.backend.recover()
+    assert len(attempts) == 2
+    setup.dcam.stop_acquisition.assert_called_once()
+    assert session.restored

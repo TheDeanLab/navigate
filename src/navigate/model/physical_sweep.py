@@ -35,6 +35,34 @@ class MonotonicSweepClock:
         time.sleep(max(0.0, min(0.02, (target_ns - self.now_ns) / 1e9)))
 
 
+class _CameraStopOperation:
+    """Retain one SDK call and its buffers until its completion is acknowledged."""
+
+    def __init__(self, session: PhysicalEncoderSession) -> None:
+        self.done = threading.Event()
+        self.capture_stopped = False
+        self.final: FrameBatch | None = None
+        self.error: BaseException | None = None
+        self.applied = False
+        self.thread = threading.Thread(
+            target=self._run, args=(session,), name="slab-camera-stop", daemon=True
+        )
+
+    def _run(self, session: PhysicalEncoderSession) -> None:
+        try:
+            if session._capture_started and not session.backend.dcam.stop_acquisition():
+                raise RuntimeError("Camera capture stop unconfirmed")
+            self.capture_stopped = True
+            if session._receipts_armed:
+                self.final = session.backend.camera.get_frame_receipts(
+                    timeout_ms=0, max_frames=1
+                )
+        except BaseException as exc:
+            self.error = exc
+        finally:
+            self.done.set()
+
+
 def scope_encoder_program(frames: int) -> EncoderProgram:
     """Return the installed scope-only waveform with independent feedback."""
     return EncoderProgram.from_dict(
@@ -171,6 +199,11 @@ class PhysicalEncoderBackend:
         """Read installed identities/settings without claiming or changing devices."""
         if self.scope_only is not True or self.controller_exclusive is not True:
             raise ValueError("Scope-only wiring and exclusive Tiger ownership required")
+        if (
+            any(not session.restored for session in self.sessions)
+            or getattr(self.tiger, "_physical_sweep_owner", None) is not None
+        ):
+            raise RuntimeError("Previous physical sweep requires recovery")
         if len(plan.sweeps) != 1 or plan.request.timing_mode != "encoder":
             raise ValueError("Scope commissioning supports one encoder sweep only")
         if (
@@ -220,8 +253,6 @@ class PhysicalEncoderBackend:
                 or abs(self.tiger.get_axis_position_um(axis) - target) > 0.3
             ):
                 raise ValueError(f"Scope profile does not move the {role} axis")
-        if any(not session.restored for session in self.sessions):
-            raise RuntimeError("Previous physical sweep requires recovery")
         self.plan = plan
 
     def describe(self, sweep: SweepPlan) -> SweepCapabilities:
@@ -282,7 +313,10 @@ class PhysicalEncoderBackend:
                 "restore_polling",
             ):
                 try:
-                    getattr(session, method)()
+                    if method == "stop_camera":
+                        session.stop_camera(retry_failed=True)
+                    else:
+                        getattr(session, method)()
                 except Exception as exc:
                     errors.append(f"{method}: {exc}")
         if errors:
@@ -292,6 +326,8 @@ class PhysicalEncoderBackend:
 
 class PhysicalEncoderSession:
     """One attempt retaining device ownership until every cleanup is confirmed."""
+
+    _CAMERA_STOP_TIMEOUT_S = 5.0
 
     def __init__(
         self, backend: PhysicalEncoderBackend, spec: SweepSpec, ring_capacity: int
@@ -304,6 +340,8 @@ class PhysicalEncoderSession:
         self._claimed = self._polling_suspended = self._capture_started = False
         self._receipts_armed = self._ni_closed = self._camera_stopped = False
         self._camera_restart_failed = False
+        self._camera_stop_operation: _CameraStopOperation | None = None
+        self._camera_stop_lock = threading.Lock()
         self._camera_restored = self._stage_restored = self._returned = False
         self._started = self._receiver_armed = self._natural = self._inhibited = False
         self._quiet_since = self._quiet_key = None
@@ -421,6 +459,7 @@ class PhysicalEncoderSession:
         self.ni.prepare()
 
     def arm_camera(self) -> None:
+        self._require_camera_stop_acknowledged()
         camera = self.backend.camera
         dcam = self.backend.dcam
         previous_capture = getattr(camera, "_capture_started_before", False) is True
@@ -511,6 +550,7 @@ class PhysicalEncoderSession:
         self.ni.arm()
 
     def arm_receiver(self) -> None:
+        self._require_camera_stop_acknowledged()
         batch = self.backend.camera.get_frame_receipts(timeout_ms=0, max_frames=1)
         if batch.camera_count != 0 or batch.receipts or batch.issues:
             raise RuntimeError("Unexpected camera activity before encoder start")
@@ -532,6 +572,7 @@ class PhysicalEncoderSession:
         self.scan.start()
 
     def collect_status(self, max_frames: int) -> SweepObservation:
+        self._require_camera_stop_acknowledged()
         batch = (
             self.backend.camera.get_frame_receipts(timeout_ms=0, max_frames=max_frames)
             if self._receipts_armed and not self._camera_stopped
@@ -583,7 +624,7 @@ class PhysicalEncoderSession:
             self._quiet_key = key
         expected = self.spec.sweep.frame_count
         abort_camera_done = False
-        if self._inhibited and self._ni_closed and not self._natural:
+        if self._inhibited and self._ni_closed:
             # The scope inhibit line is not wired. Only confirmed task closure
             # establishes that further triggers have been suppressed. Accepted
             # readouts may still arrive; drain them until the observed camera
@@ -628,6 +669,7 @@ class PhysicalEncoderSession:
 
     def copy_frame(self, receipt: Any, target: np.ndarray) -> None:
         """Copy owned pixels and retain a bounded checksum before writer handoff."""
+        self._require_camera_stop_acknowledged()
         records = self.evidence.setdefault("frame_sha256", [])
         if len(records) >= min(
             600, self.spec.sweep.frame_count
@@ -704,20 +746,74 @@ class PhysicalEncoderSession:
                     self.tiger.resynchronize_scan_replies(timeout_s=0.5)
         self._verify_stationary()
 
-    def stop_camera(self) -> None:
-        if self._camera_stopped:
-            return
-        if self._capture_started and not self.backend.dcam.stop_acquisition():
-            raise RuntimeError("Camera capture stop unconfirmed")
-        if self._capture_started:
-            self.backend.camera.is_acquiring = False
-        self._camera_stopped = True
-        if self._receipts_armed:
+    def _require_camera_stop_acknowledged(self) -> None:
+        operation = self._camera_stop_operation
+        if operation is not None and not operation.applied:
+            raise RuntimeError(
+                "Camera stop remains pending; recovery must acknowledge its result"
+            )
+
+    def stop_camera(self, *, retry_failed: bool = False) -> None:
+        """Bound a retained SDK stop without abandoning or racing its native call.
+
+        Parameters
+        ----------
+        retry_failed : bool, optional
+            Explicit recovery may retry a completed, unconfirmed stop. An
+            operation still running is always reused and never cancelled.
+        """
+        with self._camera_stop_lock:
+            if self._camera_stopped:
+                return
+            operation = self._camera_stop_operation
+            if operation is None or (
+                retry_failed and operation.applied and not operation.capture_stopped
+            ):
+                operation = self._camera_stop_operation = _CameraStopOperation(self)
+                self.evidence["camera_stop_pending"] = True
+                self.evidence["camera_stop_attempts"] = (
+                    self.evidence.get("camera_stop_attempts", 0) + 1
+                )
+                try:
+                    operation.thread.start()
+                except Exception as exc:
+                    # Thread.start failures occur before its worker starts.
+                    # Keep this a completed failure that explicit recovery can
+                    # retry; BaseException may interrupt an already-started
+                    # worker, so it must not fabricate completion here.
+                    operation.error = exc
+                    operation.done.set()
+                self.evidence["camera_stop_thread_id"] = operation.thread.native_id
+        if not operation.done.wait(self._CAMERA_STOP_TIMEOUT_S):
+            self.evidence["camera_stop_wait_timed_out"] = True
+            raise TimeoutError(
+                "Camera SDK stop is still pending; buffers and device ownership "
+                "remain reserved. Recovery will wait for the same operation."
+            )
+        with self._camera_stop_lock:
+            if self._camera_stopped:
+                return
+            operation.applied = True
+            self.evidence["camera_stop_pending"] = False
+            self.evidence["camera_stop_capture_confirmed"] = operation.capture_stopped
+            self.evidence["camera_stop_error"] = (
+                f"{type(operation.error).__name__}: {operation.error}"
+                if operation.error is not None
+                else None
+            )
+            # A native stop can succeed before its final transfer query fails.
+            # Record confirmed ownership state before raising validation faults.
+            self._camera_stopped = operation.capture_stopped
+            if self._capture_started and self._camera_stopped:
+                self.backend.camera.is_acquiring = False
+            if operation.error is not None:
+                raise RuntimeError(f"Camera stop operation failed: {operation.error}")
+            final = operation.final
+        if final is not None:
             # DCAM can confirm capture stop while latching a failed final
             # transfer query. Inspect that stopped-buffer observation before
             # releasing receipts; it must agree with the completed drain.
             previous_count = self._camera_count
-            final = self.backend.camera.get_frame_receipts(timeout_ms=0, max_frames=1)
             self.evidence["camera_final_stop_count"] = final.camera_count
             self.evidence["camera_final_stop_issues"] = [
                 issue.code for issue in final.issues
@@ -731,6 +827,7 @@ class PhysicalEncoderSession:
                 )
 
     def restore_camera(self) -> None:
+        self._require_camera_stop_acknowledged()
         if self._camera_restored:
             return
         if self._camera_restart_failed:

@@ -317,7 +317,13 @@ class SlabAcquisitionService:
                 calibration_path=value.get("calibration_path", ""),
             )
 
-    def _retain_preflight_failure(self, error: Exception) -> None:
+    def _retain_preflight_failure(
+        self,
+        error: Exception,
+        *,
+        operation: str,
+        request_id: str | None,
+    ) -> None:
         """Retain uncertain readback cleanup without treating no sessions as proof."""
         if getattr(error, "recovery_required", False) is not True:
             return
@@ -326,6 +332,15 @@ class SlabAcquisitionService:
         self._non_device_recovery_errors = ("preflight: " + str(error),)
         if self._active_changed is not None:
             self._active_changed(True)
+        self._payload(
+            operation,
+            "failed",
+            request_id=request_id,
+            error=str(error),
+            cleanup_safe=False,
+            recovery_required=True,
+            message="Readback cleanup requires recovery before further acquisition",
+        )
 
     def preview(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """Freeze geometry and settings without moving, arming, or creating output."""
@@ -337,14 +352,12 @@ class SlabAcquisitionService:
             self._plan = None
             self._execution_allowed = False
             requested = _snapshot(dict(settings))
-            if (
+            installed_profile = (
                 requested.get("backend") == "physical"
-                and self._physical_backend_factory
-            ):
-                if requested.get("scope_only") is not True:
-                    raise ValueError(
-                        "Confirm scope-only wiring before physical preview"
-                    )
+                and self._physical_backend_factory is not None
+                and requested.get("scope_only") is True
+            )
+            if installed_profile:
                 rate = requested["request"]["frame_rate_hz"]
                 installed_rate = 13.75 / 1.4
                 if (
@@ -368,9 +381,11 @@ class SlabAcquisitionService:
                 coordinator.preflight(plan)
                 del backend
             else:
-                if self._physical_backend_factory is None:
+                if not installed_profile:
                     blockers.append(
                         "Physical slab acquisition remains unqualified: no installed backend"
+                        if self._physical_backend_factory is None
+                        else "Confirm scope-only wiring before installed physical preflight"
                     )
                     if self._camera_readiness is not None:
                         try:
@@ -379,7 +394,11 @@ class SlabAcquisitionService:
                                 round(normalized["exposure_time_ms"] * 1e6),
                             )
                         except Exception as error:
-                            self._retain_preflight_failure(error)
+                            self._retain_preflight_failure(
+                                error,
+                                operation="preview",
+                                request_id=normalized["request_id"],
+                            )
                             raise
                         blockers.extend(readiness.get("blockers", []))
                 else:
@@ -389,7 +408,11 @@ class SlabAcquisitionService:
                         coordinator.preflight(plan)
                         readiness = backend.confirmed_context()
                     except Exception as error:
-                        self._retain_preflight_failure(error)
+                        self._retain_preflight_failure(
+                            error,
+                            operation="preview",
+                            request_id=normalized["request_id"],
+                        )
                         raise
             self._execution_allowed = not blockers
             self._settings = normalized
@@ -495,7 +518,9 @@ class SlabAcquisitionService:
             except Exception as error:
                 self._execution_allowed = False
                 self._plan = None
-                self._retain_preflight_failure(error)
+                self._retain_preflight_failure(
+                    error, operation="acquire", request_id=frozen["request_id"]
+                )
                 raise
             self._cancel.clear()
             self._active = True

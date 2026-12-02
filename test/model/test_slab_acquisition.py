@@ -466,12 +466,25 @@ def test_model_stop_routes_to_slab_and_terminate_retains_unreleased_devices():
 
 
 def test_installed_physical_service_requires_scope_confirmation(tmp_path):
-    service = SlabAcquisitionService(physical_backend_factory=lambda settings: None)
+    from unittest.mock import Mock
+
+    factory = Mock(side_effect=AssertionError("Unconfirmed backend constructed"))
+    readback = Mock(return_value={"camera_family": "generic", "blockers": []})
+    service = SlabAcquisitionService(
+        physical_backend_factory=factory, camera_readiness=readback
+    )
     value = settings_for(tmp_path)
     value["backend"] = "physical"
     value["request"]["frame_rate_hz"] = 10.0
-    with pytest.raises(ValueError, match="scope-only"):
-        service.preview(value)
+    preview = service.preview(value)["preview"]
+    assert not preview["execution_allowed"]
+    assert any("scope-only" in blocker for blocker in preview["blockers"])
+    assert preview["camera_readiness"]["camera_family"] == "generic"
+    factory.assert_not_called()
+    readback.assert_called_once_with(100_000_000, 800_000)
+    with pytest.raises(ValueError, match="unqualified"):
+        service.start(preview["normalized_settings"])
+    assert not (tmp_path / "slab").exists()
 
 
 def test_physical_service_uses_backend_and_reports_actual_cadence(tmp_path):

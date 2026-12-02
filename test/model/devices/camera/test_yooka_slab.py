@@ -291,6 +291,33 @@ def test_failed_readiness_selector_restore_retains_model_and_ui_ownership(tmp_pa
     assert response["recovery_required"] and not response["cleanup_safe"]
     assert ownership == [True]
     assert service.busy and not service.join(0)
-    assert service.query_status()["recovery_required"]
+    status = service.query_status()
+    assert status["recovery_required"] and not status["cleanup_safe"]
+    assert status["status"] == "failed"
+    assert status["request_id"] == settings["request_id"]
+    assert status["error"] == "selector restoration failed"
     with pytest.raises(RuntimeError, match="Stop"):
         service.preview(settings_for(tmp_path))
+
+
+def test_failed_model_readiness_remains_visible_after_status_refresh(tmp_path):
+    def failed(**kwargs):
+        raise YookaReadinessError("selector restoration failed", recovery_required=True)
+
+    model = bare_model()
+    model.active_microscope.camera.get_slab_readiness = failed
+    settings = settings_for(tmp_path)
+    settings["backend"] = "physical"
+    response = model.run_command("slab_preview", settings)
+    assert response["recovery_required"] and model.is_acquiring
+    status = model.run_command("slab_status")
+    assert status["request_id"] == settings["request_id"]
+    assert status["recovery_required"] and not status["cleanup_safe"]
+
+    controller, _, view, _ = make_controller()
+    controller._request_id = settings["request_id"]
+    controller.handle_status(status)
+    assert controller._busy and controller._recovery_required
+    assert view.buttons["preview"].options["state"] == "disabled"
+    assert view.buttons["acquire"].options["state"] == "disabled"
+    assert not (tmp_path / "slab").exists()

@@ -1,12 +1,12 @@
 # Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
 # All rights reserved. See LICENSE.md for license terms.
 
-"""Bounded, opt-in export of calibrated slab sources to BDV XML/HDF5.
+"""Bounded, opt-in export of calibrated slab sources to BDV XML/HDF5 or XML/N5.
 
 This exporter runs after acquisition on a worker. It never assembles a full
 volume or changes the existing sequential BDV acquisition writer. One explicit
 setup represents each accepted sweep, with original identities in a sidecar.
-Only a completed export publishes ``dataset.xml``. Partial HDF5 data and its
+Only a completed export publishes ``dataset.xml``. Partial image data and its
 state are retained on cancellation or failure and are never silently resumed.
 The auxiliary validity arrays remain explicit metadata; the standard BDV image
 loader does not apply them automatically when displaying voxel intensities.
@@ -23,12 +23,15 @@ import math
 import os
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
 import h5py
 import numpy as np
 import numpy.typing as npt
+import zarr
+from numcodecs import GZip
 
 from navigate.model.metadata_sources.slab_bdv_metadata import BdvSetup, slab_bdv_xml
 
@@ -137,11 +140,83 @@ def _blocks(
                 yield parts[0], parts[1], parts[2]
 
 
+@contextmanager
+def _storage_target(path: Path, storage_format: str, cache_bytes: int) -> Iterator[Any]:
+    """Own one new on-disk container, closing it before publication."""
+    if storage_format == "hdf5":
+        with h5py.File(path, "x", rdcc_nbytes=cache_bytes) as target:
+            yield target
+    else:
+        store = zarr.N5Store(str(path))
+        try:
+            yield zarr.group(store=store, overwrite=False)
+        finally:
+            store.close()
+
+
+def _create_arrays(
+    target: Any,
+    volume: BdvVolume,
+    chunk: tuple[int, int, int],
+    storage_format: str,
+) -> tuple[Any, Any]:
+    """Create BDV storage in ZYX; N5Store serializes N5 dimensions as XYZ."""
+    setup = volume.setup
+    if storage_format == "hdf5":
+        group = target.create_group(f"s{setup.setup_id:02d}")
+        group.attrs["dataType"] = volume.dtype
+        group.create_dataset("resolutions", data=np.ones((1, 3), dtype=np.float64))
+        group.create_dataset(
+            "subdivisions", data=np.array([chunk[::-1]], dtype=np.int32)
+        )
+        path = f"t00000/s{setup.setup_id:02d}/0/cells"
+        options = {"compression": "gzip", "compression_opts": 1}
+    else:
+        group = target.create_group(f"setup{setup.setup_id}")
+        group.attrs.update(
+            {"dataType": volume.dtype, "downsamplingFactors": [[1, 1, 1]]}
+        )
+        path = f"setup{setup.setup_id}/timepoint0/s0"
+        options = {"compressor": GZip(level=1)}
+    cells = target.create_dataset(
+        path, shape=setup.shape_zyx, chunks=chunk, dtype=volume.dtype, **options
+    )
+    if storage_format == "n5":
+        cells.attrs["downsamplingFactors"] = [1, 1, 1]
+    validity = target.create_dataset(
+        f"navigate/validity/s{setup.setup_id:02d}",
+        shape=setup.shape_zyx,
+        chunks=chunk,
+        dtype=np.uint8,
+        **options,
+    )
+    return cells, validity
+
+
+def _sync_storage(path: Path) -> None:
+    """Make data and N5 directory entries durable before publishing XML."""
+    if path.is_file():
+        with path.open("r+b") as stream:
+            os.fsync(stream.fileno())
+        return
+    for directory, _, names in os.walk(path, topdown=False):
+        for name in names:
+            with (Path(directory) / name).open("r+b") as stream:
+                os.fsync(stream.fileno())
+        if os.name != "nt":
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+
 def export_slab_bdv(
     volumes: Sequence[BdvVolume],
     output_directory: str | Path,
     *,
     source_manifest_identity: str,
+    storage_format: str = "hdf5",
     source_context: Mapping[str, Any] | None = None,
     chunk_shape_zyx: tuple[int, int, int] = (16, 64, 64),
     max_buffer_bytes: int = 64 * 1024 * 1024,
@@ -160,6 +235,8 @@ def export_slab_bdv(
         New directory; an existing directory is never reused or overwritten.
     source_manifest_identity : str
         Original immutable manifest identity, retained exactly in the sidecar.
+    storage_format : {'hdf5', 'n5'}
+        Typed HDF5 or gzip-compressed N5, with the corresponding BDV XML loader.
     source_context : mapping, optional
         Detached original acquisition and selection metadata, including omitted
         failed/incomplete attempts when exporting an explicitly allowed subset.
@@ -180,12 +257,15 @@ def export_slab_bdv(
         Completed, cancelled or failed result. Validation errors raise before
         output creation; I/O/source failures retain partial data and state.
     """
+    if storage_format not in ("hdf5", "n5"):
+        raise ValueError("Unknown BDV storage format")
+    data_name = "data.h5" if storage_format == "hdf5" else "data.n5"
     volumes = tuple(volumes)
     if not volumes or any(not isinstance(volume, BdvVolume) for volume in volumes):
         raise ValueError("BDV export requires at least one volume")
     volumes = tuple(sorted(volumes, key=lambda volume: volume.setup.setup_id))
     setups = tuple(volume.setup for volume in volumes)
-    xml = slab_bdv_xml(setups)
+    xml = slab_bdv_xml(setups, data_name, storage_format=storage_format)
     identities = [
         (setup.sweep_id, setup.attempt_id, setup.view_id, setup.channel_id)
         for setup in setups
@@ -241,8 +321,9 @@ def export_slab_bdv(
         "array_order": "ZYX",
         "world_axes": ["x", "y", "z"],
         "world_unit": "um",
-        "format_profile": "bdv.hdf5 typed single-resolution",
-        "hdf5_file": "data.h5",
+        "format_profile": f"bdv.{storage_format} typed single-resolution",
+        "compression": {"type": "gzip", "level": 1},
+        f"{storage_format}_file": data_name,
         "xml_file": "dataset.xml",
         "chunk_shape_zyx": list(chunk_shape_zyx),
         "max_buffer_bytes": max_buffer_bytes,
@@ -252,8 +333,12 @@ def export_slab_bdv(
             {
                 **volume.setup.to_dict(),
                 "dtype": volume.dtype,
-                "hdf5_cells": f"t00000/s{volume.setup.setup_id:02d}/0/cells",
-                "hdf5_validity": f"navigate/validity/s{volume.setup.setup_id:02d}",
+                f"{storage_format}_cells": (
+                    f"t00000/s{volume.setup.setup_id:02d}/0/cells"
+                    if storage_format == "hdf5"
+                    else f"setup{volume.setup.setup_id}/timepoint0/s0"
+                ),
+                f"{storage_format}_validity": f"navigate/validity/s{volume.setup.setup_id:02d}",
             }
             for volume in volumes
         ],
@@ -262,7 +347,7 @@ def export_slab_bdv(
     root = Path(output_directory).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=False)
     state_path = root / "export_manifest.json"
-    hdf5_partial = root / "data.h5.partial"
+    data_partial = root / (data_name + ".partial")
     completed: list[int] = []
     written = 0
 
@@ -297,32 +382,13 @@ def export_slab_bdv(
                 for chunk, volume in zip(chunks, volumes)
             ),
         )
-        with h5py.File(hdf5_partial, "x", rdcc_nbytes=cache_bytes) as target:
+        with _storage_target(data_partial, storage_format, cache_bytes) as target:
             target.attrs["navigate_slab_source_identity"] = source_manifest_identity
             target.attrs["navigate_slab_export_complete"] = False
             for volume, chunk in zip(volumes, chunks):
                 setup = volume.setup
                 check_cancelled()
-                group = target.create_group(f"s{setup.setup_id:02d}")
-                group.attrs["dataType"] = volume.dtype
-                group.create_dataset(
-                    "resolutions", data=np.ones((1, 3), dtype=np.float64)
-                )
-                group.create_dataset(
-                    "subdivisions", data=np.array([chunk[::-1]], dtype=np.int32)
-                )
-                cells = target.create_dataset(
-                    f"t00000/s{setup.setup_id:02d}/0/cells",
-                    shape=setup.shape_zyx,
-                    chunks=chunk,
-                    dtype=volume.dtype,
-                )
-                validity = target.create_dataset(
-                    f"navigate/validity/s{setup.setup_id:02d}",
-                    shape=setup.shape_zyx,
-                    chunks=chunk,
-                    dtype=np.uint8,
-                )
+                cells, validity = _create_arrays(target, volume, chunk, storage_format)
                 for region in _blocks(setup.shape_zyx, chunk):
                     check_cancelled()
                     pixels, valid = volume.read_block(region)
@@ -349,7 +415,8 @@ def export_slab_bdv(
                     del pixels, valid
                     written += 1
                     report()
-                target.flush()
+                if storage_format == "hdf5":
+                    target.flush()
                 completed.append(setup.setup_id)
                 metadata.update(
                     completed_setup_ids=list(completed), written_chunks=written
@@ -357,11 +424,11 @@ def export_slab_bdv(
                 _atomic_bytes(state_path, _json_bytes(metadata))
             check_cancelled()
             target.attrs["navigate_slab_export_complete"] = True
-            target.flush()
-        with hdf5_partial.open("r+b") as stream:
-            os.fsync(stream.fileno())
+            if storage_format == "hdf5":
+                target.flush()
+        _sync_storage(data_partial)
         check_cancelled()
-        os.replace(hdf5_partial, root / "data.h5")
+        os.replace(data_partial, root / data_name)
         # XML is the publication point, after all image data has closed/flushed.
         metadata.update(
             state="complete",

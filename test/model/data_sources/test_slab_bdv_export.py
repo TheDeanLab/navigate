@@ -69,6 +69,7 @@ def test_reopened_hdf5_preserves_typed_pixels_validity_and_xyz_axis_order(
         cells = dataset(saved, "t00000/s00/0/cells")
         assert cells.shape == pixels.shape
         assert cells.dtype == np.dtype(dtype)
+        assert cells.compression == "gzip" and cells.compression_opts == 1
         assert cells.chunks == (2, 3, 4)
         np.testing.assert_equal(cells[:], pixels)
         np.testing.assert_array_equal(dataset(saved, "navigate/validity/s00")[:], valid)

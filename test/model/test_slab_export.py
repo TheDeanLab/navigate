@@ -45,9 +45,11 @@ def acquire(tmp_path, *, plan=None, confirmed=True, stop_after_sweep=False):
         plan,
         root,
         "export-fixture",
-        confirmed_context={"simulation": True, "synthetic_config": asdict(config)}
-        if confirmed
-        else None,
+        confirmed_context=(
+            {"simulation": True, "synthetic_config": asdict(config)}
+            if confirmed
+            else None
+        ),
         cancelled=lambda: stop,
         progress=progress,
     )
@@ -92,6 +94,12 @@ def read_output(root, format, sweep_index) -> tuple[np.ndarray, np.ndarray]:
         pixels, valid = group["0"], group["valid"]
         assert isinstance(pixels, zarr.Array) and isinstance(valid, zarr.Array)
         return np.asarray(pixels[:]), np.asarray(valid[:])
+    if format == "n5":
+        stored = zarr.open_group(zarr.N5Store(str(root / "data.n5")), mode="r")
+        return (
+            np.asarray(stored[f"setup{sweep_index}/timepoint0/s0"][:]),
+            np.asarray(stored[f"navigate/validity/s{sweep_index:02d}"][:], dtype=bool),
+        )
     with h5py.File(root / "data.h5", "r") as stored:
         pixels = stored[f"t00000/s{sweep_index:02d}/0/cells"]
         valid = stored[f"navigate/validity/s{sweep_index:02d}"]
@@ -173,7 +181,7 @@ def test_reopened_zarr_and_bdv_match_analytic_multiheight_channel_ramps(
     before = snapshot(root)
     profile = profile_for(root, flips=(True, False), translation=(0.35, -0.45, 0.25))
     options = ResamplingOptions(chunk_shape_zyx=(2, 3, 4))
-    for format in ("zarr", "bdv"):
+    for format in ("zarr", "bdv", "n5"):
         output = tmp_path / format
         result = export_slab(
             root,
@@ -200,7 +208,7 @@ def test_reopened_zarr_and_bdv_match_analytic_multiheight_channel_ramps(
             assert_analytic_ramp(
                 pixels, valid, volume["grid"], sweep, profile.calibration_for(sweep)
             )
-            if format == "bdv":
+            if format in ("bdv", "n5"):
                 other_pixels, other_valid = read_output(
                     tmp_path / "zarr", "zarr", index
                 )
@@ -225,9 +233,10 @@ def test_reopened_zarr_and_bdv_match_analytic_multiheight_channel_ramps(
     assert snapshot(root) == before
 
 
+@pytest.mark.parametrize("format", ["bdv", "n5"])
 @pytest.mark.parametrize("direction", [-1, 1])
 def test_raw_bdv_crops_without_resampling_and_places_flipped_pixels(
-    tmp_path, direction
+    tmp_path, direction, format
 ):
     original = make_slab(direction=direction)
     view = replace(original.calibration.views[0], crop_pixels=(1, 1))
@@ -247,12 +256,12 @@ def test_raw_bdv_crops_without_resampling_and_places_flipped_pixels(
         root, timing=timing, flips=(True, True), translation=(2, -1, 4)
     )
     output = tmp_path / "raw-bdv"
-    result = export_slab(root, output, profile=profile, format="bdv", mode="raw")
+    result = export_slab(root, output, profile=profile, format=format, mode="raw")
     assert result.complete
     xml = ET.parse(output / "dataset.xml").getroot()
     matrices = xml.findall("ViewRegistrations/ViewRegistration/ViewTransform/affine")
     for index, (sweep, node) in enumerate(zip(plan.sweeps, matrices)):
-        pixels, valid = read_output(output, "bdv", index)
+        pixels, valid = read_output(output, format, index)
         k, r, c = np.indices(pixels.shape)
         k += sweep.valid_frame_start
         r += 1
@@ -279,7 +288,7 @@ def test_raw_bdv_crops_without_resampling_and_places_flipped_pixels(
     assert all(item["grid"] is None for item in metadata["volumes"])
 
 
-@pytest.mark.parametrize("format", ["zarr", "bdv"])
+@pytest.mark.parametrize("format", ["zarr", "bdv", "n5"])
 def test_grouped_timing_requires_resampling_and_retains_exact_row_center_model(
     tmp_path, format
 ):
@@ -294,7 +303,13 @@ def test_grouped_timing_requires_resampling_and_retains_exact_row_center_model(
     profile = profile_for(root, timing=timing, flips=(True, True))
     rejected = tmp_path / "raw-grouped"
     with pytest.raises(ValueError, match="Nonaffine"):
-        export_slab(root, rejected, profile=profile, format="bdv", mode="raw")
+        export_slab(
+            root,
+            rejected,
+            profile=profile,
+            format="n5" if format == "n5" else "bdv",
+            mode="raw",
+        )
     assert not rejected.exists()
     output = tmp_path / format
     result = export_slab(
@@ -533,8 +548,9 @@ def test_progress_observer_failure_cannot_corrupt_export(tmp_path, format):
     assert result.complete
 
 
+@pytest.mark.parametrize("format", ["zarr", "n5"])
 def test_cli_reads_profile_and_reports_success_then_existing_output_failure(
-    tmp_path, capsys
+    tmp_path, capsys, format
 ):
     root, _ = acquire(tmp_path, confirmed=False)
     profile_path = tmp_path / "profile.json"
@@ -548,6 +564,8 @@ def test_cli_reads_profile_and_reports_success_then_existing_output_failure(
         "1",
         "--profile",
         str(profile_path),
+        "--format",
+        format,
     ]
     assert main(args) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "complete"

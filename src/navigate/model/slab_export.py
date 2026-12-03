@@ -343,8 +343,8 @@ def export_slab(
     profile : ReconstructionProfile, optional
         Exact source-bound settings. Omission is allowed only when a confirmed
         synthetic configuration supplies exposure and row timing.
-    format : {'zarr', 'bdv'}
-        Single-resolution OME-Zarr image groups or BDV HDF5/XML.
+    format : {'zarr', 'bdv', 'n5'}
+        Single-resolution OME-Zarr image groups or BDV XML with HDF5/N5.
     mode : {'reconstructed', 'raw'}
         Reconstructed output samples a calibrated Cartesian grid once. Raw BDV
         preserves native pixel values, crops to the valid region and writes one
@@ -360,7 +360,7 @@ def export_slab(
     cancelled, progress : callable, optional
         Cancellation probe and advisory worker progress, never Tk operations.
     """
-    if format not in ("zarr", "bdv") or mode not in ("raw", "reconstructed"):
+    if format not in ("zarr", "bdv", "n5") or mode not in ("raw", "reconstructed"):
         raise ValueError("Unknown slab export format or mode")
     if format == "zarr" and mode != "reconstructed":
         raise ValueError("Zarr export requires Cartesian reconstruction")
@@ -457,7 +457,7 @@ def export_slab(
                     "output_chunks_zyx": list(chunks),
                 }
             )
-        if format == "bdv":
+        if format in ("bdv", "n5"):
             common_chunks = [
                 min(item["output_chunks_zyx"][axis] for item in descriptions)
                 for axis in range(3)
@@ -481,7 +481,7 @@ def export_slab(
             "fusion": "none",
             "resampling_passes": 1 if mode == "reconstructed" else 0,
         }
-        if format == "bdv":
+        if format in ("bdv", "n5"):
             return _export_bdv(
                 source, output, transforms, grids, plan, options, cancelled, progress
             )
@@ -729,6 +729,7 @@ def _export_bdv(
         output,
         source_manifest_identity=source.manifest.identity_hash,
         source_context=plan,
+        storage_format="n5" if plan["format"] == "n5" else "hdf5",
         chunk_shape_zyx=tuple(
             min(item["output_chunks_zyx"][axis] for item in plan["volumes"])
             for axis in range(3)
@@ -756,7 +757,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", help="Raw slab directory")
     parser.add_argument("output", help="New, disjoint export directory")
-    parser.add_argument("--format", choices=("zarr", "bdv"), default="zarr")
+    parser.add_argument("--format", choices=("zarr", "bdv", "n5"), default="zarr")
     parser.add_argument(
         "--mode", choices=("reconstructed", "raw"), default="reconstructed"
     )
@@ -784,9 +785,9 @@ def main(argv: list[str] | None = None) -> int:
             profile=profile,
             format=args.format,
             mode=args.mode,
-            spacing_xyz_um=None
-            if args.spacing_xyz is None
-            else tuple(args.spacing_xyz),
+            spacing_xyz_um=(
+                None if args.spacing_xyz is None else tuple(args.spacing_xyz)
+            ),
             incomplete_policy=args.incomplete,
             options=ResamplingOptions(
                 interpolation=args.interpolation,
@@ -809,9 +810,7 @@ def main(argv: list[str] | None = None) -> int:
     return (
         0
         if result.status in ("complete", "partial")
-        else 130
-        if result.status == "cancelled"
-        else 1
+        else 130 if result.status == "cancelled" else 1
     )
 
 

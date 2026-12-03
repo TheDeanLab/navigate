@@ -25,6 +25,10 @@ Choose an output
 * **Raw BDV:** the retained raw pixels, cropped to the declared valid region,
   with a complete affine placement. Pixel values and dtype are preserved; no
   resampling or intensity conversion is applied.
+* **BDV N5:** either raw affine-placed pixels or reconstructed Cartesian pixels,
+  with one N5 setup per accepted sweep and a shared ``dataset.xml`` entry point.
+  Use ``--format n5`` with either mode. N5 and HDF5 exports use lossless gzip
+  compression; the raw acquisition remains unchanged.
 
 All outputs have one resolution level. Pyramids and automatic image fusion are
 not implemented. BDV supports native ``uint8``, ``uint16`` and ``float32`` in its
@@ -194,6 +198,41 @@ Create a BDV dataset containing corrected Cartesian images:
 
    python -m navigate.model.slab_export "raw-slab" "corrected-bdv" --profile "profile.json" --format bdv --mode reconstructed --spacing-xyz 1 1 1
 
+Create the equivalent corrected N5 dataset for BigDataViewer or BigStitcher:
+
+.. code-block:: text
+
+   python -m navigate.model.slab_export "raw-slab" "corrected-n5" --profile "profile.json" --format n5 --mode reconstructed --spacing-xyz 1 1 1
+
+Open ``corrected-n5/dataset.xml`` in BigStitcher. Keep it beside ``data.n5``
+and ``export_manifest.json``. The XML contains each setup's complete spatial
+transform, channel, view, row and height identity. N5 chunks use XYZ dimensions
+on disk; Python arrays use ZYX. The exporter handles that conversion once.
+Incomplete exports retain ``data.n5.partial`` and a failure/cancellation state
+without publishing an XML entry point.
+
+Neuroglancer reads N5 and OME-Zarr data directly; it does not use the BDV XML
+registrations. For OME-Zarr, load each exported ``sweep-*.zarr`` image group,
+whose NGFF metadata carries its Cartesian scale and translation. For N5, load
+each ``data.n5/setupN/timepoint0/s0`` array and use its complete
+``neuroglancer_source_transform`` object from ``export_manifest.json`` as the
+layer source's ``transform``. It explicitly sets both input and output X/Y/Z
+dimension scales to one micrometer; otherwise Neuroglancer's default N5
+nanometer units can silently shrink the data by a factor of 1,000. The
+matrix includes the half-voxel shift between BDV's integer voxel centers and
+Neuroglancer's direct N5 voxel-corner convention, including reverse axes and
+shear. Do not apply that shift again to OME-Zarr: its loader handles it.
+Loading N5 pixels alone does not apply the XML's placement, shear
+or reverse-scan direction. Serve the data through a compatible HTTP server
+when using a browser viewer. See the official
+`Neuroglancer Zarr <https://neuroglancer-docs.web.app/datasource/zarr/>`_ and
+`N5 <https://neuroglancer-docs.web.app/datasource/n5/>`_ format documentation.
+
+Neither viewer automatically applies Navigate's separate validity arrays.
+Keep those masks and the export provenance for quantitative analysis. These
+exports contain one resolution level; large full-resolution volumes may be
+slow to browse until a separately validated pyramid is generated.
+
 Preserve raw values in a calibrated BDV dataset, using a profile whose exact
 timing model is affine:
 
@@ -322,12 +361,13 @@ establish an acceptable exposure, photon budget, or camera frame rate.
 Synthetic landmarks and independently reopened XML/HDF5/Zarr data test axis
 order, calibration, intensities, identities, masks, and failure handling. The
 format profile was checked against the `BDV 10.6.4 HDF5 writer`_ and
-`BDV 10.6.4 HDF5 reader`_; Zarr metadata follows `OME-NGFF 0.4`_. A Java runtime
-was unavailable for this development session, so opening these datasets in
-Fiji/BigDataViewer remains a separate acceptance check.
+`BDV 10.6.4 HDF5 reader`_; Zarr metadata follows `OME-NGFF 0.4`_. The subsequent `physical multiformat qualification
+<CONTINUOUS_SLAB_MULTIFORMAT_QUALIFICATION.rst>`_ exercised Fiji/BigStitcher Java
+readers and direct N5 viewing in Neuroglancer, including unsigned intensities
+and the different voxel-center conventions.
 
-Physical testing is postponed until the acquisition computer is available.
-Use measured timing and registration, then compare moving bead images with a
+Scope-only physical acquisition and format checks have completed, but optical
+qualification remains. Use measured timing and registration, then compare moving bead images with a
 stationary reference across both directions, views, slow rows, and heights.
 Record landmark residuals, overlap alignment, and point-spread-function (PSF)
 broadening. Confirm the display reader preserves unsigned intensities above

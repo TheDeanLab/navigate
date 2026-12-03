@@ -152,6 +152,18 @@ class BdvSetup:
         lengths = np.hypot.reduce(np.asarray(self.affine_xyz_from_xyz)[:3, :3], axis=0)
         return float(lengths[0]), float(lengths[1]), float(lengths[2])
 
+    @property
+    def neuroglancer_affine_xyz_from_xyz(self) -> Matrix4:
+        """Map direct N5 voxel-corner coordinates to specimen micrometers.
+
+        BDV uses integer voxel centers; Neuroglancer's direct N5 loader uses
+        centers at index + 0.5. This translation is for direct N5 sources only.
+        The OME-Zarr loader already performs its own center conversion.
+        """
+        matrix = np.asarray(self.affine_xyz_from_xyz).copy()
+        matrix[:3, 3] -= matrix[:3, :3] @ np.full(3, 0.5)
+        return tuple(tuple(float(value) for value in row) for row in matrix)
+
     def to_dict(self) -> dict[str, Any]:
         """Return detached identity and calibration metadata for export provenance."""
         return {
@@ -160,6 +172,18 @@ class BdvSetup:
             "shape_zyx": list(self.shape_zyx),
             "affine_xyz_from_zyx": [list(row) for row in self.affine_xyz_from_zyx],
             "affine_xyz_from_xyz": [list(row) for row in self.affine_xyz_from_xyz],
+            "neuroglancer_affine_xyz_from_xyz": [
+                list(row) for row in self.neuroglancer_affine_xyz_from_xyz
+            ],
+            "neuroglancer_source_transform": {
+                # Direct N5 defaults to nm in Neuroglancer. Override both spaces
+                # so the numeric affine remains in specimen micrometers.
+                "inputDimensions": {axis: [1e-6, "m"] for axis in "xyz"},
+                "outputDimensions": {axis: [1e-6, "m"] for axis in "xyz"},
+                "matrix": [
+                    list(row) for row in self.neuroglancer_affine_xyz_from_xyz[:3]
+                ],
+            },
             "voxel_size_xyz_um": list(self.voxel_size_xyz_um),
             "view_id": self.view_id,
             "channel_id": self.channel_id,
@@ -181,21 +205,31 @@ def _numbers(values: Sequence[float | int]) -> str:
     return " ".join(format(value, ".17g") for value in values)
 
 
-def slab_bdv_xml(setups: Sequence[BdvSetup], hdf5_name: str = "data.h5") -> bytes:
-    """Serialize a single-timepoint calibrated XML/HDF5 dataset.
+def slab_bdv_xml(
+    setups: Sequence[BdvSetup],
+    hdf5_name: str = "data.h5",
+    *,
+    storage_format: str = "hdf5",
+) -> bytes:
+    """Serialize a single-timepoint calibrated XML/HDF5 or XML/N5 dataset.
 
     Parameters
     ----------
     setups : sequence of BdvSetup
         Every declared setup must have a corresponding complete exported volume.
     hdf5_name : str, optional
-        Local filename alongside the XML. Directory traversal is rejected.
+        Local data filename (or N5 directory) alongside the XML.
+        Directory traversal is rejected.
+    storage_format : {'hdf5', 'n5'}
+        BDV loader and data-reference element to publish.
 
     Returns
     -------
     bytes
         UTF-8 XML with one already-composed affine per setup.
     """
+    if storage_format not in ("hdf5", "n5"):
+        raise ValueError("Unknown BDV storage format")
     setups = tuple(setups)
     if not setups or any(not isinstance(setup, BdvSetup) for setup in setups):
         raise ValueError("BDV export requires at least one calibrated setup")
@@ -213,8 +247,8 @@ def slab_bdv_xml(setups: Sequence[BdvSetup], hdf5_name: str = "data.h5") -> byte
     root = ET.Element("SpimData", {"version": "0.2"})
     _element(root, "BasePath", ".", type="relative")
     sequence = ET.SubElement(root, "SequenceDescription")
-    loader = ET.SubElement(sequence, "ImageLoader", {"format": "bdv.hdf5"})
-    _element(loader, "hdf5", hdf5_name, type="relative")
+    loader = ET.SubElement(sequence, "ImageLoader", {"format": f"bdv.{storage_format}"})
+    _element(loader, storage_format, hdf5_name, type="relative")
     sources = ET.SubElement(sequence, "ViewSetups")
     for setup in setups:
         node = ET.SubElement(sources, "ViewSetup")

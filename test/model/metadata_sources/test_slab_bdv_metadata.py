@@ -66,6 +66,24 @@ def test_xml_maps_raw_xyz_voxel_centers_to_specimen_without_double_scaling():
     assert image_loader.attrib == {"format": "bdv.hdf5"}
 
 
+def test_neuroglancer_direct_n5_transform_preserves_bdv_voxel_centers():
+    source = setup()
+    bdv = np.asarray(source.affine_xyz_from_xyz)
+    ng = np.asarray(source.neuroglancer_affine_xyz_from_xyz)
+    for point in ([0, 0, 0], [4, 3, 2], [1.5, 2.1, 0.3]):
+        np.testing.assert_allclose(
+            ng @ [*(np.asarray(point) + 0.5), 1], bdv @ [*point, 1]
+        )
+    assert source.to_dict()["neuroglancer_affine_xyz_from_xyz"] == ng.tolist()
+    transform = source.to_dict()["neuroglancer_source_transform"]
+    assert transform["matrix"] == ng[:3].tolist()
+    assert (
+        transform["inputDimensions"]
+        == transform["outputDimensions"]
+        == {axis: [1e-6, "m"] for axis in "xyz"}
+    )
+
+
 def test_setups_preserve_multiheight_view_channel_attributes_and_sparse_ids():
     sources = [
         setup(setup_id=9),

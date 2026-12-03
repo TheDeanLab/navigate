@@ -106,9 +106,9 @@ def make_camera(monkeypatch, pixel_format):
 
 def frame(pixel_format, frame_id, value):
     raw = RawBuffer(frame_id, pixel_format)
-    raw.component.width = (
-        raw.component.height
-    ) = raw.component.delivered_image_height = 64
+    raw.component.width = raw.component.height = (
+        raw.component.delivered_image_height
+    ) = 64
     raw.component.data = np.full(
         4096, value, dtype="uint8" if pixel_format == "Mono8" else "uint16"
     )
@@ -119,8 +119,13 @@ def frame(pixel_format, frame_id, value):
     "pixel_format,bits", [("Mono8", 8), ("Mono10", 10), ("Mono12", 12)]
 )
 @pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize(
+    "fetch_options,batch_sizes",
+    [({"max_frames": 1}, (1, 1, 1, 1)), ({"max_frames": 2}, (2, 2)), ({}, (3, 1))],
+    ids=["single", "pairs", "default-with-tail"],
+)
 def test_camera_transport_owned_copy_and_indexed_writer_preserve_pixels_and_identity(
-    tmp_path, monkeypatch, pixel_format, bits, direction
+    tmp_path, monkeypatch, pixel_format, bits, direction, fetch_options, batch_sizes
 ):
     camera, harvester, ring = make_camera(monkeypatch, pixel_format)
     stream = FrameStream(
@@ -143,19 +148,28 @@ def test_camera_transport_owned_copy_and_indexed_writer_preserve_pixels_and_iden
         camera.get_image_format().dtype,
     )
     try:
-        for ordinal in range(4):
-            batch = camera.get_frame_receipts()
-            (receipt,) = ledger.receive(batch)
-            record = ledger.record(
-                receipt,
-                FrameDestination(0, 0, 0, ordinal if direction == 1 else 3 - ordinal),
-                view_id="left",
-                channel_id="green",
-            )
-            owned = pool.capture(record, partial(camera.copy_frame, receipt))
-            assert raw[ordinal].queues == 1
-            assert (raw[ordinal].component.data == 99).all()
-            ledger.mark_written(sink.write_frame(owned))
+        received = []
+        for size in batch_sizes:
+            batch = camera.get_frame_receipts(**fetch_options)
+            receipts = ledger.receive(batch)
+            assert not batch.issues and len(receipts) == size
+            for receipt in receipts:
+                ordinal = receipt.camera_sequence
+                received.append(ordinal)
+                record = ledger.record(
+                    receipt,
+                    FrameDestination(
+                        0, 0, 0, ordinal if direction == 1 else 3 - ordinal
+                    ),
+                    view_id="left",
+                    channel_id="green",
+                )
+                owned = pool.capture(record, partial(camera.copy_frame, receipt))
+                assert raw[ordinal].queues == 1
+                assert (raw[ordinal].component.data == 99).all()
+                ledger.mark_written(sink.write_frame(owned))
+        assert received == [0, 1, 2, 3]
+        assert not camera.get_frame_receipts().receipts
         camera.close_image_series()
         summary = ledger.reconcile(position_events=4, frame_launches=4, camera_frames=4)
         token = sink.checkpoint(summary, outstanding_leases=pool.outstanding)

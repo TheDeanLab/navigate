@@ -190,8 +190,20 @@ def test_documented_demo_calibration_covers_default_box_at_multiple_heights(tmp_
     assert len(preview["height_positions_um"]) == 2
     assert len(preview["slow_positions_um"]) == 2
     service.start(preview["normalized_settings"])
-    assert service.join(10)
-    assert service.status()["status"] == "complete"
+    try:
+        # This writes the full documented demo through the durable Zarr writer.
+        # Windows CI under coverage can take over ten seconds; this checks
+        # completion and saved coverage, not host filesystem throughput.
+        assert service.join(60), service.status()
+        assert service.status()["status"] == "complete"
+        assert service.status()["complete_sweeps"] == 4
+        manifest = load_slab_manifest(tmp_path / "slab")
+        assert len(manifest.attempts) == 4
+        assert all(attempt.execution_complete for attempt in manifest.attempts)
+    finally:
+        if service.busy:
+            service.cancel()
+            assert service.join(30), service.status()
 
 
 @pytest.mark.parametrize("mode", ["list", "range"])

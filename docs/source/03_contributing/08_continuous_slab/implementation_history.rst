@@ -33,7 +33,8 @@ Continuous Slab implementation history
   raster scope profiles have GUI acquisition and cleanup evidence. Native raster
   remains limited to one Quest camera, uniform Tiger X/Y rows and the documented
   row-SYNC input; see :doc:`native_raster_qualification` for tested geometry,
-  recovery behavior and the installed Z-axis upper-limit restriction.
+  recovery behavior and the Z-limit fix reported after qualification. Upward
+  height sequences still need a post-fix hardware retest.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample
   heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware: installed ASI Tiger with ``ENC_INT_2``, PXIe-6738/6612 and Hamamatsu

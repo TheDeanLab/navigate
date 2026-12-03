@@ -181,11 +181,15 @@ The installed Tiger Z reported an upper-limit condition (``RS Z-`` returned
 was acknowledged but did not move; the backend detected the missing position
 confirmation and stopped before arming that height. Positive correction was
 also blocked after moving downward. The limit was not overridden. Multi-height
-qualification therefore used descending heights; upward height sequences need
-physical limit inspection before use. Tested heights were 13,453.3, 13,433.3
-and 13,413.3 µm, with a total 60 µm excursion from the initial 13,473.3 µm
-position. Software travel-window checks cannot make a controller-blocked move
-succeed.
+qualification therefore used descending heights. Tested heights were
+13,453.3, 13,433.3 and 13,413.3 µm, with a total 60 µm excursion from the
+initial 13,473.3 µm position. Software travel-window checks cannot make a
+controller-blocked move succeed.
+
+After these tests, on December 3, 2026, the operator reported fixing the Tiger
+limit. Upward height sequences have not yet been retested after that fix;
+the earlier limit readbacks describe the qualification session, not the
+current controller state.
 
 Diagnostics, raw scope captures, source snapshots, GUI status and per-run
 pixel/count audits are stored locally under

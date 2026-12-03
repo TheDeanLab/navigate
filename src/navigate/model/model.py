@@ -1185,7 +1185,19 @@ class Model:
                     if suspension:
                         suspension.pop().__exit__(None, None, None)
 
-                return PhysicalEncoderBackend(
+                backend_type = PhysicalEncoderBackend
+                native_options = {}
+                if settings.get("scan_execution") == "native":
+                    from navigate.model.physical_native_raster import (
+                        PhysicalNativeRasterBackend,
+                    )
+
+                    backend_type = PhysicalNativeRasterBackend
+                    native_options["line_sync_confirmed"] = (
+                        settings.get("native_sync_confirmed") is True
+                    )
+                return backend_type(
+                    **native_options,
                     camera=microscope.camera,
                     stage=stage,
                     daq=microscope.daq,

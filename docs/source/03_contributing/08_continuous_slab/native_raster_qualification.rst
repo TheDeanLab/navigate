@@ -3,17 +3,214 @@
 Continuous Slab: native raster qualification
 ==================================================
 
-**navigate** can identify geometry suitable for ASI multiline raster or
-serpentine motion, stage the corresponding controller settings, and test the
-line/camera input contract with a deterministic emulator. Physical native
-multiline acquisition is not enabled. ``StagedNativeRaster.start()`` always
-raises before sending a motion command. A geometry-eligible preview is not
-permission to move hardware and does not establish electrical readiness.
+**navigate** now includes an opt-in native raster acquisition backend for the
+installed Tiger X/Y, Quest and NI scope-only setup. It shares one camera
+acquisition and one Tiger start across multiple rows, while writing each row
+to its existing indexed raw Zarr destination. The independent-row path remains
+the default. Scope-only hardware qualification is described below; a
+geometry-eligible preview alone does not establish electrical readiness.
+
+Installed native mode and wiring
+--------------------------------
+
+In :menuselection:`Window --> Continuous Slab`, select :guilabel:`Native raster`
+under :guilabel:`Row execution` on the Scheduling tab. The initial implementation
+accepts one camera/channel, 2–8 uniformly spaced rows per height and at most
+600 frames per batch. Choose :guilabel:`One direction`; either initial fast
+direction is supported by the software, but alternating native lines are not
+enabled. Overscan and padded frames must be zero. It retains the nominal
+100 ms scope profile (1.400 µm at 13.75 µm/s, or 101.818182 ms), 10 ms exposure,
+scope-only illumination, unwired AO0, and a Tiger Z travel window within 2 mm.
+
+One additional row-boundary connection is needed:
+
+1. With acquisition stopped, connect Tiger **SYNC** to **USER 1** on the
+   BNC-2110 attached to **PXIe-6363 Connector 0** (``PXI1Slot2``).
+2. Jumper that breakout's **USER 1** spring terminal to **P0.0 / DIO 0**.
+   USER 1 is not internally connected to P0.0. Its BNC shield supplies digital
+   ground. Connector 1 has different digital line assignments.
+3. Keep ENC÷N, camera trigger and exposure feedback on their existing
+   PXIe-6738/PXIe-6612 connections. Keep illumination TTL on the oscilloscope.
+4. Check the SYNC waveform against encoder and trigger signals before accepting
+   a hardware run. The receiver requires low idle, a rising row start and a
+   falling marker near the final encoder pulse. Exact cumulative encoder,
+   trigger and exposure counts are required at every subsequent rising marker
+   and after the final stopped drain. A connector label alone does not establish
+   its timing or polarity.
+5. Confirm the row-SYNC wiring checkbox, preview, then acquire into a new folder.
+
+See the `BNC-2110 installation guide`_ (USER connectors, pages 9–10) and
+`PXIe-6363 specifications`_ (Connector 0 pinout). The controller inventory does
+not include PLogic; this setup uses the operator-confirmed external SYNC
+connector rather than programming a PLogic output.
+
+The PXIe-6363 captures both SYNC edges and exports the event on ``PXI_Trig0``.
+PXIe-6612 counters 3–5 latch the existing encoder, trigger and exposure inputs;
+counter 6 latches its 100 kHz timebase. Boundary timestamps have 10 µs ticks,
+their own arm origin, and no claimed synchronization to camera timestamps.
+Counters 0–2 still provide independent total counts. Missing/duplicate edges,
+counter rollover and wrong per-row counts fail the batch. The falling SYNC
+edge can precede the last delayed trigger/exposure feedback. Its encoder
+count must be within one edge of the planned row total, with each downstream
+feedback count at most one edge behind its source. This tolerance never
+replaces the exact counts required at the next rising edge and final stop.
+This is input monitoring, not an independent hardware illumination inhibit;
+real illumination remains outside this profile.
+
+Camera receipts keep their original SDK slot/generation for copying. Global
+camera sequence numbers map provisionally to row-local frame ordinals; the
+entire batch must pass its independent boundary and total-count checks before
+any member is accepted. Group metadata records global sequence offsets and
+does not claim simultaneous triggers. Cancel or a missing boundary invalidates
+every row in that batch. Previously completed batches remain available. Physical
+resume is disabled; use a new run folder after verified cleanup.
+
+Each native batch drains and closes every row writer before the guarded final
+X return. The tested Tiger firmware returns Y to the first native row; Z
+remains at the batch height. Hardware evidence records actual final positions.
+Camera stop/recovery uses the same retained SDK operation as independent-row
+acquisition. A cleanup failure
+blocks further acquisition until Recover verifies release.
 
 Software-controlled serpentine sweeps remain separate from this native
 optimization: the former retain a complete arm, acquire, drain and validation
 boundary around every sweep or camera group. Native motion would advance to
 the next line without waiting for a Python receiver or writer.
+
+2026-12-03 hardware qualification
+---------------------------------
+
+The real :menuselection:`Window --> Continuous Slab` controls were exercised
+with the Quest camera, Tiger X/Y and all three NI cards. Runs used the
+100 ms nominal profile, disk writing to indexed raw Zarr, and scope-only
+illumination. Completed acquisitions included:
+
+.. list-table:: Completed native GUI acquisitions
+   :header-rows: 1
+
+   * - Direction / case
+     - Rows × heights
+     - Frames per row
+     - Matching total counts
+   * - Forward, short
+     - 2 × 1
+     - 10
+     - 20
+   * - Reverse, longer
+     - 2 × 1
+     - 50
+     - 100
+   * - Forward, longer
+     - 2 × 1
+     - 50
+     - 100
+   * - Reverse after Cancel
+     - 2 × 1
+     - 10
+     - 20
+   * - Forward after Recover
+     - 2 × 1
+     - 10
+     - 20
+   * - Reverse after Recover (final source)
+     - 2 × 1
+     - 10
+     - 20
+   * - Forward, multiple heights
+     - 3 × 2
+     - 10
+     - 60
+   * - Reverse, multiple heights
+     - 3 × 2
+     - 10
+     - 60
+
+For each completed run, encoder, camera-trigger, exposure-active, camera and
+saved-image counts matched. The native batch ended without a host-issued
+stop. Reopened pixels matched the SHA-256 hashes made during SDK buffer
+copying, and row/height identities, frame ordinals and planned coordinates
+matched the frozen plan. Return-position checks used a 0.3 µm final-error
+limit and a 0.5 µm limit for travel outside the commanded segment; measured
+values are retained in each run's hardware evidence.
+
+Cancellation during active forward and reverse capture stopped and drained the
+partial batch without accepting incomplete rows. Cancel during the final X
+return was exercised in both fast directions: the completed 40-frame batch
+remained valid, the guarded return finished, and the second height did not
+start. Subsequent acquisition did not require restarting **navigate**.
+
+A controlled, one-shot camera-restoration exception exercised the GUI's
+retained-cleanup state and :guilabel:`Recover` action. Recovery released the
+retained ownership before permitting another acquisition. This tests recovery
+classification and sequencing; it does not reproduce a USB SDK deadlock.
+The final-source check cancelled forward capture after 13 saved frames,
+verified that both partial rows remained invalid, recovered, and completed a
+20-frame reverse run in the same GUI/model process. No USB image-delivery
+failure occurred in these completed native acquisitions.
+
+Scope connections were CH1 illumination TTL, CH2 camera Timing Output 1,
+CH3 ENC÷N and CH4 SYNC, with direct BNC cables and 1 MΩ inputs. A capture with
+10 µs sample spacing showed ten encoder and ten exposure-active pulses in the
+first row. SYNC fell with the final encoder pulse, before delayed exposure
+feedback. Falling-edge latches of ``(10, 9, 9)`` were followed by exact
+``(10, 10, 10)`` counts at the next row start. This is why the receiver verifies
+the drained counts separately instead of treating SYNC as an exposure gate.
+
+The first commissioning attempt used that incorrect gate assumption and was
+rejected as incomplete. It also exposed a restoration problem: this Tiger
+rounds a literal ``SCANV T=0.03631`` write down to ``0.03630``. Native preparation
+now snapshots zero inside the staged scan and lets the outer session restore
+the saved value using the existing verified decimal-rounding workaround,
+matching independent-row acquisition. A subsequent cleanup-failure test
+exposed grouped device labels being classified as writer ownership; recovery
+now recognizes the camera/shared suffix while still refusing to clear writer
+failures. Failed attempts and the manual restoration record are retained;
+they are not counted as successful hardware qualification.
+
+Slow-axis endpoint commands are explicitly rounded to the discovered encoder
+grid before staging. The tested Tiger Y resolution is 100,000 counts/mm;
+endpoint rounding therefore changes a requested coordinate by at most 0.005 µm.
+Interior rows interpolate those commanded endpoints. Hardware evidence keeps
+requested and commanded positions plus their maximum difference; pixel records
+continue to label their coordinates as planned. This avoids rejecting valid
+non-grid geometry because of firmware readback rounding without relaxing
+verification of unrelated settings.
+
+The installed Tiger Z reported an upper-limit condition (``RS Z-`` returned
+``U``; ``INFO Z`` included ``CMD_LIMIT``). A requested +20 µm height change
+was acknowledged but did not move; the backend detected the missing position
+confirmation and stopped before arming that height. Positive correction was
+also blocked after moving downward. The limit was not overridden. Multi-height
+qualification therefore used descending heights; upward height sequences need
+physical limit inspection before use. Tested heights were 13,453.3, 13,433.3
+and 13,413.3 µm, with a total 60 µm excursion from the initial 13,473.3 µm
+position. Software travel-window checks cannot make a controller-blocked move
+succeed.
+
+Diagnostics, raw scope captures, source snapshots, GUI status and per-run
+pixel/count audits are stored locally under
+``/home/mindspan/Downloads/usb4-diagnostics/native-raster-20261203``.
+This qualification does not establish optical alignment, mechanical accuracy
+beyond controller readback, real illumination safety, or operation on other
+controller/camera models. Coordinates remain the planned encoder lattice,
+not an optically measured trajectory. Larger row counts and the 600-frame
+batch ceiling remain limits enforced by software, not a claim that every
+allowed geometry has been exercised on hardware.
+
+Software validation
+~~~~~~~~~~~~~~~~~~~
+
+The final targeted backend, NI boundary receiver, service and ASI regression
+run passed 125 tests. The GUI controller/view run passed 50 tests, including
+native selection, preview invalidation, persistence and control locking. The
+broader non-hardware run passed 5,069 tests, skipped nine and deselected 22
+hardware tests; it initially had two environment-dependent failures. The OME
+XML validator passed when the existing Java runtime was added to PATH. The
+legacy synthetic-galvo test still assumes a microscope named ``Mesoscale``,
+which is absent from this workstation's configuration. That unrelated test
+was not changed. Sphinx documentation is built with warnings treated as
+errors. Mocked device tests establish software behavior only; the GUI results
+above are the separate physical evidence.
 
 Current software interfaces
 ---------------------------
@@ -52,7 +249,9 @@ selectors, ``SCAN F`` pattern,
 ``SCANR`` fast boundaries/divider, and ``SCANV`` slow boundaries/line count.
 ``SCANV T`` remains zero. The slow-axis speed/acceleration settings are read
 for a conservative travel-envelope check and are preserved. No start command
-is sent, including when ``start()`` is called on the staged handle.
+is sent by staging. Calling ``start()`` without explicit receiver readiness
+still raises. The physical adapter passes readiness only after the shared
+camera, finite waveform and row-boundary receiver have been armed.
 
 The `ASI scan-module documentation`_ requires ``SCANV X=0 Y=0 Z=1`` for
 ENC_INT_2 Z-stage operation. The initial native implementation therefore
@@ -113,8 +312,9 @@ For example, after constructing a geometry-eligible candidate:
 Required physical integration and acceptance
 --------------------------------------------
 
-Physical testing was postponed until the acquisition computer is available.
-Before enabling native start, implement and qualify the following together:
+The integrated backend must be qualified against the following measurements.
+Software tests and successful NI task configuration are not substitutes for
+these electrical and moving-image checks:
 
 1. **Installed identity and geometry.** Record controller/card/axis identifiers,
    firmware builds, encoder scale and wiring, shared ownership, travel limits,
@@ -161,3 +361,5 @@ line qualification adds to those measurements; it does not replace them.
 
 .. _ASI scan-module documentation: https://docs.asiimaging.com/scan_module
 .. _ASI SCAN command: https://docs.asiimaging.com/commands/scan
+.. _BNC-2110 installation guide: https://download.ni.com/support/manuals/372121f.pdf
+.. _PXIe-6363 specifications: https://www.ni.com/docs/en-US/bundle/pxie-6363-specs/page/specs.html

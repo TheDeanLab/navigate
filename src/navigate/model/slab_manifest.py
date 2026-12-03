@@ -505,8 +505,19 @@ def load_slab_manifest(path: str | Path) -> SlabManifest:
     return result
 
 
-def _planned_groups(plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
+def _planned_groups(
+    plan: SlabPlan, context: Mapping[str, Any] | None = None
+) -> tuple[tuple[int, ...], ...]:
     """Resolve shared-camera groups without altering legacy single-view journals."""
+    if context and "native_raster_groups" in context:
+        from navigate.model.devices.APIs.asi.native_raster import (
+            native_execution_groups,
+        )
+
+        groups = native_execution_groups(plan)
+        if context["native_raster_groups"] != [list(g) for g in groups]:
+            raise ValueError("Native batch history differs from the frozen plan")
+        return groups
     if not getattr(plan.request, "view_groups", ()):
         return tuple((index,) for index in range(len(plan.sweeps)))
     from navigate.tools.slab_geometry import plan_sweep_groups
@@ -516,7 +527,7 @@ def _planned_groups(plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
 
 def _validate_group_history(manifest: SlabManifest) -> None:
     """A shared trajectory commits all member identities and outcomes together."""
-    groups = _planned_groups(manifest.plan)
+    groups = _planned_groups(manifest.plan, manifest.confirmed_context)
     by_sweep = {index: group for group in groups if len(group) > 1 for index in group}
     attempts: dict[tuple[tuple[int, ...], int], list[ManifestAttempt]] = {}
     for attempt in manifest.attempts:
@@ -697,7 +708,9 @@ class SlabManifestStore:
         self._identity_hash = manifest.identity_hash
         self._owner_token = uuid4().hex
         self._closed = False
-        self._groups = frozenset(_planned_groups(manifest.plan))
+        self._groups = frozenset(
+            _planned_groups(manifest.plan, manifest.confirmed_context)
+        )
         with (root / ".slab-owner").open("x", encoding="utf-8") as lock:
             lock.write(self._owner_token)
             lock.flush()

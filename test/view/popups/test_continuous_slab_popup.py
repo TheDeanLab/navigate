@@ -32,6 +32,25 @@ def test_active_run_locks_entries_and_restores_readonly_choices(popup):
     assert str(popup.inputs["timing_mode"].cget("state")) == "readonly"
 
 
+def test_native_controls_are_opt_in_and_do_not_overlap_help(popup):
+    assert popup.inputs["scan_execution"].cget("values") == (
+        "Independent rows",
+        "Native raster",
+    )
+    assert popup.variables["native_sync_confirmed"].get() == "no"
+    scheduling = popup.inputs["scan_execution"].master
+    help_labels = [
+        w
+        for w in scheduling.winfo_children()
+        if w.winfo_class() == "TLabel" and "Native raster uses" in str(w.cget("text"))
+    ]
+    assert len(help_labels) == 1
+    assert help_labels[0].grid_info()["row"] == 5
+    popup.set_busy(True)
+    assert str(popup.inputs["scan_execution"].cget("state")) == "disabled"
+    assert str(popup.inputs["native_sync_confirmed"].cget("state")) == "disabled"
+
+
 def test_preview_replaces_rows_without_leaking_old_sweep_items(popup):
     popup.show_sweeps([(0, 0, "left", "channel_1", 5, "0 → 4", "-2 → 6")])
     assert len(popup.sweeps.get_children()) == 1

@@ -17,8 +17,10 @@ Continuous Slab implementation history
 - Saved: 2026-11-27.
 - Last hardware/results update: 2026-12-03.
 - Repository baseline reviewed for this plan: ``40834ba2e``.
-- Status: phases 1–10 have the software implementation described below, except native
-  pixel-saving execution. A restricted physical encoder backend is now connected to
+- Status: phases 1–10 have the software implementation described below. Native
+  pixel-saving execution now has an opt-in installed-profile backend with
+  forward/reverse scope-only GUI and disk-writing qualification (see
+  :doc:`native_raster_qualification`). A restricted physical encoder backend is connected to
   Window → Continuous Slab for the installed Tiger/NI/Quest setup: scope-only rows and
   heights at the nominal 100 ms interval. Stop/recovery verification, independent
   exposure reconciliation and production indexed writing are implemented. GUI hardware
@@ -26,15 +28,12 @@ Continuous Slab implementation history
   modes, optical quality and Fiji/BDV acceptance remain open.
 - Purpose: preserve the implementation plan from the discussion and track incremental
   delivery.
-- Current work: implement scope-only physical rows/heights and qualify them; the first
-  multi-height GUI run was interrupted by concurrent use of the stage; exclusive-access
-  forward, reverse and alternating-row tests subsequently passed. Transition
-  cancellation validation is recorded below. Also diagnose intermittent USB frame
-  delivery and an isolated excess-edge failure. The captured vendor USB stop wait
-  subsequently returned; the new retained-operation timeout and explicit recovery passed
-  a controlled delay test with real hardware, followed by successful capture. Counted
-  GUI acquisitions and production saving are recorded below. Other physical modes remain
-  blocked.
+- Current work: qualify remaining optical and illumination requirements, additional
+  physical modes and viewer acceptance. The installed independent-row and native
+  raster scope profiles have GUI acquisition and cleanup evidence. Native raster
+  remains limited to one Quest camera, uniform Tiger X/Y rows and the documented
+  row-SYNC input; see :doc:`native_raster_qualification` for tested geometry,
+  recovery behavior and the installed Z-axis upper-limit restriction.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample
   heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware: installed ASI Tiger with ``ENC_INT_2``, PXIe-6738/6612 and Hamamatsu

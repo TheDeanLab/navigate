@@ -46,6 +46,8 @@ def test_invalid_group_text_is_not_silently_reinterpreted(value):
         ("traversal", "Alternate rows"),
         ("sweep_order", "View, channel, row"),
         ("view_groups", "left, right"),
+        ("scan_execution", "Native raster"),
+        ("native_sync_confirmed", "yes"),
     ],
 )
 def test_changing_schedule_invalidates_a_previous_preview(field, value):
@@ -72,4 +74,18 @@ def test_preview_distinguishes_motion_passes_camera_sweeps_and_native_staging():
     assert "8 camera sweeps" in view.preview_summary.get()
     readiness = view.show_readiness.call_args.args[0]
     assert "Native raster geometry candidates: 2" in readiness
-    assert "unavailable" in readiness
+    assert "checked row-SYNC wiring" in readiness
+    assert "geometry eligibility alone does not enable it" in readiness
+
+
+def test_native_selection_and_sync_confirmation_survive_settings_roundtrip():
+    controller, _, view, _ = make_controller()
+    view.variables["scan_execution"].set("Native raster")
+    view.variables["native_sync_confirmed"].set("yes")
+    settings = controller._collect_settings()
+    assert settings["scan_execution"] == "native"
+    assert settings["native_sync_confirmed"] is True
+    restored, _, reopened, _ = make_controller(settings)
+    assert reopened.variables["scan_execution"].get() == "Native raster"
+    assert reopened.variables["native_sync_confirmed"].get() == "yes"
+    assert restored._collect_settings() == settings

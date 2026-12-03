@@ -1,0 +1,398 @@
+"""Native receiver/disk integration with emulated devices, never physical motion."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from navigate.model.devices.APIs.asi.native_raster import native_execution_groups
+from navigate.model.devices.daq.ni_native_raster import NativeLineBoundaries
+from navigate.model.frame_pipeline import FrameBatch, FrameReceipt
+from navigate.model.physical_native_raster import (
+    PhysicalNativeRasterBackend,
+    PhysicalNativeRasterSession,
+)
+from navigate.model.physical_sweep import PhysicalEncoderSession, MonotonicSweepClock
+from navigate.model.slab_manifest import load_slab_manifest
+from navigate.model.sweep_contract import (
+    CoordinatorOptions,
+    SweepCapabilities,
+    SweepObservation,
+)
+from navigate.model.sweep_coordinator import SweepCoordinator, threaded_sweep_writer
+from test.model.test_synthetic_slab_acquisition import make_slab, read_attempt
+from test.model.test_physical_sweep import setup as physical_setup
+
+
+def emulated_backend(monkeypatch, *, bad_boundary=False):
+    """Replace device operations while retaining real row demultiplexing/copy APIs."""
+    caps = SweepCapabilities(
+        "emulated-quest", "uint16", simulation=False, exposure_feedback_required=True
+    )
+    backend = SimpleNamespace(
+        native_raster=True,
+        clock=MonotonicSweepClock(),
+        sessions=[],
+        preflight=lambda plan: None,
+        describe=lambda sweep: caps,
+        execution_groups=native_execution_groups,
+    )
+
+    def create(specs, ring):
+        session = PhysicalNativeRasterSession(backend, specs, ring)
+        session.trace = []
+        session.cursor = 0
+        session.ni = SimpleNamespace(
+            boundaries=NativeLineBoundaries(len(specs), specs[0].sweep.frame_count)
+        )
+        n = specs[0].sweep.frame_count
+        for row in range(len(specs)):
+            session.ni.boundaries.observe(True, (row * n,) * 3, row * 100 + 1)
+            session.ni.boundaries.observe(False, ((row + 1) * n,) * 3, row * 100 + 99)
+        session.ni.boundaries.finish((len(specs) * n,) * 3)
+        for name in (
+            "prepare",
+            "arm_camera",
+            "arm_daq",
+            "arm_receiver",
+            "start_scan",
+            "inhibit_outputs",
+            "stop_stage",
+            "stop_camera",
+            "restore_camera",
+            "restore_stage",
+            "restore_daq",
+            "restore_polling",
+        ):
+            setattr(session, name, lambda *a, event=name: session.trace.append(event))
+        session.is_ready = lambda: True
+
+        def restored():
+            session.trace.append("restore_polling")
+            session.restored = True
+
+        session.restore_polling = restored
+        session.finalize_position = lambda **kw: session.trace.append(
+            ("return", kw["success"])
+        )
+        backend.sessions.append(session)
+        return session
+
+    def collect(self, max_frames):
+        end = min(self.frame_count, self.cursor + max_frames)
+        receipts = tuple(
+            FrameReceipt(
+                self.spec.stream, k, k % self.ring_capacity, k // self.ring_capacity
+            )
+            for k in range(self.cursor, end)
+        )
+        self.cursor = end
+        if bad_boundary and end == self.frame_count:
+            raise RuntimeError("Missing native row SYNC")
+        return SweepObservation(
+            FrameBatch(receipts, camera_count=end),
+            end,
+            end,
+            end,
+            end == self.frame_count,
+            end == self.frame_count,
+            end == self.frame_count,
+            exposure_events=end,
+        )
+
+    def copy(self, receipt, target):
+        self.trace.append(("copy", receipt.camera_sequence))
+        target[:] = receipt.camera_sequence
+
+    monkeypatch.setattr(PhysicalEncoderSession, "collect_status", collect)
+    monkeypatch.setattr(PhysicalEncoderSession, "copy_frame", copy)
+    backend.create_group_session = create
+    return backend
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_native_rows_save_global_camera_pixels_to_exact_local_coordinates(
+    tmp_path, monkeypatch, direction
+):
+    plan = make_slab(multi=True, direction=direction)
+    backend = emulated_backend(monkeypatch)
+    options = CoordinatorOptions(ring_capacity=8, pool_capacity=4, writer_capacity=4)
+    result = SweepCoordinator(
+        backend, options, writer_factory=threaded_sweep_writer, allow_physical=True
+    ).run_slab(
+        plan,
+        tmp_path / "slab",
+        "native-test",
+        confirmed_context={
+            "native_raster_groups": [list(g) for g in native_execution_groups(plan)]
+        },
+    )
+    assert result.complete
+    assert len(backend.sessions) == 2  # Two heights, one camera epoch per height.
+    manifest = load_slab_manifest(tmp_path / "slab")
+    assert len(manifest.attempts) == 4
+    for index, attempt in enumerate(result.attempts):
+        records, checkpoint = read_attempt(attempt)
+        assert checkpoint["complete"]
+        sweep = plan.sweeps[index]
+        for ordinal, (record, pixels) in enumerate(records):
+            assert np.all(pixels == (index % 2) * sweep.frame_count + ordinal)
+            assert record["frame_ordinal"] == ordinal
+            assert record["row_index"] == sweep.row_index
+            assert record["height_index"] == sweep.height_index
+            assert record["planned_position_um"] == pytest.approx(
+                sweep.image_center(ordinal)
+            )
+            assert record["receipt"]["sequence_source"] == "native_batch_camera_counter"
+        assert attempt.reconciliation.exposure_events == sweep.frame_count
+        group = json.loads((Path(attempt.output_path) / "group.json").read_text())
+        assert group["mode"] == "native_raster"
+        assert group["trigger_offsets_ns"] is None
+        assert group["native_global_sequence_offsets"] == [0, sweep.frame_count]
+    for session in backend.sessions:
+        assert session.trace.count("start_scan") == 1
+        copies = [
+            v[1] for v in session.trace if isinstance(v, tuple) and v[0] == "copy"
+        ]
+        assert copies == list(range(session.frame_count))
+        assert session.trace[-2:] == [("return", True), "restore_polling"]
+        assert not session._raw_receipts
+
+
+def test_native_boundary_failure_invalidates_every_row_and_prevents_return(
+    tmp_path, monkeypatch
+):
+    backend = emulated_backend(monkeypatch, bad_boundary=True)
+    plan = make_slab(multi=True)
+    result = SweepCoordinator(
+        backend, writer_factory=threaded_sweep_writer, allow_physical=True
+    ).run_slab(
+        plan,
+        tmp_path / "slab",
+        "bad-sync",
+        confirmed_context={
+            "native_raster_groups": [list(g) for g in native_execution_groups(plan)]
+        },
+    )
+    assert not result.complete
+    assert len(backend.sessions) == 1
+    assert len(result.attempts) == 2 and all(not a.complete for a in result.attempts)
+    assert ("return", False) in backend.sessions[0].trace
+    assert not any(
+        a.execution_complete for a in load_slab_manifest(tmp_path / "slab").attempts
+    )
+
+
+def test_native_memory_budget_rejected_before_creating_disk_or_session(
+    tmp_path, monkeypatch
+):
+    backend = emulated_backend(monkeypatch)
+    plan = make_slab(multi=True)
+    size = np.prod(plan.sweeps[0].view.shape) * 2
+    options = CoordinatorOptions(
+        ring_capacity=8, pool_capacity=8, max_buffer_bytes=int(size * 20)
+    )
+    with pytest.raises(ValueError, match="Combined native"):
+        SweepCoordinator(
+            backend, options, writer_factory=threaded_sweep_writer, allow_physical=True
+        ).run_slab(plan, tmp_path / "slab", "memory")
+    assert not (tmp_path / "slab").exists() and not backend.sessions
+
+
+def test_unconfirmed_sync_is_readonly_and_never_claims_hardware():
+    backend = PhysicalNativeRasterBackend(
+        camera=MagicMock(),
+        stage=MagicMock(),
+        daq=MagicMock(),
+        scope_only=True,
+        controller_exclusive=True,
+    )
+    with pytest.raises(ValueError, match="row-SYNC wiring"):
+        backend.preflight(make_slab(multi=True))
+    assert not backend.camera.mock_calls and not backend.stage.mock_calls
+    assert not backend.sessions
+
+
+def test_cancelled_native_batch_drains_and_a_new_disk_scan_completes(
+    tmp_path, monkeypatch
+):
+    backend = emulated_backend(monkeypatch)
+    plan = make_slab(multi=True)
+    # The emulated producer delivers a whole row immediately; hold that row
+    # independently of filesystem thread scheduling during the restart check.
+    options = CoordinatorOptions(pool_capacity=4, writer_capacity=4)
+    coordinator = SweepCoordinator(
+        backend, options, writer_factory=threaded_sweep_writer, allow_physical=True
+    )
+    context = {"native_raster_groups": [list(g) for g in native_execution_groups(plan)]}
+
+    def cancel():
+        return bool(backend.sessions and backend.sessions[0].cursor >= 2)
+
+    result = coordinator.run_slab(
+        plan,
+        tmp_path / "cancelled",
+        "cancel-native",
+        confirmed_context=context,
+        cancelled=cancel,
+    )
+    assert result.cancelled and not result.complete
+    assert len(result.attempts) == 2
+    assert all(
+        a.status == "cancelled" and not a.cleanup_errors for a in result.attempts
+    )
+    assert backend.sessions[0].trace[-2:] == [("return", False), "restore_polling"]
+    new = coordinator.run_slab(
+        plan, tmp_path / "new", "new-native", confirmed_context=context
+    )
+    assert new.complete and len(new.attempts) == 4
+
+
+def test_native_service_previews_batches_and_runs_the_threaded_disk_writer(
+    tmp_path, monkeypatch
+):
+    from navigate.model.slab_acquisition import SlabAcquisitionService
+    from test.model.test_slab_acquisition import settings_for
+
+    created = []
+
+    def factory(settings):
+        assert settings["native_sync_confirmed"] is True
+        backend = emulated_backend(monkeypatch)
+        backend.preflight = lambda plan: setattr(backend, "plan", plan)
+        backend.confirmed_context = lambda: {
+            "simulation": False,
+            "scope_only": True,
+            "native_raster_groups": [
+                list(g) for g in native_execution_groups(backend.plan)
+            ],
+        }
+        created.append(backend)
+        return backend
+
+    service = SlabAcquisitionService(physical_backend_factory=factory)
+    settings = settings_for(tmp_path, multi=True)
+    settings.update(
+        backend="physical",
+        scope_only=True,
+        scan_execution="native",
+        native_sync_confirmed=True,
+        exposure_time_ms=10,
+    )
+    settings["request"]["frame_rate_hz"] = 10
+    settings["request"]["spacing_um"] = 1.4
+    preview = service.preview(settings)["preview"]
+    assert preview["execution_allowed"] and preview["native_raster_execution_enabled"]
+    assert preview["pass_count"] == 2 and preview["sweep_count"] == 4
+    service.start(preview["normalized_settings"])
+    assert service.join(10)
+    assert service.status()["status"] == "complete", service.status()
+    manifest = load_slab_manifest(tmp_path / "slab")
+    assert manifest.requested_context["scan_execution"] == "native"
+    assert all(item.execution_complete for item in manifest.attempts)
+
+
+@pytest.mark.parametrize(
+    "slow_endpoints", [(0, 0.02), (1.58023824, 1.69596176), (-1.69596176, -1.58023824)]
+)
+def test_native_preparation_arms_one_camera_and_restores_slow_axis(
+    physical_setup, monkeypatch, slow_endpoints
+):
+    import navigate.model.physical_native_raster as module
+    from navigate.model.devices.APIs.asi.native_raster import NativeRasterProgram
+    from navigate.model.devices.APIs.asi.scan_protocol import (
+        ScanProgram,
+        number_assignment,
+    )
+
+    env = physical_setup
+    settling = [0.03631]
+    acknowledge = env.tiger._scan_ack.side_effect
+    exchange = env.tiger._scan_exchange.side_effect
+
+    def ack(command):
+        if command.startswith("1SCANV T="):
+            value = float(command.split("=")[1])
+            settling[0] = 0.03630 if value == 0.03631 else round(value, 5)
+        return acknowledge(command)
+
+    def read(command, **kwargs):
+        if command == "1SCANV T?":
+            return f":A T={settling[0]}"
+        return exchange(command, **kwargs)
+
+    env.tiger._scan_ack.side_effect = ack
+    env.tiger._scan_exchange.side_effect = read
+    first = replace(env.session.spec, destination_bounds=(2, 1, 1, 10))
+    second = replace(
+        first,
+        sweep=replace(first.sweep, sweep_id=1, row_index=1, slow_um=20),
+        stream=replace(first.stream, sweep_id="1"),
+        position_index=1,
+    )
+    env.backend.plan = replace(env.plan, sweeps=(first.sweep, second.sweep))
+    env.backend.stage.z_min, env.backend.stage.z_max = -5000, 5000
+    program = NativeRasterProgram(
+        ScanProgram(0, 0.0126, 0.01375, (-10, 10), encoder_divider=140),
+        slow_endpoints,
+        (-10, 10),
+        (("0",), ("1",)),
+        10,
+        101818182,
+    )
+    monkeypatch.setattr(module, "compile_native_raster", lambda *args: program)
+    seen = []
+
+    def stage(controller, fast, slow, raster, *, terminal_margin_mm):
+        seen.append(raster)
+        assert number_assignment(controller._scan_exchange("1SCANV T?"), "T") == 0
+        assert terminal_margin_mm == 0.0007
+        env.scan.program = replace(
+            raster.fast, stop_mm=0.0133, expected_encoder_pulses=10
+        )
+        return env.scan
+
+    monkeypatch.setattr(module, "stage_native_raster", stage)
+    env.backend.daq.create_native_encoder_sweep.return_value = env.ni
+    session = PhysicalNativeRasterSession(env.backend, (first, second), 8)
+    session.prepare()
+    assert seen[0].fast.travel_limits_mm == (-5, 5)
+    assert seen[0].slow_positions_mm == pytest.approx(
+        tuple(round(v * 100000) / 100000 for v in slow_endpoints), abs=1e-12
+    )
+    quantization = session.evidence["slow_axis_command_quantization"]
+    assert quantization["max_error_um"] <= 0.005
+    assert quantization["requested_positions_um"] == [v * 1000 for v in slow_endpoints]
+    assert (
+        env.backend.daq.create_native_encoder_sweep.call_args.args[0].expected_frames
+        == 20
+    )
+    env.ni.configure_rows.assert_called_once_with(2, 10)
+    for spec in (first, second):
+        session.arm_camera(spec.stream)
+    session.arm_daq()
+    session.arm_receiver(first.stream)
+    assert not session.is_ready()
+    session.arm_receiver(second.stream)
+    assert session.is_ready()
+    session.start_scan()
+    env.scan.start.assert_called_once_with(receivers_ready=True)
+    env.dcam.start_acquisition.assert_called_once_with([], 8)
+    session.inhibit_outputs()
+    session.stop_stage()
+    session.stop_camera()
+    session.restore_camera()
+    session.restore_daq()
+    session.restore_stage()
+    session.finalize_position(success=False)
+    assert session.evidence["final_positions_um"] == {
+        axis: env.tiger.get_axis_position_um(axis) for axis in "XYZ"
+    }
+    session.restore_polling()
+    assert session.restored and not session._transition_saved
+    assert env.tiger._scan_exchange("S Y?") == ":A Y=1.34"
+    assert settling[0] == session.saved_t == 0.03631

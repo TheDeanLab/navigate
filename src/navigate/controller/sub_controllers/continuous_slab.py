@@ -26,6 +26,8 @@ SWEEP_ORDER_LABELS = {
 }
 
 DEFAULT_VALUES = {
+    "scan_execution": "Independent rows",
+    "native_sync_confirmed": "no",
     "calibration_path": "",
     "fast_axis": "",
     "slow_axis": "",
@@ -180,6 +182,14 @@ class ContinuousSlabController:
         ):
             if settings.get(name) is not None:
                 values[name] = str(settings[name])
+        values["scan_execution"] = (
+            "Native raster"
+            if settings.get("scan_execution") == "native"
+            else "Independent rows"
+        )
+        values["native_sync_confirmed"] = (
+            "yes" if settings.get("native_sync_confirmed") is True else "no"
+        )
         values["scope_only"] = "yes" if settings.get("scope_only") is True else "no"
         values["resume"] = "resume" if settings.get("resume", False) else "new"
         height_range = settings.get("height_range_um")
@@ -340,6 +350,12 @@ class ContinuousSlabController:
             "output_directory": values["output_directory"],
             "resume": values["resume"] == "resume",
             "backend": values["backend"],
+            "scan_execution": (
+                "native"
+                if values.get("scan_execution") == "Native raster"
+                else "independent"
+            ),
+            "native_sync_confirmed": values.get("native_sync_confirmed") == "yes",
             "scope_only": values["scope_only"] == "yes",
             "acquisition_id": values["acquisition_id"],
             "exposure_time_ms": exposure,
@@ -664,9 +680,11 @@ class ContinuousSlabController:
                         f"{summary['native_raster_eligible_count']}."
                     ),
                     (
-                        "Physical native raster execution is unavailable until "
-                        "independent line identification, trigger gating and "
-                        "buffering are qualified."
+                        "Native raster selected: hardware row-SYNC counts must "
+                        "reconcile before any row is accepted. Scope-only commissioning."
+                        if preview.get("native_raster_execution_enabled")
+                        else "Native raster needs the installed scope-only profile and "
+                        "checked row-SYNC wiring; geometry eligibility alone does not enable it."
                     ),
                 )
             )

@@ -624,7 +624,17 @@ def test_installed_profile_rejects_unsupported_timing_before_backend(
 
 
 @pytest.mark.parametrize(
-    "cleanup_name, recoverable", [("writer.close", False), ("finalize_position", True)]
+    "cleanup_name, recoverable",
+    [
+        ("writer.close", False),
+        ("writer.close (000473)", False),
+        ("finalize_position", True),
+        ("restore_camera (000473)", True),
+        ("stop_camera (camera:1)", True),
+        ("restore_stage (shared)", True),
+        ("restore_polling (shared)", True),
+        ("unknown_cleanup (shared)", False),
+    ],
 )
 def test_hardware_recovery_distinguishes_device_return_from_writer_ownership(
     tmp_path, cleanup_name, recoverable

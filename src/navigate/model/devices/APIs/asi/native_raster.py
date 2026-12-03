@@ -5,16 +5,16 @@
 
 ASI documents evenly spaced slow-axis lines, but no serial line identity
 counter. ENC_INT_2 Z-stage scans additionally require SCANV X=0 Y=0 Z=1.
-Consequently this module never starts physical multiline motion. A real line
-edge receiver, per-camera acquisition path and electrical qualification must
-be integrated before that can be enabled. See https://docs.asiimaging.com/scan_module
+Starting physical multiline motion requires an explicitly armed line-edge
+receiver and camera acquisition path. Geometry-only callers cannot start it.
+See https://docs.asiimaging.com/scan_module
 and https://docs.asiimaging.com/commands/scan for the command conventions.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-from math import isclose, isfinite, ulp
+from dataclasses import asdict, dataclass, replace
+from math import copysign, isclose, isfinite, ulp
 from numbers import Integral, Real
 from typing import Any
 
@@ -296,17 +296,19 @@ class NativeRasterCandidate:
             "geometry_eligible": self.eligible,
             "physical_execution_enabled": False,
             "reason": self.reason,
-            "program": None
-            if self.program is None
-            else {
-                "execution": "staged_only",
-                "fast": asdict(self.program.fast),
-                "slow_start_mm": self.program.slow_positions_mm[0],
-                "slow_stop_mm": self.program.slow_positions_mm[-1],
-                "frames_per_line": self.program.frames_per_line,
-                "period_ns": self.program.period_ns,
-                "pattern": self.program.pattern,
-            },
+            "program": (
+                None
+                if self.program is None
+                else {
+                    "execution": "staged_only",
+                    "fast": asdict(self.program.fast),
+                    "slow_start_mm": self.program.slow_positions_mm[0],
+                    "slow_stop_mm": self.program.slow_positions_mm[-1],
+                    "frames_per_line": self.program.frames_per_line,
+                    "period_ns": self.program.period_ns,
+                    "pattern": self.program.pattern,
+                }
+            ),
         }
 
 
@@ -340,8 +342,34 @@ def native_raster_candidates(plan: SlabPlan) -> tuple[NativeRasterCandidate, ...
     return tuple(candidates)
 
 
+def native_execution_groups(plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
+    """Return bounded scope-profile native batches without changing row order."""
+    if plan.request.traversal != "unidirectional" or plan.request.view_groups:
+        raise ValueError(
+            "Native scope commissioning requires one-direction, single-camera rows"
+        )
+    groups = []
+    for candidate in native_raster_candidates(plan):
+        if not candidate.eligible or any(len(g) != 1 for g in candidate.line_groups):
+            raise ValueError(
+                "Every native batch requires uniformly spaced compatible rows"
+            )
+        indices = tuple(g[0] for g in candidate.line_groups)
+        if (
+            not 2 <= len(indices) <= 8
+            or sum(plan.sweeps[i].frame_count for i in indices) > 600
+        ):
+            raise ValueError(
+                "Native scope batches require 2–8 rows and at most 600 total frames"
+            )
+        groups.append(indices)
+    if tuple(i for g in groups for i in g) != tuple(range(len(plan.sweeps))):
+        raise ValueError("Native batches must cover the original plan in order")
+    return tuple(groups)
+
+
 class StagedNativeRaster(PreparedScan):
-    """Reversible multiline settings whose physical start is deliberately blocked."""
+    """Reversible multiline settings requiring explicit receiver readiness to start."""
 
     def __init__(
         self,
@@ -361,9 +389,11 @@ class StagedNativeRaster(PreparedScan):
         self.raster_program = raster
         self._expected = prepared._expected
 
-    def start(self) -> None:
-        """Reject unqualified native execution before any start command is sent."""
+    def start(self, *, receivers_ready: bool = False) -> None:
+        """Start only after the physical adapter confirms every armed receiver."""
         self._require_owner()
+        if receivers_ready is True:
+            return super().start()
         raise ScanError(
             "Native raster is staged only: a qualified independent line-event "
             "receiver and per-camera DAQ/buffer integration are required"
@@ -375,6 +405,8 @@ def stage_native_raster(
     fast: ScanCapabilities,
     slow: ScanCapabilities,
     program: NativeRasterProgram,
+    *,
+    terminal_margin_mm: float = 0.0,
 ) -> StagedNativeRaster:
     """Snapshot, stage and verify same-card multiline settings without motion.
 
@@ -443,7 +475,23 @@ def stage_native_raster(
             > program.slow_travel_limits_mm[1]
         ):
             raise ScanError("Slow-axis acceleration/backlash envelope exceeds limits")
-        prepared = controller.prepare_scan(fast, program.fast)
+        margin = _number(terminal_margin_mm, "Terminal encoder margin")
+        step = abs(program.fast.stop_mm - program.fast.start_mm) / (
+            program.frames_per_line - 1
+        )
+        if margin < 0 or margin > step / 2 + 1e-12:
+            raise ScanError("Native terminal margin exceeds half an encoder interval")
+        physical_fast = replace(
+            program.fast,
+            stop_mm=program.fast.stop_mm
+            + copysign(margin, program.fast.stop_mm - program.fast.start_mm),
+            expected_encoder_pulses=(
+                program.frames_per_line
+                if margin
+                else program.fast.expected_encoder_pulses
+            ),
+        )
+        prepared = controller.prepare_scan(fast, physical_fast)
         try:
             staged = StagedNativeRaster(prepared, slow, program)
         except BaseException as error:

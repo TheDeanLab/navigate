@@ -66,6 +66,15 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         raise ValueError("Unsupported Continuous Slab settings schema")
     if value.get("backend") not in ("synthetic", "physical"):
         raise ValueError("Select a synthetic or physical backend")
+    execution = value.get("scan_execution", "independent")
+    if execution not in ("independent", "native"):
+        raise ValueError("Unknown row execution mode")
+    if execution == "native" and value.get("backend") != "physical":
+        raise ValueError(
+            "Native raster currently requires the installed physical backend"
+        )
+    if type(value.get("native_sync_confirmed", False)) is not bool:
+        raise TypeError("Native row wiring confirmation must be boolean")
     if type(value.get("resume", False)) is not bool:
         raise ValueError("Resume must be boolean")
     if not isinstance(value.get("request_id"), str) or not value["request_id"]:
@@ -121,6 +130,8 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         "output_directory": str(Path(output).expanduser().resolve()) if output else "",
         "resume": value.get("resume", False),
         "backend": value["backend"],
+        "scan_execution": execution,
+        "native_sync_confirmed": value.get("native_sync_confirmed", False),
         "exposure_time_ms": float(exposure),
         "preview_id": value["request_id"],
         "request_id": value["request_id"],
@@ -428,6 +439,10 @@ class SlabAcquisitionService:
             self._settings = normalized
             self._plan = plan
             preview = _summary(plan)
+            if normalized.get("scan_execution") == "native":
+                preview["native_raster_execution_enabled"] = not blockers
+                if not blockers:
+                    preview["pass_count"] = len(backend.execution_groups(plan))
             preview.update(
                 normalized_settings=_snapshot(normalized),
                 execution_allowed=not blockers,
@@ -458,9 +473,24 @@ class SlabAcquisitionService:
             duration = max(
                 abs(s.departure_um - s.approach_um) / s.speed_um_s for s in plan.sweeps
             )
+            rows = 1
+            if getattr(backend, "native_raster", False):
+                groups = backend.execution_groups(plan)
+                rows = max(map(len, groups))
+                duration = max(
+                    2
+                    * sum(
+                        abs(plan.sweeps[i].departure_um - plan.sweeps[i].approach_um)
+                        / plan.sweeps[i].speed_um_s
+                        for i in g
+                    )
+                    + abs(plan.sweeps[g[-1]].slow_um - plan.sweeps[g[0]].slow_um) / 100
+                    for g in groups
+                )
             options = CoordinatorOptions(
                 ring_capacity=32,
-                pool_capacity=8,
+                pool_capacity=max(1, 8 // rows),
+                writer_capacity=max(1, 8 // rows),
                 max_buffer_bytes=1024 * 1024 * 1024,
                 sweep_timeout_ns=max(60_000_000_000, ceil((duration + 30) * 1e9)),
                 drain_timeout_ns=30_000_000_000,
@@ -589,6 +619,8 @@ class SlabAcquisitionService:
             "exposure_time_ms": settings["exposure_time_ms"],
             "uniform_exposure_across_channels": True,
         }
+        if settings.get("scan_execution") == "native":
+            requested["scan_execution"] = "native"
         simulation = settings["backend"] == "synthetic"
         confirmed = {"simulation": simulation}
         try:
@@ -655,7 +687,10 @@ class SlabAcquisitionService:
                 item
                 for attempt in result.attempts
                 for item in attempt.cleanup_errors
-                if item.partition(":")[0] not in device_cleanup
+                # Group cleanup labels include a camera/shared owner, whereas
+                # single-row labels contain only the operation. Classify the
+                # operation in both cases; writer ownership remains distinct.
+                if item.partition(":")[0].partition(" (")[0] not in device_cleanup
             )
         except Exception as exc:  # noqa: BLE001 - retain any failed worker outcome
             error = str(exc)

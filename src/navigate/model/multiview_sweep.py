@@ -245,6 +245,7 @@ def run_group_attempt(
     progress: Callable[[SlabProgress], None] | None = None,
     sweep_indices: tuple[int, ...] | None = None,
     total_sweeps: int | None = None,
+    native_raster: bool = False,
 ) -> tuple[SweepAttemptResult, ...]:
     """Run one simultaneous group; return separate, jointly valid attempt results.
 
@@ -254,7 +255,12 @@ def run_group_attempt(
     frame gap or lets a healthy sibling satisfy a later group retry by itself.
     Output paths must already be reserved in the caller's durable journal.
     """
-    validate_group(specs, capabilities, options)
+    if native_raster:
+        from navigate.model.physical_native_raster import validate_native_group
+
+        validate_native_group(specs, capabilities, options)
+    else:
+        validate_group(specs, capabilities, options)
     paths = tuple(Path(path).expanduser().resolve() for path in paths)
     if len(paths) != len(specs) or len(set(paths)) != len(paths):
         raise ValueError("A group requires separate member output paths")
@@ -289,6 +295,9 @@ def run_group_attempt(
                 spec.stream,
                 spec.sweep.frame_count,
                 expected_position_events=spec.sweep.frame_count,
+                expected_exposure_events=(
+                    spec.sweep.frame_count if caps.exposure_feedback_required else None
+                ),
             ),
             OwnedFramePool(options.pool_capacity, spec.sweep.view.shape, caps.dtype),
         )
@@ -426,6 +435,9 @@ def run_group_attempt(
     try:
         check_cancel()
         session = backend.create_group_session(specs, options.ring_capacity)
+        bind_cancel = getattr(session, "set_cancel_check", None)
+        if callable(bind_cancel):
+            bind_cancel(check_cancel)
         started = now()
         for capture in captures:
             report(capture, "preparing")
@@ -447,9 +459,14 @@ def run_group_attempt(
                     "schema_version": 1,
                     "group_token": token,
                     "members": streams,
-                    "mode": "simultaneous",
+                    "mode": "native_raster" if native_raster else "simultaneous",
                     "shared_start_ns": None,
-                    "trigger_offsets_ns": [0] * len(specs),
+                    "trigger_offsets_ns": None if native_raster else [0] * len(specs),
+                    "native_global_sequence_offsets": (
+                        [i * s.sweep.frame_count for i, s in enumerate(specs)]
+                        if native_raster
+                        else None
+                    ),
                 },
             )
         check_cancel()
@@ -474,9 +491,14 @@ def run_group_attempt(
                     "schema_version": 1,
                     "group_token": token,
                     "members": streams,
-                    "mode": "simultaneous",
+                    "mode": "native_raster" if native_raster else "simultaneous",
                     "shared_start_ns": shared_start,
-                    "trigger_offsets_ns": [0] * len(specs),
+                    "trigger_offsets_ns": None if native_raster else [0] * len(specs),
+                    "native_global_sequence_offsets": (
+                        [i * s.sweep.frame_count for i, s in enumerate(specs)]
+                        if native_raster
+                        else None
+                    ),
                 },
             )
         check_cancel()
@@ -574,7 +596,11 @@ def run_group_attempt(
         for capture in captures:
             cleanup("stop_camera", capture)
             cleanup("restore_camera", capture)
-        for name in ("restore_daq", "restore_stage", "restore_polling"):
+        for name in (
+            ("restore_daq", "restore_stage")
+            if native_raster
+            else ("restore_daq", "restore_stage", "restore_polling")
+        ):
             cleanup(name)
         for capture in captures:
             if capture.writer is None:
@@ -586,6 +612,7 @@ def run_group_attempt(
                     position_events=counts.position_events if counts else None,
                     frame_launches=counts.frame_launches if counts else None,
                     camera_frames=counts.camera_frames if counts else None,
+                    exposure_events=counts.exposure_events if counts else None,
                 )
                 if capture.writer.pending or capture.pool.outstanding:
                     raise RuntimeError("Cannot checkpoint outstanding image ownership")
@@ -605,6 +632,24 @@ def run_group_attempt(
                 detail = f"writer.close ({capture.spec.stream.camera_id}): {exc}"
                 cleanup_errors.append(detail)
                 issue_all("cleanup_failed", detail)
+        if native_raster and session is not None:
+            try:
+                session.finalize_position(
+                    success=(
+                        error is None
+                        and not cleanup_errors
+                        and all(
+                            c.reconciliation is not None
+                            and c.reconciliation.complete
+                            and not c.ledger.issues
+                            for c in captures
+                        )
+                    )
+                )
+            except Exception as exc:
+                cleanup_errors.append(f"finalize_position: {exc}")
+                issue_all("cleanup_failed", cleanup_errors[-1])
+            cleanup("restore_polling")
         if session is not None:
             try:
                 finished = now()

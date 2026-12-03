@@ -10,6 +10,8 @@ No ordinary model per-frame feature, DAQ restart or stage polling loop is invoke
 
 from __future__ import annotations
 
+import math
+
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from numbers import Integral
@@ -171,6 +173,20 @@ class SweepCoordinator:
             if pixels * dtype.itemsize * buffers > self.options.max_buffer_bytes:
                 raise ValueError("Camera and staging buffers exceed the memory budget")
             capabilities.append(caps)
+        if getattr(self.backend, "native_raster", False):
+            for indices in self.backend.execution_groups(plan):
+                first = plan.sweeps[indices[0]]
+                buffers = (
+                    self.options.ring_capacity
+                    + len(indices) * self.options.pool_capacity
+                )
+                owned_bytes = (
+                    math.prod(first.view.shape) * first.view.bytes_per_pixel * buffers
+                )
+                if owned_bytes > self.options.max_buffer_bytes:
+                    raise ValueError(
+                        "Combined native row buffers exceed the memory budget"
+                    )
         for indices in plan_sweep_groups(plan):
             if len(indices) == 1:
                 continue
@@ -278,7 +294,12 @@ class SweepCoordinator:
             item.result for item in journal.manifest.attempts if item.result is not None
         ]
         was_cancelled = False
-        for indices in plan_sweep_groups(plan):
+        groups = (
+            self.backend.execution_groups(plan)
+            if getattr(self.backend, "native_raster", False)
+            else plan_sweep_groups(plan)
+        )
+        for indices in groups:
             if cancelled is not None and cancelled():
                 was_cancelled = True
                 break
@@ -360,6 +381,7 @@ class SweepCoordinator:
                         progress=progress,
                         sweep_indices=indices,
                         total_sweeps=len(plan.sweeps),
+                        native_raster=getattr(self.backend, "native_raster", False),
                     )
                 try:
                     if len(indices) == 1:

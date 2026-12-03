@@ -425,10 +425,20 @@ class PhysicalEncoderSession:
             "position_index": spec.position_index,
             "row_index": spec.sweep.row_index,
             "height_index": spec.sweep.height_index,
-            "ni_program": scope_encoder_program(spec.sweep.frame_count).to_dict(),
+            "ni_program": scope_encoder_program(self.frame_count).to_dict(),
             "host_stop_issued": False,
             "return_samples": [],
         }
+
+    @property
+    def frame_count(self) -> int:
+        """Return the complete camera epoch's bounded frame count."""
+        return self.spec.sweep.frame_count
+
+    def _create_ni(self) -> Any:
+        return self.backend.daq.create_encoder_sweep(
+            scope_encoder_program(self.frame_count)
+        )
 
     @property
     def tiger(self) -> Any:
@@ -530,9 +540,12 @@ class PhysicalEncoderSession:
             actual = self.evidence["armed_positions_um"][axis]
             if not math.isfinite(actual) or abs(actual - target) > 0.300001:
                 raise RuntimeError(f"Tiger {axis} target not confirmed before arming")
-        self.ni = b.daq.create_encoder_sweep(
-            scope_encoder_program(self.spec.sweep.frame_count)
-        )
+        self.ni = self._create_ni()
+        self._prepare_scan()
+        self.ni.prepare()
+
+    def _prepare_scan(self) -> None:
+        b = self.backend
         caps = self.tiger.discover_scan_capabilities(
             "X", encoder_output="ENC_INT_2", encoder_axis="X"
         )
@@ -573,7 +586,6 @@ class PhysicalEncoderSession:
             if candidate is not None and candidate.program is program:
                 self.scan = candidate
             raise
-        self.ni.prepare()
 
     def arm_camera(self) -> None:
         self.backend._manual_inputs_disabled()
@@ -763,7 +775,7 @@ class PhysicalEncoderSession:
             else:
                 self._quiet_since = None
             self._quiet_key = key
-        expected = self.spec.sweep.frame_count
+        expected = self.frame_count
         abort_camera_done = False
         if self._inhibited and self._ni_closed:
             # The scope inhibit line is not wired. Only confirmed task closure
@@ -812,9 +824,9 @@ class PhysicalEncoderSession:
         """Copy owned pixels and retain a bounded checksum before writer handoff."""
         self._require_camera_stop_acknowledged()
         records = self.evidence.setdefault("frame_sha256", [])
-        if len(records) >= min(
-            600, self.spec.sweep.frame_count
-        ) or receipt.camera_sequence != len(records):
+        if len(records) >= min(600, self.frame_count) or receipt.camera_sequence != len(
+            records
+        ):
             raise RuntimeError("Physical copy sequence exceeds its checksum budget")
         if not target.flags.c_contiguous:
             raise ValueError("Physical frame copies require contiguous owned storage")

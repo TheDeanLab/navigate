@@ -149,6 +149,24 @@ class ContinuousSlabPopup:
         scheduling = tabs["Scheduling"]
         self._field(
             scheduling,
+            3,
+            "scan_execution",
+            "Row execution",
+            ("Independent rows", "Native raster"),
+        )
+        self.variables["native_sync_confirmed"] = tk.StringVar(master=frame, value="no")
+        self.inputs["native_sync_confirmed"] = ttk.Checkbutton(
+            scheduling,
+            text="Native raster: I have checked the row-SYNC wiring",
+            variable=self.variables["native_sync_confirmed"],
+            onvalue="yes",
+            offvalue="no",
+        )
+        self.inputs["native_sync_confirmed"].grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=8
+        )
+        self._field(
+            scheduling,
             0,
             "traversal",
             "Fast traversal",
@@ -171,10 +189,12 @@ class ContinuousSlabPopup:
             "Alternate rows reverses fast travel on every other spatial row, starting "
             "with the chosen initial direction at each height. Physical reverse "
             "scanning and simultaneous cameras still require instrument qualification. "
-            "Native "
-            "raster execution is not available from this window.",
+            "Native raster uses one camera acquisition for 2–8 uniformly spaced "
+            "rows (up to 600 frames total). It requires the installed scope-only "
+            "profile, one-direction traversal, and a separate Tiger row-SYNC "
+            "connection to PXIe-6363 P0.0. Check that wiring before enabling it.",
             wraplength=780,
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=16)
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=16)
 
         preview = tabs["Preview"]
         preview.rowconfigure(1, weight=1)

@@ -63,6 +63,10 @@ from navigate.tools.waveform_template_funcs import get_waveform_template_paramet
 from navigate.tools.decorators import log_initialization
 
 if TYPE_CHECKING:
+    from navigate.model.devices.daq.ni_native_raster import (
+        NativeEncoderProgram,
+        NINativeRasterExecutor,
+    )
     from navigate.model.devices.daq.cyclic_program import CyclicProgram
     from navigate.model.devices.daq.encoder_program import EncoderProgram
     from navigate.model.devices.daq.ni_cyclic import NICyclicExecutor
@@ -414,6 +418,21 @@ class NIDAQ(DAQBase):
             raise TypeError("program must be an EncoderProgram")
         return self._create_owned_sweep(
             program, NIEncoderExecutor, driver=driver, mode="encoder"
+        )
+
+    def create_native_encoder_sweep(
+        self, program: "NativeEncoderProgram", *, driver: Any = None
+    ) -> "NINativeRasterExecutor":
+        """Reserve the waveform and hardware row receiver as one shared owner."""
+        from navigate.model.devices.daq.ni_native_raster import (
+            NativeEncoderProgram,
+            NINativeRasterExecutor,
+        )
+
+        if not isinstance(program, NativeEncoderProgram):
+            raise TypeError("Native acquisition requires declared receiver resources")
+        return self._create_owned_sweep(
+            program, NINativeRasterExecutor, driver=driver, mode="encoder"
         )
 
     def create_cyclic_sweep(

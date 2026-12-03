@@ -126,8 +126,9 @@ height transition and during its measured motion. A new run uses its current
 position and requested heights; preserve appropriate absolute Z limits in the
 commissioning calibration as well.
 
-Each sweep finishes, drains, closes its writer, validates counts, and completes
-cleanup before another row or height can begin. Between sweeps the NI outputs
+With :guilabel:`Independent rows`, each sweep finishes, drains, closes its
+writer, validates counts, and completes cleanup before another row or height
+can begin. Between sweeps the NI outputs
 are closed and the camera is stopped. Row/height moves use at most 0.1 mm/s,
 verify motor idle and settling within 0.3 micrometers, and reject measured travel
 outside the commanded segment by more than 0.5 micrometers. Their speed,
@@ -136,7 +137,7 @@ zeroed, including internal encoder readback, then restored after confirmed
 stop. Tiger Z speed restoration allows one installed encoder speed quantum
 (0.00015 mm/s). No settings are saved to controller flash.
 
-Cancel also interrupts positioning between sweeps. A cancellation before NI
+For independent rows, Cancel also interrupts positioning between sweeps. A cancellation before NI
 task creation completes an empty drain without waiting for nonexistent outputs;
 unmeasured counters remain explicitly unknown. Cleanup stops any moving
 owned axis, restores retained settings only after confirmed stop, and prevents
@@ -289,8 +290,8 @@ the latest recovery outcome and device evidence separately from the original
 failed attempt. If that record cannot be saved, ownership remains held and
 Recover hardware can be retried after resolving the storage problem.
 
-Physical resume, multiple views/channels, focus motion, cyclic timing,
-simultaneous cameras and native raster remain blocked for this installed profile.
+Physical resume, multiple views/channels, focus motion, cyclic timing and
+simultaneous cameras remain blocked for this installed profile.
 They require additional backend work and physical acceptance beyond the
 scope-only encoder rows/heights path.
 
@@ -353,14 +354,16 @@ common fast endpoints, speed, frame counts, height, focus, channel and camera
 membership. Raster/serpentine direction must agree with the frozen plan. Changing
 schedule order can make an otherwise compatible series nonconsecutive.
 
-The ASI development API can stage and restore verified same-card multiline
-settings, but its native start method always refuses execution. The separate
-native-raster simulator tests independent line edges, trigger gating, camera
-readout and bounded writer ownership; it does not save image pixels or compose
-the physical ASI, NI and camera adapters. Serial polling and an expected frame
-count cannot substitute for independent line identity. Follow
-:doc:`Native raster qualification <native_raster_qualification>` before building
-or enabling that physical execution path.
+The Scheduling tab now offers an opt-in :guilabel:`Native raster` physical
+backend for the installed scope profile. It acquires 2–8 rows in one camera
+epoch, with independent hardware row boundaries and existing indexed disk
+writers. It requires additional Tiger SYNC wiring and explicit confirmation;
+the default :guilabel:`Independent rows` does not need that connection. Forward
+and reverse scope-only GUI acquisitions with disk writing have passed on the
+installed hardware. Serial polling and an expected frame count cannot
+substitute for independent line identity. Follow
+:doc:`Native raster qualification <native_raster_qualification>` for wiring,
+limits and acceptance requirements.
 
 Use measured calibration for the instrument
 -------------------------------------------

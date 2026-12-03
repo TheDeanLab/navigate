@@ -94,6 +94,32 @@ def test_row_interleaved_channels_are_not_silently_reordered_into_native_runs():
         compile_native_raster(plan, (groups[0], groups[2]))
 
 
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_native_physical_start_requires_receivers_and_keeps_logical_endpoints(
+    tiger, direction
+):
+    fast, slow = axes(tiger)
+    tiger.serial.overrides["1SCANR F?"] = b":A F=501\r\n"
+    logical = program()
+    if direction < 0:
+        logical = replace(
+            logical, fast=replace(logical.fast, start_mm=0.75, stop_mm=0.25)
+        )
+    staged = stage_native_raster(tiger, fast, slow, logical, terminal_margin_mm=0.0005)
+    assert staged.program.stop_mm == pytest.approx(
+        logical.fast.stop_mm + direction * 0.0005
+    )
+    assert staged.program.expected_encoder_pulses == logical.frames_per_line
+    assert staged.raster_program == logical
+    with pytest.raises(ScanError, match="staged only"):
+        staged.start(receivers_ready=False)
+    staged.start(receivers_ready=True)
+    assert tiger.serial.commands.count("1SCAN X=83") == 1
+    staged.stop()
+    staged.restore()
+    assert not tiger._scan_sessions
+
+
 def test_native_compiler_rejects_height_changes_and_duplicate_groups():
     plan = make_slab(multi=True)
     groups = plan_sweep_groups(plan)

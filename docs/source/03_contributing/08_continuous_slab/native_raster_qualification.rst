@@ -187,9 +187,37 @@ initial 13,473.3 µm position. Software travel-window checks cannot make a
 controller-blocked move succeed.
 
 After these tests, on December 3, 2026, the operator reported fixing the Tiger
-limit. Upward height sequences have not yet been retested after that fix;
-the earlier limit readbacks describe the qualification session, not the
-current controller state.
+limit. The upward-height retest below passed; the earlier limit readbacks
+describe the original qualification session, not the current controller state.
+
+Post-fix upward-height retest — December 3, 2026
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Acquisition source ``98ca7b43d`` passed forward and reverse native GUI scans
+in one GUI/model session, each with three rows at two heights and ten frames
+per row. Both runs wrote 60 full-frame images to indexed raw Zarr with
+scope-only illumination, nominal 100 ms timing (actual 101.818182 ms) and
+10 ms requested exposure. No acquisition code changed for this retest.
+
+Fresh initial Tiger Z was 9,713.4 µm. Forward acquisition confirmed heights
+9,713.4 and 9,733.5 µm; reverse confirmed 9,733.5 and 9,753.5 µm. The two
+requested upward steps were 20 µm each, and the total measured excursion was
+40.1 µm, within the 2 mm restriction. The copied test configuration and
+calibration bounded Z to ±100 µm around the fresh initial position.
+
+Encoder, trigger, exposure-active, camera and written counts were exactly ten
+on every row. All 120 reopened images matched their capture hashes; saved
+stream identity, row/height indices, frame ordinals and planned coordinates
+matched the frozen plans. Every batch completed naturally, with no host SCAN
+stop or HALT and no USB image-delivery failure. Sampled X return error and
+outside-segment excursion were zero at the controller's readback resolution.
+This does not qualify arbitrary heights or continuous position accuracy.
+
+The GUI closed cleanly, all axes reported idle, and original joystick mappings
+and motion settings were restored. Z remained at 9,753.5 µm; no additional
+return move or controller flash write was requested. Evidence, raw images,
+audits and final readbacks are retained under
+``/home/mindspan/Downloads/usb4-diagnostics/native-raster-upward-20261203``.
 
 Diagnostics, raw scope captures, source snapshots, GUI status and per-run
 pixel/count audits are stored locally under

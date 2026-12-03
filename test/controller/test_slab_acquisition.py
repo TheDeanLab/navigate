@@ -83,6 +83,23 @@ def test_acquire_reserves_before_rpc_and_copies_settings(bridge):
     parent.acquire_bar_controller.slab_progress.assert_called_once()
 
 
+def test_image_feedback_failure_cannot_interrupt_status_or_release(bridge):
+    value, parent, jobs, ui_calls = bridge
+    parent.slab_image_feedback = MagicMock()
+    parent.slab_image_feedback.start.side_effect = RuntimeError("display unavailable")
+    parent.slab_image_feedback.handle_status.side_effect = RuntimeError("display gone")
+    value.dispatch("slab_acquire", {"request_id": "request"})
+    parent.model.run_command.return_value = status(
+        state="complete", cleanup_safe=True, recovery_required=False
+    )
+    run_job(jobs, ui_calls)
+    assert not value.busy and not parent.acquire_bar_controller.is_acquiring
+    assert (
+        parent.continuous_slab_controller.handle_status.call_args.args[0]["status"]
+        == "complete"
+    )
+
+
 @pytest.mark.parametrize(
     "command",
     [

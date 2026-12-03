@@ -31,6 +31,7 @@ from navigate.model.frame_pipeline import (
     FrameStream,
     OwnedFramePool,
 )
+from navigate.model.slab_preview import SlabPreviewPublisher
 from navigate.model.slab_manifest import SlabProgress, _atomic_json
 from navigate.model.sweep_contract import (
     CoordinatorOptions,
@@ -246,6 +247,7 @@ def run_group_attempt(
     sweep_indices: tuple[int, ...] | None = None,
     total_sweeps: int | None = None,
     native_raster: bool = False,
+    preview_publisher: SlabPreviewPublisher | None = None,
 ) -> tuple[SweepAttemptResult, ...]:
     """Run one simultaneous group; return separate, jointly valid attempt results.
 
@@ -411,6 +413,8 @@ def run_group_attempt(
                 record,
                 lambda target, item=receipt: active_session.copy_frame(item, target),
             )
+            if preview_publisher is not None:
+                preview_publisher.offer(frame, spec)
             try:
                 capture.writer.submit(frame)
             except BaseException:

@@ -123,6 +123,7 @@ class Model:
         autofocus_progress_queue: multiprocessing.Queue = None,
         stage_position_queue: "multiprocessing.Queue | None" = None,
         stack_progress_queue: "multiprocessing.Queue[Any] | None" = None,
+        slab_preview_queue: "multiprocessing.Queue[Any] | None" = None,
     ) -> None:
         """Initialize the Model.
 
@@ -142,6 +143,8 @@ class Model:
             Single-slot queue for idle stage readbacks.
         stack_progress_queue : multiprocessing.Queue
             Single-slot queue for received stack-frame progress.
+        slab_preview_queue : multiprocessing.Queue
+            Disposable single-slot camera thumbnails, separate from saved pixels.
         """
         # Set up logging
         log_setup("logging.yml", queue=log_queue)
@@ -268,6 +271,9 @@ class Model:
         self.autofocus_progress_queue = autofocus_progress_queue
         #: Optional transport for stack animation; no stage reads are requested.
         self.stack_progress_queue = stack_progress_queue
+        self.slab_preview_queue = slab_preview_queue
+        if slab_preview_queue is not None:
+            slab_preview_queue.cancel_join_thread()
         self._stack_progress_token = None
 
         # frame signal id
@@ -1212,6 +1218,7 @@ class Model:
                 active_changed=active_changed,
                 camera_readiness=camera_readiness,
                 physical_backend_factory=physical_backend,
+                preview_queue=getattr(self, "slab_preview_queue", None),
             )
             self._slab_service = service
         if command in ("slab_preview", "slab_acquire", "slab_calibration"):
@@ -3145,6 +3152,7 @@ class ASIModel(Model):
         autofocus_progress_queue: multiprocessing.Queue = None,
         stage_position_queue: "multiprocessing.Queue | None" = None,
         stack_progress_queue: "multiprocessing.Queue[Any] | None" = None,
+        slab_preview_queue: "multiprocessing.Queue[Any] | None" = None,
     ) -> None:
         """Initialize the ASI Model.
 
@@ -3164,6 +3172,8 @@ class ASIModel(Model):
             Single-slot queue for idle stage readbacks.
         stack_progress_queue : multiprocessing.Queue
             Single-slot queue for received stack-frame progress.
+        slab_preview_queue : multiprocessing.Queue
+            Disposable single-slot camera thumbnails, separate from saved pixels.
         """
         super().__init__(
             args,
@@ -3173,6 +3183,7 @@ class ASIModel(Model):
             autofocus_progress_queue,
             stage_position_queue,
             stack_progress_queue,
+            slab_preview_queue,
         )
 
         self.acquisition_modes_feature_setting["z-stack"] = [

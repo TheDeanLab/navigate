@@ -52,8 +52,9 @@ runs on a model worker, so setup/status handling and cancellation do not depend
 on the legacy per-frame image loop. This path saves raw sweeps. Completed sources
 can be processed separately using the offline
 :doc:`reconstruction and calibrated export workflow <continuous_slab_reconstruction>`.
-Live image display and automatic reconstruction during acquisition remain
-separate work.
+The Camera tab shows received raw thumbnails during acquisition. See
+:doc:`gui_image_feedback` for display controls and their relationship to saved
+data. Automatic reconstruction during acquisition remains separate work.
 
 Run the installed scope-only encoder profile
 --------------------------------------------

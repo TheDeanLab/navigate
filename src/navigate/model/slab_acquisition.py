@@ -226,6 +226,7 @@ class SlabAcquisitionService:
     def __init__(
         self,
         *,
+        preview_queue: Any = None,
         emit: Callable[[dict[str, Any]], None] | None = None,
         active_changed: Callable[[bool], None] | None = None,
         quest_readiness: Callable[[int, int], dict[str, Any]] | None = None,
@@ -237,6 +238,8 @@ class SlabAcquisitionService:
             Callable[[dict[str, Any]], SweepBackend] | None
         ) = None,
     ) -> None:
+        self._preview_queue = preview_queue
+        self._preview_publisher = None
         self._emit = emit
         self._active_changed = active_changed
         if quest_readiness is not None and camera_readiness is not None:
@@ -273,6 +276,14 @@ class SlabAcquisitionService:
                 "operation": operation,
                 "status": status,
                 "sequence": self._sequence,
+                "preview_generation": (
+                    self._preview_publisher.generation
+                    if self._preview_publisher
+                    else None
+                ),
+                "preview_error": (
+                    self._preview_publisher.error if self._preview_publisher else None
+                ),
                 **fields,
             }
             self._status = _snapshot(payload)
@@ -551,7 +562,14 @@ class SlabAcquisitionService:
                 raise FileExistsError(
                     "Slab output exists; choose resume or a new directory"
                 )
+            from uuid import uuid4
+            from navigate.model.slab_preview import SlabPreviewPublisher
+
+            self._preview_publisher = SlabPreviewPublisher(
+                self._preview_queue, frozen["request_id"], uuid4().hex
+            )
             backend, coordinator = self._execution(plan, frozen)
+            coordinator.preview_publisher = self._preview_publisher
             self._backend, self._coordinator = backend, coordinator
             try:
                 coordinator.preflight(plan)

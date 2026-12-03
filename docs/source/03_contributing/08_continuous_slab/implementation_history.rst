@@ -35,6 +35,11 @@ Continuous Slab implementation history
   row-SYNC input; see :doc:`native_raster_qualification` for tested geometry,
   recovery behavior, the successful post-fix upward-height retest, and the
   subsequent 2,400-frame repeated native stress matrix in both fast directions.
+  Received camera thumbnails now have a separate, bounded Camera-tab display;
+  see :doc:`gui_image_feedback` for behavior and qualification. This does not
+  provide a reconstructed slab, MIP or tile mosaic during acquisition.
+  A USB image-delivery/SDK-stop hang recurred during that qualification;
+  camera reinitialization has not eliminated this reliability limitation.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample
   heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware: installed ASI Tiger with ``ENC_INT_2``, PXIe-6738/6612 and Hamamatsu

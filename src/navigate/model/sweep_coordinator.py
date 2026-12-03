@@ -30,6 +30,7 @@ from navigate.model.frame_pipeline import (
     FrameStream,
     OwnedFramePool,
 )
+from navigate.model.slab_preview import SlabPreviewPublisher
 from navigate.model.slab_manifest import SlabManifestStore, SlabProgress, _atomic_json
 from navigate.model.sweep_contract import (
     CoordinatorOptions,
@@ -127,6 +128,7 @@ class SweepCoordinator:
         writer_factory: WriterFactory | None = None,
         *,
         allow_physical: bool = False,
+        preview_publisher: SlabPreviewPublisher | None = None,
     ) -> None:
         if options is None:
             options = CoordinatorOptions()
@@ -136,6 +138,7 @@ class SweepCoordinator:
             raise TypeError("Physical execution permission must be boolean")
         if allow_physical and writer_factory is None:
             raise ValueError("Physical execution requires an explicit disk worker")
+        self.preview_publisher = preview_publisher
         self.allow_physical = allow_physical
         self.backend = backend
         self.options = options
@@ -382,6 +385,7 @@ class SweepCoordinator:
                         sweep_indices=indices,
                         total_sweeps=len(plan.sweeps),
                         native_raster=getattr(self.backend, "native_raster", False),
+                        preview_publisher=self.preview_publisher,
                     )
                 try:
                     if len(indices) == 1:
@@ -574,6 +578,8 @@ class SweepCoordinator:
                         item, target
                     ),
                 )
+                if self.preview_publisher is not None:
+                    self.preview_publisher.offer(frame, spec)
                 try:
                     writer.submit(frame)
                 except BaseException:

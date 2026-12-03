@@ -209,6 +209,8 @@ class Controller:
         self.stage_position_queue = mp.Queue(1)
         #: mp.Queue: Latest received stack plane, separate from control events.
         self.stack_progress_queue = mp.Queue(1)
+        #: Disposable thumbnails; never share the control queue or writer buffers.
+        self.slab_preview_queue = mp.Queue(1)
         self._stage_position_valid_after = time.monotonic()
 
         #: Manager: A shared memory manager
@@ -250,6 +252,7 @@ class Controller:
                 autofocus_progress_queue=self.autofocus_progress_queue,
                 stage_position_queue=self.stage_position_queue,
                 stack_progress_queue=self.stack_progress_queue,
+                slab_preview_queue=self.slab_preview_queue,
                 log_queue=log_queue,
             )
         else:
@@ -261,6 +264,7 @@ class Controller:
                 autofocus_progress_queue=self.autofocus_progress_queue,
                 stage_position_queue=self.stage_position_queue,
                 stack_progress_queue=self.stack_progress_queue,
+                slab_preview_queue=self.slab_preview_queue,
                 log_queue=log_queue,
             )
 
@@ -330,6 +334,10 @@ class Controller:
         self.histogram_controller = HistogramController(
             self.view.camera_waveform.camera_tab.histogram, self
         )
+
+        from navigate.controller.slab_preview import SlabImageFeedback
+
+        self.slab_image_feedback = SlabImageFeedback(self)
 
         #: MIPSettingController: MIP Settings Tab Sub-Controller.
         self.mip_setting_controller = MIPViewController(
@@ -785,6 +793,8 @@ class Controller:
         None
         """
         self._event_pump_running = False
+        if feedback := getattr(self, "slab_image_feedback", None):
+            feedback.shutdown()
         self._drain_main_thread_dispatch_queue()
         if self._event_pump_after_id:
             try:
@@ -805,6 +815,8 @@ class Controller:
         -------
         None
         """
+        if feedback := getattr(self, "slab_image_feedback", None):
+            feedback.close()
         self.camera_view_controller.image_count = 0
         self.mip_setting_controller.image_count = 0
         self.acquire_bar_controller.progress_bar(
@@ -2457,6 +2469,11 @@ class Controller:
                     print(f"*** unhandled event: {event}, {value}")
 
         self._update_stack_progress()
+        if feedback := getattr(self, "slab_image_feedback", None):
+            try:
+                feedback.pump()
+            except Exception:
+                logger.exception("Ignoring failed optional slab image update")
 
         # Control events take precedence over optional telemetry. In particular,
         # a Stop Stages readback invalidates older queued monitor snapshots.

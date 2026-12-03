@@ -6,7 +6,10 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class SlabCommandBridge:
@@ -79,6 +82,7 @@ class SlabCommandBridge:
                 self.recovery_required = False
                 try:
                     self._set_controls(True)
+                    self._image_feedback("start", token)
                 except Exception:
                     # No RPC has been queued; a UI error cannot retain ownership.
                     self.busy = False
@@ -111,6 +115,10 @@ class SlabCommandBridge:
             if command == "slab_acquire":
                 self.busy = False
                 self._set_controls(False)
+                self._image_feedback(
+                    "handle_status",
+                    {"request_id": token, "status": "failed", "cleanup_safe": True},
+                )
             raise
 
     def _rpc_failed(self, command: str, token: str | None, error: str) -> None:
@@ -219,9 +227,18 @@ class SlabCommandBridge:
             )
 
     def _forward(self, payload: dict[str, Any]) -> None:
+        self._image_feedback("handle_status", payload)
         popup = getattr(self.parent, "continuous_slab_controller", None)
         if popup is not None:
             popup.handle_status(payload)
+
+    def _image_feedback(self, method: str, value: Any) -> None:
+        """Optional image observers cannot disrupt acquisition/recovery status."""
+        if feedback := getattr(self.parent, "slab_image_feedback", None):
+            try:
+                getattr(feedback, method)(value)
+            except Exception:
+                logger.exception("Optional slab image feedback failed")
 
     def block_legacy(self, command: str) -> bool:
         """Intercept competing actions, and map stop/exit to slab cancellation."""

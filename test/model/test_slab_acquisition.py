@@ -1,3 +1,5 @@
+from test.model.slab_instrument_helpers import configured_service
+
 """Worker/UI boundary, frozen planning, cancellation, and persistent slab jobs."""
 
 import copy
@@ -528,7 +530,7 @@ def test_physical_service_uses_backend_and_reports_actual_cadence(tmp_path):
         seen.append(settings)
         return Backend()
 
-    service = SlabAcquisitionService(physical_backend_factory=factory)
+    service = configured_service(factory)
     value = settings_for(tmp_path)
     value.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
     value["request"]["frame_rate_hz"] = 10.0
@@ -602,7 +604,10 @@ def test_direct_stage_stop_requests_coordinated_slab_cancel():
 
 @pytest.mark.parametrize(
     "field,value,match",
-    [("frame_rate_hz", 20.0, "100 ms"), ("exposure_time_ms", 1.0, "10 ms exposure")],
+    [
+        ("frame_rate_hz", 20.0, "operating point"),
+        ("exposure_time_ms", 1.0, "operating point"),
+    ],
 )
 def test_installed_profile_rejects_unsupported_timing_before_backend(
     tmp_path, field, value, match
@@ -610,7 +615,7 @@ def test_installed_profile_rejects_unsupported_timing_before_backend(
     from unittest.mock import Mock
 
     factory = Mock()
-    service = SlabAcquisitionService(physical_backend_factory=factory)
+    service = configured_service(factory)
     request = settings_for(tmp_path)
     request.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
     request["request"]["frame_rate_hz"] = 10.0
@@ -696,7 +701,7 @@ def test_start_rechecks_preflight_and_preserves_new_backend_on_failure(
     initial, changed = Backend(), Backend()
     changed.fail = True
     backends = iter((initial, changed))
-    service = SlabAcquisitionService(physical_backend_factory=lambda _: next(backends))
+    service = configured_service(lambda _: next(backends))
     value = settings_for(tmp_path)
     value.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
     value["request"]["frame_rate_hz"] = 10.0
@@ -724,6 +729,15 @@ def test_failed_coordinator_reservation_does_not_write_other_run_evidence(tmp_pa
     service = SlabAcquisitionService()
     settings = settings_for(tmp_path)
     settings.update(backend="physical", acquisition_id="not-owned", resume=False)
+    from test.model.slab_instrument_helpers import instrument
+
+    settings.update(
+        instrument=instrument().to_dict(),
+        instrument_microscope="test",
+        instrument_bindings={},
+        instrument_fingerprint=instrument().fingerprint,
+        operating_point=instrument().operating_point(10, 10),
+    )
     output = tmp_path / "slab"
     output.mkdir()
     evidence = output / "hardware-evidence.json"

@@ -1,6 +1,12 @@
 Continuous Slab: software commissioning
 =======================================
 
+Physical acquisition now requires a microscope-specific instrument profile. See
+:doc:`instrument_configuration` for setup, device interfaces and the explicit
+commissioning example. Historical launch examples below must include that
+profile; there is no implicit bench-wiring fallback.
+
+
 The separate Continuous Slab mode in **navigate** previews calibrated fast
 sweeps, slow-axis rows, and physical sample heights. It provides deterministic
 simulation and a restricted physical encoder profile for the installed

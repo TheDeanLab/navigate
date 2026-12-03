@@ -178,6 +178,7 @@ class NIEncoderExecutor:
         self._system: Any = None
         self._identities: dict[str, NIEncoderDevice] = {}
         self._counter_channels: dict[str, Any] = {}
+        self._expected_devices: dict[str, tuple[str, int]] | None = None
 
     @property
     def state(self) -> str:
@@ -390,12 +391,44 @@ class NIEncoderExecutor:
             raise NIEncoderError("Static inhibit write was incomplete")
         self._inhibited = inhibited
 
+    def expect_devices(self, identities: dict[str, tuple[str, int]]) -> None:
+        """Bind observed identities before setup, including failed-setup cleanup."""
+        with self._lock:
+            self._require("new")
+            self._expected_devices = {
+                canonical_resource(name): tuple(identity)
+                for name, identity in identities.items()
+            }
+
+    def validate_hardware(self) -> dict[str, tuple[str, int]]:
+        """Read capabilities and identities without tasks, output writes or motion."""
+        with self._lock:
+            self._require("new")
+            self._discover()
+            return {
+                name: (d.product_type, d.serial_number)
+                for name, d in self._identities.items()
+            }
+
+    def _verify_expected_devices(self) -> None:
+        if self._expected_devices is None:
+            return
+        for name, observed in self._identities.items():
+            if self._expected_devices.get(name) != (
+                observed.product_type,
+                observed.serial_number,
+            ):
+                raise NIEncoderError(
+                    "NI device identity changed after instrument resolution"
+                )
+
     def prepare(self) -> None:
         """Discover, inhibit, preload, commit, and verify without starting a sweep."""
         with self._lock:
             self._require("new")
             try:
                 self._discover()
+                self._verify_expected_devices()
                 self._set_inhibit(True)
                 constants = self.driver.constants
                 ao = self._new_task("ao")

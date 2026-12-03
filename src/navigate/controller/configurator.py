@@ -31,6 +31,8 @@
 
 # Standard Library Imports
 import re
+import os
+import tempfile
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -114,6 +116,7 @@ class Configurator:
         except Exception:
             logger.exception("Failed to apply GUI theme in configurator.")
         self.view = ConfigurationAssistantWindow(root)
+        self.slab_profiles: dict[str, dict] = {}
         self.microscope_id = 1
         self.microscope_buttons: dict[str, ttk.Radiobutton] = {}
         self.selected_microscope = tk.StringVar(master=root)
@@ -137,6 +140,12 @@ class Configurator:
         self.microscope_menu = tk.Menu(root, tearoff=False)
         self.microscope_menu.add_command(label="Rename", command=self.rename_microscope)
         self.microscope_menu.add_command(label="Delete", command=self.delete_microscope)
+        self.slab_button = ttk.Button(
+            self.view.devices_frame,
+            text="Slab setup…",
+            command=self.edit_slab_instrument,
+        )
+        self.slab_button.grid(row=2, column=1, columnspan=2, sticky="e", padx=6)
         self._bind_events()
         self.add_microscope("Microscope-0")
 
@@ -193,6 +202,7 @@ class Configurator:
         self.device_data.clear()
         self.device_settings.clear()
         self.microscope_devices.clear()
+        self.slab_profiles.clear()
         self.value_variables.clear()
         self.collection_rows.clear()
         self.stage_axis_setting_names.clear()
@@ -226,7 +236,13 @@ class Configurator:
                 raise yaml.YAMLError(
                     "The configuration must contain a microscopes mapping."
                 )
-        except (OSError, yaml.YAMLError) as error:
+            # Validate new profiles before replacing any unsaved editor state.
+            from navigate.config.slab_instrument import SlabInstrument
+
+            for microscope in microscopes.values():
+                if isinstance(microscope, dict) and "continuous_slab" in microscope:
+                    SlabInstrument.from_dict(microscope["continuous_slab"])
+        except (OSError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
             messagebox.showerror(
                 "Load Configuration",
                 f"Could not load configuration:\n{error}",
@@ -261,6 +277,7 @@ class Configurator:
         self.device_data.clear()
         self.device_settings.clear()
         self.microscope_devices.clear()
+        self.slab_profiles.clear()
         self.value_variables.clear()
         self.collection_rows.clear()
         self.stage_axis_setting_names.clear()
@@ -275,7 +292,15 @@ class Configurator:
         self, microscope_name: str, configuration: dict
     ) -> None:
         """Add every recognizable device from one microscope configuration."""
+        if "continuous_slab" in configuration:
+            from navigate.config.slab_instrument import SlabInstrument
+
+            self.slab_profiles[microscope_name] = SlabInstrument.from_dict(
+                configuration["continuous_slab"]
+            ).to_dict()
         for category, category_config in configuration.items():
+            if category == "continuous_slab":
+                continue
             if category == "stage" and isinstance(category_config, dict):
                 for hardware in category_config.get("hardware", []):
                     if isinstance(hardware, dict):
@@ -594,6 +619,8 @@ class Configurator:
             self.microscope_devices[new_name] = self.microscope_devices.pop(
                 old_name, []
             )
+            if old_name in self.slab_profiles:
+                self.slab_profiles[new_name] = self.slab_profiles.pop(old_name)
             if self.displayed_microscope_name == old_name:
                 self.displayed_microscope_name = new_name
             if self.selected_microscope.get() == old_name:
@@ -608,6 +635,7 @@ class Configurator:
             return
         self.microscope_buttons.pop(name).destroy()
         self.microscope_devices.pop(name, None)
+        self.slab_profiles.pop(name, None)
         if self.selected_microscope.get() == name:
             self.selected_microscope.set(next(iter(self.microscope_buttons), ""))
             self.displayed_microscope_name = None
@@ -981,6 +1009,21 @@ class Configurator:
                 device["type"] = selected_type
         return device
 
+    def edit_slab_instrument(self) -> None:
+        """Edit stable acquisition bindings for the selected microscope offline."""
+        from navigate.controller.sub_controllers.slab_instrument import (
+            SlabInstrumentEditor,
+        )
+
+        name = self.selected_microscope.get()
+        if name not in self.microscope_buttons:
+            return
+
+        def save(profile: dict) -> None:
+            self.slab_profiles[name] = profile
+
+        SlabInstrumentEditor(self.root, self.slab_profiles.get(name), save)
+
     def build_configuration(self) -> dict:
         """Build a configuration.yaml-compatible dictionary from added devices."""
         self.store_visible_microscope_devices()
@@ -993,6 +1036,12 @@ class Configurator:
                     category, manufacturer, model, settings
                 )
                 self.add_device_to_microscope(microscope, category, device)
+            if microscope_name in self.slab_profiles:
+                from navigate.config.slab_instrument import SlabInstrument
+
+                microscope["continuous_slab"] = SlabInstrument.from_dict(
+                    self.slab_profiles[microscope_name]
+                ).to_dict()
             microscopes[microscope_name] = microscope
         return {"microscopes": microscopes}
 
@@ -1099,16 +1148,31 @@ class Configurator:
         filename = filedialog.asksaveasfilename(**dialog_options)
         if not filename:
             return
+        temporary = None
         try:
-            with open(filename, "w", encoding="utf-8") as configuration_file:
-                yaml.dump(
-                    self.build_configuration(),
-                    configuration_file,
-                    Dumper=ConfiguratorYamlDumper,
-                    sort_keys=False,
-                    default_flow_style=False,
-                )
-        except (OSError, yaml.YAMLError) as error:
+            # Validate and serialize before opening any output; replace atomically.
+            content = yaml.dump(
+                self.build_configuration(),
+                Dumper=ConfiguratorYamlDumper,
+                sort_keys=False,
+                default_flow_style=False,
+            )
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=Path(filename).parent,
+                prefix=".navigate-config-",
+                delete=False,
+            ) as stream:
+                temporary = Path(stream.name)
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, filename)
+            temporary = None
+        except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
             messagebox.showerror(
                 "Save Configuration",
                 f"Could not save configuration:\n{error}",

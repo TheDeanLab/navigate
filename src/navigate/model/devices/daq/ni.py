@@ -388,6 +388,49 @@ class NIDAQ(DAQBase):
                         f"{owner}: {resource.strip()}. Device handoff is not qualified."
                     )
 
+    def preflight_slab_program(self, program: "EncoderProgram") -> dict:
+        """Check resource conflicts and device capabilities without claiming tasks."""
+        from navigate.model.devices.daq.ni_encoder import NIEncoderExecutor
+        from navigate.model.devices.daq.ni_native_raster import (
+            NativeEncoderProgram,
+            NINativeRasterExecutor,
+        )
+
+        with _static_ownership_lock:
+            if (
+                _encoder_reservations
+                or _legacy_global_calls
+                or _legacy_release_uncertain
+            ):
+                raise RuntimeError("NI resources are active or require recovery")
+            for daq in (*tuple(_daq_instances), self):
+                daq._track_legacy_tasks()
+                if (
+                    daq._legacy_uncertain
+                    or daq._legacy_task_refs
+                    or daq.is_updating_analog_task
+                ):
+                    raise RuntimeError("Legacy NI task release has not been confirmed")
+                daq._check_sweep_resources(program)
+            kind = (
+                NINativeRasterExecutor
+                if isinstance(program, NativeEncoderProgram)
+                else NIEncoderExecutor
+            )
+            return kind(program).validate_hardware()
+
+    def get_slab_device_inventory(self) -> list[dict[str, Any]]:
+        """Read NI identities without creating tasks or resetting devices."""
+        return [
+            {
+                "name": d.name,
+                "product_type": d.product_type,
+                "serial_number": d.serial_num,
+                "is_simulated": d.is_simulated,
+            }
+            for d in System.local().devices
+        ]
+
     def create_encoder_sweep(
         self, program: "EncoderProgram", *, driver: Any = None
     ) -> "NIEncoderExecutor":

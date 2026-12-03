@@ -34,7 +34,7 @@ class ContinuousSlabPopup:
 
         ttk.Label(
             frame,
-            text="Simulation or installed encoder profile: nominal 100 ms, "
+            text="Simulation or configured encoder acquisition: "
             "scope-only output. Physical acquisition requires verified readiness.",
             wraplength=850,
         ).grid(row=0, column=0, sticky="w", padx=12, pady=8)
@@ -190,8 +190,8 @@ class ContinuousSlabPopup:
             "with the chosen initial direction at each height. Physical reverse "
             "scanning and simultaneous cameras still require instrument qualification. "
             "Native raster uses one camera acquisition for 2–8 uniformly spaced "
-            "rows (up to 600 frames total). It requires the installed scope-only "
-            "profile, one-direction traversal, and a separate Tiger row-SYNC "
+            "rows (up to 600 frames total). It requires a configured scope-only "
+            "profile, one-direction traversal, and a separate stage row-SYNC "
             "connection to PXIe-6363 P0.0. Check that wiring before enabling it.",
             wraplength=780,
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=16)

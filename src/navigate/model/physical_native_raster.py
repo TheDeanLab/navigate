@@ -1,9 +1,9 @@
 # Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
 # All rights reserved. See LICENSE.md for license terms.
 
-"""Installed scope-only native batches with hardware row identity and disk writers.
+"""Configured scope-only native batches with hardware row identity and disk writers.
 
-One camera epoch and one Tiger start serve a bounded group of rows. Each row
+One camera epoch and one stage start serve a bounded group of rows. Each row
 retains the existing indexed writer schema. A failed batch invalidates every
 member, including provisional rows written before the failure was discovered.
 """
@@ -18,17 +18,13 @@ from typing import Any
 import numpy as np
 
 from navigate.model.devices.APIs.asi.native_raster import (
-    compile_native_raster,
     native_execution_groups,
-    stage_native_raster,
 )
-from navigate.model.devices.APIs.asi.scan_protocol import number_assignment
 from navigate.model.devices.daq.ni_native_raster import NativeEncoderProgram
 from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 from navigate.model.physical_sweep import (
     PhysicalEncoderBackend,
     PhysicalEncoderSession,
-    scope_encoder_program,
 )
 from navigate.model.sweep_contract import (
     CoordinatorOptions,
@@ -96,26 +92,21 @@ class PhysicalNativeRasterBackend(PhysicalEncoderBackend):
     def preflight(self, plan: SlabPlan) -> None:
         if self.line_sync_confirmed is not True:
             raise ValueError(
-                "Native raster requires checked Tiger row-SYNC wiring to PXIe-6363 P0.0"
+                "Native raster requires checked row-SYNC wiring from the instrument profile"
             )
-        self.execution_groups(plan)
+        groups = self.execution_groups(plan)
+        limits = self.config["motion"]
+        if any(
+            len(g) > limits["max_native_rows"]
+            or sum(plan.sweeps[i].frame_count for i in g) > limits["max_frames"]
+            for g in groups
+        ):
+            raise ValueError("Native batch exceeds configured row/frame limits")
         if plan.request.overscan_um or plan.request.padding_frames:
             raise ValueError(
                 "Native scope commissioning does not accept overscan or padded frames"
             )
         super().preflight(plan)
-        caps = [
-            self.tiger.discover_scan_capabilities(
-                a, encoder_output="ENC_INT_2", encoder_axis="X"
-            )
-            for a in "XY"
-        ]
-        if caps[0].card_address != caps[1].card_address or any(
-            c.axis_type != "x" for c in caps
-        ):
-            raise ValueError("Native rows require same-card Tiger X/Y motor axes")
-        if not callable(getattr(self.daq, "create_native_encoder_sweep", None)):
-            raise ValueError("Shared NI native receiver factory is unavailable")
 
     def create_group_session(
         self, specs: tuple[SweepSpec, ...], ring_capacity: int
@@ -125,7 +116,7 @@ class PhysicalNativeRasterBackend(PhysicalEncoderBackend):
                 "Native batch requires preflight and released prior ownership"
             )
         if not 2 <= ring_capacity <= 32 or any(
-            s.stream.camera_id != "000473" for s in specs
+            s.stream.camera_id != self.config["camera"]["serial_number"] for s in specs
         ):
             raise ValueError("Invalid native camera ring or stream identity")
         indices = tuple(self.plan.sweeps.index(s.sweep) for s in specs)
@@ -139,23 +130,17 @@ class PhysicalNativeRasterBackend(PhysicalEncoderBackend):
         result = super().confirmed_context()
         groups = self.execution_groups(self.plan) if self.plan else ()
         if groups:
-            result["ni_program"] = NativeEncoderProgram.from_dict(
-                scope_encoder_program(
-                    sum(self.plan.sweeps[i].frame_count for i in groups[0])
-                ).to_dict()
+            result["ni_program"] = self.program(
+                sum(self.plan.sweeps[i].frame_count for i in groups[0])
             ).to_dict()
+        route = self.program(2).receiver
         result.update(
-            profile="quest-tiger-ni-native-scope-v1",
             native_raster=True,
             native_raster_groups=[list(g) for g in groups],
-            native_sync_input="PXI1Slot2/port0/line0",
-            native_boundary_clock="PXI_Trig0",
-            native_timestamp_hz=100000,
+            native_sync_input=route.sync_input,
+            native_boundary_clock=route.sample_clock,
+            native_timestamp_hz=route.timestamp_hz,
             native_batch_policy="all row outcomes commit together; no physical resume",
-            end_position_policy=(
-                "X returns to batch entry after success; native firmware returns "
-                "Y to the first row; Z stays at the batch height"
-            ),
         )
         return result
 
@@ -189,100 +174,11 @@ class PhysicalNativeRasterSession(PhysicalEncoderSession):
         return sum(s.sweep.frame_count for s in self.specs)
 
     def _create_ni(self) -> Any:
-        program = NativeEncoderProgram.from_dict(
-            scope_encoder_program(self.frame_count).to_dict()
-        )
+        program = self.backend.program(self.frame_count)
         ni = self.backend.daq.create_native_encoder_sweep(program)
         ni.configure_rows(len(self.specs), self.specs[0].sweep.frame_count)
         self.evidence["ni_program"] = program.to_dict()
         return ni
-
-    def _prepare_scan(self) -> None:
-        plan = self.backend.plan
-        groups = tuple((plan.sweeps.index(s.sweep),) for s in self.specs)
-        program = compile_native_raster(plan, groups)
-        program = replace(
-            program,
-            fast=replace(
-                program.fast,
-                acceleration_ms=22,
-                settling_ms=0,
-                extra_margin_mm=0.05,
-                travel_limits_mm=tuple(
-                    v / 1000
-                    for v in self.backend._limits(plan, plan.calibration.roles.fast)
-                ),
-            ),
-            slow_travel_limits_mm=tuple(
-                v / 1000
-                for v in self.backend._limits(plan, plan.calibration.roles.slow)
-            ),
-        )
-        fast = self.tiger.discover_scan_capabilities(
-            "X", encoder_output="ENC_INT_2", encoder_axis="X"
-        )
-        slow = self.tiger.discover_scan_capabilities(
-            "Y", encoder_output="ENC_INT_2", encoder_axis="X"
-        )
-        resolution = slow.encoder_counts_per_mm
-        if resolution is None or not math.isfinite(resolution) or resolution <= 0:
-            raise RuntimeError("Native slow-axis encoder resolution is unavailable")
-        requested_slow = program.slow_positions_mm
-        # SCANV endpoints are stored on the slow-axis encoder grid. Round the
-        # two endpoint commands explicitly, then interpolate the uniform row
-        # series the firmware receives. Preserve planned coordinates separately.
-        first, last = (
-            round(value * resolution) / resolution
-            for value in (requested_slow[0], requested_slow[-1])
-        )
-        commanded_slow = tuple(
-            first + (last - first) * i / (len(requested_slow) - 1)
-            for i in range(len(requested_slow))
-        )
-        program = replace(program, slow_positions_mm=commanded_slow)
-        self.evidence["slow_axis_command_quantization"] = {
-            "encoder_counts_per_mm": resolution,
-            "requested_positions_um": [v * 1000 for v in requested_slow],
-            "commanded_positions_um": [v * 1000 for v in commanded_slow],
-            "max_error_um": max(
-                abs(a - b) * 1000 for a, b in zip(requested_slow, commanded_slow)
-            ),
-        }
-        self.saved_t = number_assignment(self.tiger._scan_exchange("1SCANV T?"), "T")
-        # Snapshot zero in the prepared scan, as in the independent-row path.
-        # The outer session restores the original value with the verified Tiger
-        # decimal-rounding workaround after all motion settings are restored.
-        self.tiger._scan_ack("1SCANV T=0")
-        if abs(self.origin_um - self.spec.sweep.fast_start_um) > 0.3:
-            self._move_position(self.spec.sweep.fast_start_um, start=self.origin_um)
-        saved = {
-            k: number_assignment(self.tiger._scan_exchange(f"{k} Y?"), "Y")
-            for k in ("S", "BACKLASH", "OS")
-        }
-        if not all(math.isfinite(v) for v in saved.values()) or saved["S"] <= 0:
-            raise RuntimeError("Invalid native slow-axis settings snapshot")
-        self._transition_saved["Y"] = saved
-        for key, value in (("S", 0.1), ("BACKLASH", 0), ("OS", 0)):
-            self.tiger._scan_ack(f"{key} Y={value:.6f}")
-            if (
-                abs(
-                    number_assignment(self.tiger._scan_exchange(f"{key} Y?"), "Y")
-                    - value
-                )
-                > 1e-8
-            ):
-                raise RuntimeError("Native slow-axis setting readback mismatch")
-        try:
-            self.scan = stage_native_raster(
-                self.tiger, fast, slow, program, terminal_margin_mm=0.0007
-            )
-        except BaseException:
-            candidate = getattr(self.tiger, "_scan_sessions", {}).get("1")
-            if candidate is not None:
-                self.scan = candidate
-            raise
-        self.evidence["native_program"] = program.to_dict()
-        self.evidence["physical_fast_program"] = asdict(self.scan.program)
 
     def arm_camera(self, stream: FrameStream | None = None) -> None:
         if stream not in {s.stream for s in self.specs}:
@@ -311,7 +207,7 @@ class PhysicalNativeRasterSession(PhysicalEncoderSession):
         self.ni.enable_outputs()
         self._started = True
         self._stage_stopped = False
-        self.scan.start(receivers_ready=True)
+        self.motion.start()
         self.evidence["native_start_sent"] = True
 
     def collect_status(self, stream: FrameStream, max_frames: int) -> SweepObservation:
@@ -334,24 +230,6 @@ class PhysicalNativeRasterSession(PhysicalEncoderSession):
                 )
                 self._queues[line].append(mapped)
                 self._raw_receipts[mapped] = receipt
-            if self._started:
-                z = self.tiger.get_axis_position_um("Z")
-                if (
-                    not math.isfinite(z)
-                    or not self.backend.height_window_um[0]
-                    <= z
-                    <= self.backend.height_window_um[1]
-                ):
-                    raise RuntimeError(
-                        "Tiger Z exceeded the native batch height window"
-                    )
-                y = self.tiger.get_axis_position_um("Y")
-                targets = [s.sweep.slow_um for s in self.specs]
-                if (
-                    not math.isfinite(y)
-                    or not min(targets) - 50 <= y <= max(targets) + 50
-                ):
-                    raise RuntimeError("Tiger Y exceeded the native slow-axis envelope")
         observation = self._global_observation
         assert observation is not None
         receipts = []
@@ -400,14 +278,6 @@ class PhysicalNativeRasterSession(PhysicalEncoderSession):
     def copy_frame(self, receipt: FrameReceipt, target: np.ndarray) -> None:
         raw = self._raw_receipts.pop(receipt)
         super().copy_frame(raw, target)
-
-    def finalize_position(self, *, success: bool) -> None:
-        """Record actual stopped positions after the guarded native batch return."""
-        super().finalize_position(success=success)
-        if self._stage_stopped:
-            self.evidence["final_positions_um"] = {
-                axis: self.tiger.get_axis_position_um(axis) for axis in "XYZ"
-            }
 
     def stop_camera(
         self, stream: FrameStream | None = None, *, retry_failed: bool = False

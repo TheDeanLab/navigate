@@ -1,0 +1,346 @@
+"""Instrument configuration and adapter boundaries, without physical devices."""
+
+from copy import deepcopy
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+import json
+import numpy as np
+import pytest
+
+from navigate.config.slab_instrument import SlabInstrument
+from navigate.model.slab_acquisition import SlabAcquisitionService
+from navigate.model.physical_sweep import PhysicalEncoderBackend
+from navigate.model.slab_device_interfaces import (
+    SlabStageAdapter,
+    SlabMotionSession,
+    SlabCameraAdapter,
+    SlabCameraCapture,
+    register_slab_adapter,
+)
+from navigate.model.frame_pipeline import FrameBatch, FrameStream
+from navigate.model.sweep_contract import SweepSpec
+from navigate.model.devices.daq.ni_encoder import (
+    NIEncoderStatus,
+    NIEncoderDevice,
+    NIEncoderExecutor,
+    NIEncoderError,
+)
+from test.model.slab_instrument_helpers import (
+    instrument,
+    inventory,
+    instrument_configuration,
+    configured_service,
+)
+from test.model.test_slab_acquisition import settings_for
+from navigate.model.synthetic_sweep import SyntheticSweepBackend
+from test.model.test_synthetic_slab_acquisition import make_slab
+
+
+def test_profile_snapshot_is_immutable_and_serialization_is_stable():
+    source = instrument().to_dict()
+    value = SlabInstrument.from_dict(source)
+    source["camera"]["serial_number"] = "changed"
+    returned = value.to_dict()
+    returned["stage"]["axes"]["fast"] = "another-axis"
+    assert value.fingerprint == instrument().fingerprint
+    assert SlabInstrument.from_dict(json.loads(value.configuration_json)) == value
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        (("schema_version",), 2),
+        (("schema_version",), True),
+        (("illumination_mode",), "laser"),
+        (("stage", "axes", "slow"), "z"),
+        (("stage", "encoder_counts_per_mm"), 0),
+        (("motion", "max_height_span_um"), 2001),
+        (("motion", "max_frames"), True),
+        (("camera", "serial_number"), ""),
+        (("camera", "shape"), [2304, -1]),
+        (("camera", "dtype"), "uint8"),
+        (("daq", "devices", "counter", "serial_number"), 45541015),
+        (("daq", "devices", "counter", "name"), "PXI1Slot4"),
+        (("native", "sample_clock"), "counter/PXI_Trig1"),
+        (("native", "timestamp_hz"), 1000),
+        (
+            ("native", "latched_counters"),
+            ["counter/ctr0", "counter/ctr4", "counter/ctr5", "counter/ctr6"],
+        ),
+        (("native", "sync_input"), "unknown/port0/line0"),
+    ],
+)
+def test_invalid_profile_fails_without_device_access(path, value):
+    data = instrument().to_dict()
+    target = data
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    with pytest.raises((ValueError, TypeError, KeyError)):
+        SlabInstrument.from_dict(data)
+
+
+def test_native_input_cannot_share_waveform_port_even_on_different_line():
+    data = instrument().to_dict()
+    data["native"].update(
+        sync_input="waveform/port0/line7", export_terminal="waveform/PXI_Trig0"
+    )
+    with pytest.raises(ValueError, match="conflicts"):
+        SlabInstrument.from_dict(data)
+
+
+def test_renamed_ni_devices_resolve_by_identity_and_all_routes_follow():
+    devices = inventory()[::-1]
+    for i, device in enumerate(devices):
+        device["name"] = f"Renamed{i}"
+    resolved = instrument().resolved(devices)
+    p = resolved.program(20, native=True)
+    assert p.device == "Renamed0"
+    assert p.encoder_terminal == "/Renamed0/PFI0"
+    assert p.receiver.sync_input == "Renamed1/port0/line0"
+    assert p.receiver.sample_clock == "Renamed2/PXI_Trig0"
+    assert p.receiver.latched_counters == tuple(f"Renamed2/ctr{i}" for i in range(3, 7))
+    assert all("pxi1slot" not in resource for resource in p.resources)
+    assert resolved.fingerprint != instrument().fingerprint
+
+
+@pytest.mark.parametrize(
+    "change", ["missing", "duplicate", "simulated", "model", "serial"]
+)
+def test_unconfirmed_ni_identity_is_rejected(change):
+    devices = inventory()
+    if change == "missing":
+        devices.pop()
+    elif change == "duplicate":
+        devices.append(deepcopy(devices[0]))
+    elif change == "simulated":
+        devices[0]["is_simulated"] = True
+    elif change == "model":
+        devices[0]["product_type"] = "different"
+    else:
+        devices[0]["serial_number"] += 1
+    with pytest.raises(ValueError, match="identity"):
+        instrument().resolved(devices)
+
+
+def test_operating_point_reports_quantized_cadence_and_rejects_unqualified_rate():
+    p = instrument().operating_point(10, 10)
+    assert p["spacing_um"] / p["speed_um_s"] * 1000 == pytest.approx(101.8181818)
+    with pytest.raises(ValueError, match="operating point"):
+        instrument().operating_point(20, 10)
+
+
+@pytest.mark.parametrize("change", ["profile", "microscope", "stage_binding"])
+def test_configuration_change_invalidates_preview_before_new_backend(tmp_path, change):
+    seen = []
+
+    def factory(settings):
+        seen.append(settings)
+        backend = SyntheticSweepBackend()
+        backend.confirmed_context = lambda: {"simulation": False}
+        return backend
+
+    service = configured_service(factory)
+    current = instrument_configuration()
+    current["bindings"] = {"stage": {"axes_mapping": ["X", "Y", "Z"]}}
+    service._instrument_configuration = lambda: current
+    settings = settings_for(tmp_path)
+    settings.update(backend="physical", scope_only=True, exposure_time_ms=10)
+    settings["request"]["frame_rate_hz"] = 10
+    frozen = service.preview(settings)["preview"]["normalized_settings"]
+    if change == "profile":
+        current["profile"]["profile_id"] = "changed"
+    elif change == "microscope":
+        current["microscope"] = "another"
+    else:
+        current["bindings"]["stage"]["axes_mapping"][0] = "W"
+    with pytest.raises(ValueError, match="changed"):
+        service.start(frozen)
+    assert len(seen) == 1 and not service.busy
+    assert not (tmp_path / "slab").exists()
+
+
+def test_missing_profile_never_uses_commissioning_example(tmp_path):
+    factory = MagicMock()
+    service = SlabAcquisitionService(physical_backend_factory=factory)
+    settings = settings_for(tmp_path)
+    settings.update(backend="physical", scope_only=True, exposure_time_ms=10)
+    with pytest.raises(ValueError, match="Configure"):
+        service.preview(settings)
+    factory.assert_not_called()
+
+
+def test_changed_device_is_detected_before_first_output_write(monkeypatch):
+    program = instrument().program(2)
+    executor = NIEncoderExecutor(program)
+    executor.expect_devices({"PXI1Slot4": ("PXIe-6738", 45541015)})
+    executor._identities = {"pxi1slot4": NIEncoderDevice("PXI1Slot4", "PXIe-6738", 1)}
+    monkeypatch.setattr(executor, "_discover", lambda: None)
+    inhibit = MagicMock()
+    monkeypatch.setattr(executor, "_set_inhibit", inhibit)
+    with pytest.raises(NIEncoderError, match="identity"):
+        executor.prepare()
+    inhibit.assert_not_called()
+    assert not executor._tasks
+
+
+def test_non_asi_stage_and_non_dcam_camera_use_only_defined_interfaces(monkeypatch):
+    """Alternative adapters need no Tiger handle, axis letters or DCAM methods."""
+    calls = []
+
+    class Motion(SlabMotionSession):
+        def set_cancel_check(self, check):
+            self.check = check
+
+        def prepare(self):
+            calls.append("motion.prepare")
+
+        def verify_ready(self):
+            calls.append("motion.ready")
+
+        def start(self):
+            calls.append("motion.start")
+
+        def poll_idle(self):
+            return True
+
+        def wait_until_stopped(self):
+            calls.append("motion.stationary")
+
+        def stop(self, *, natural):
+            calls.append(("motion.stop", natural))
+
+        def restore(self):
+            calls.append("motion.restore")
+
+        def finalize_position(self, *, success):
+            calls.append(("motion.return", success))
+
+        def release(self):
+            calls.append("motion.release")
+
+    class Stage(SlabStageAdapter):
+        def __init__(self, **kwargs):
+            self.connection = kwargs["stage"]
+
+        def preflight(self, plan, *, native):
+            assert not native
+            calls.append("stage.preflight")
+
+        def create_session(self, specs, evidence):
+            return Motion()
+
+        def confirmed_context(self):
+            return {
+                "axis_bindings": {
+                    "fast": "axis-4",
+                    "slow": "axis-7",
+                    "height": "axis-9",
+                }
+            }
+
+    class Capture(SlabCameraCapture):
+        def arm(self):
+            self.capture_started = self.receipts_armed = True
+
+        def stop_capture(self):
+            calls.append("camera.stop")
+            return True
+
+        def restore(self):
+            calls.append("camera.restore")
+            self.receipts_armed = False
+
+    class Camera(SlabCameraAdapter):
+        def __init__(self, **kwargs):
+            self.connection = kwargs["camera"]
+
+        def preflight(self, **kwargs):
+            calls.append("camera.preflight")
+
+        def create_capture(self, spec, ring_capacity, evidence):
+            return Capture()
+
+    register_slab_adapter("test-stage-interface", Stage, category="stage")
+    register_slab_adapter("test-camera-interface", Camera, category="camera")
+    profile = instrument().to_dict()
+    profile["stage"]["adapter"] = "test-stage-interface"
+    profile["camera"].update(
+        adapter="test-camera-interface",
+        transport="frame-grabber-test",
+        serial_number="other-camera",
+        shape=[2, 2],
+    )
+    raw_camera = SimpleNamespace(
+        is_acquiring=False,
+        get_frame_receipts=lambda **kw: FrameBatch(camera_count=0),
+        copy_frame=lambda receipt, target: target.fill(42),
+    )
+    ni = MagicMock()
+    ni.poll.return_value = NIEncoderStatus("armed", 0, 0, 0, 0, 0, False)
+    ni.close.return_value = True
+    daq = MagicMock()
+    daq.get_slab_device_inventory.return_value = inventory()
+    daq.create_encoder_sweep.return_value = ni
+    backend = PhysicalEncoderBackend(
+        camera=raw_camera,
+        stage=object(),
+        daq=daq,
+        instrument=profile,
+        operating_point=profile["timing"]["operating_points"][0],
+        scope_only=True,
+        controller_exclusive=True,
+    )
+    original = make_slab()
+    sweep = replace(
+        original.sweeps[0],
+        view=replace(original.sweeps[0].view, shape=(2, 2)),
+        frame_count=2,
+        valid_frame_stop=2,
+        signed_step_um=1.4,
+        speed_um_s=13.75,
+        focus_um=None,
+    )
+    plan = replace(original, sweeps=(sweep,))
+    backend.preflight(plan)
+    spec = SweepSpec(
+        sweep,
+        FrameStream("a", "0", 0, "other-camera"),
+        "encoder",
+        101818182,
+        0,
+        0,
+        (1, 1, 1, 2),
+    )
+    session = backend.create_session(spec, 2)
+    session.prepare()
+    session.arm_camera()
+    session.arm_daq()
+    session.arm_receiver()
+    session.start_scan()
+    session.inhibit_outputs()
+    session.stop_stage()
+    session.stop_camera()
+    session.restore_camera()
+    session.restore_daq()
+    session.restore_stage()
+    session.restore_polling()
+    assert session.restored
+    assert (
+        calls.index("motion.ready")
+        < calls.index("motion.start")
+        < calls.index("camera.stop")
+        < calls.index("motion.release")
+    )
+    assert backend.describe(sweep).camera_id == "other-camera"
+    assert backend.confirmed_context()["axis_bindings"]["fast"] == "axis-4"
+
+
+def test_abstract_adapters_cannot_claim_support_without_required_methods():
+    with pytest.raises(TypeError):
+        SlabStageAdapter()
+    with pytest.raises(TypeError):
+        SlabCameraAdapter()
+    with pytest.raises(TypeError):
+        register_slab_adapter("invalid", object, category="stage")

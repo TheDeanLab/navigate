@@ -1,5 +1,6 @@
 """Native receiver/disk integration with emulated devices, never physical motion."""
 
+from test.model.slab_instrument_helpers import instrument, inventory, configured_service
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -40,6 +41,9 @@ def emulated_backend(monkeypatch, *, bad_boundary=False):
         preflight=lambda plan: None,
         describe=lambda sweep: caps,
         execution_groups=native_execution_groups,
+        program=lambda frames: instrument().program(frames, native=True),
+        motion_adapter=SimpleNamespace(create_session=lambda *args: MagicMock()),
+        camera_adapter=SimpleNamespace(create_capture=lambda *args: MagicMock()),
     )
 
     def create(specs, ring):
@@ -203,17 +207,22 @@ def test_native_memory_budget_rejected_before_creating_disk_or_session(
     assert not (tmp_path / "slab").exists() and not backend.sessions
 
 
-def test_unconfirmed_sync_is_readonly_and_never_claims_hardware():
+def test_unconfirmed_sync_is_readonly_and_never_claims_hardware(physical_setup):
+    env = physical_setup
     backend = PhysicalNativeRasterBackend(
-        camera=MagicMock(),
-        stage=MagicMock(),
-        daq=MagicMock(),
+        camera=env.camera,
+        stage=env.backend.stage,
+        daq=env.backend.daq,
+        instrument=env.backend.requested_instrument.to_dict(),
+        operating_point=env.backend.point,
         scope_only=True,
         controller_exclusive=True,
     )
+    env.camera.reset_mock()
+    env.tiger.reset_mock()
     with pytest.raises(ValueError, match="row-SYNC wiring"):
         backend.preflight(make_slab(multi=True))
-    assert not backend.camera.mock_calls and not backend.stage.mock_calls
+    assert not backend.camera.mock_calls and not env.tiger.mock_calls
     assert not backend.sessions
 
 
@@ -274,7 +283,7 @@ def test_native_service_previews_batches_and_runs_the_threaded_disk_writer(
         created.append(backend)
         return backend
 
-    service = SlabAcquisitionService(physical_backend_factory=factory)
+    service = configured_service(factory)
     settings = settings_for(tmp_path, multi=True)
     settings.update(
         backend="physical",
@@ -302,7 +311,7 @@ def test_native_service_previews_batches_and_runs_the_threaded_disk_writer(
 def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     physical_setup, monkeypatch, slow_endpoints
 ):
-    import navigate.model.physical_native_raster as module
+    import navigate.model.devices.stage.slab_asi as module
     from navigate.model.devices.APIs.asi.native_raster import NativeRasterProgram
     from navigate.model.devices.APIs.asi.scan_protocol import (
         ScanProgram,
@@ -358,6 +367,9 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
 
     monkeypatch.setattr(module, "stage_native_raster", stage)
     env.backend.daq.create_native_encoder_sweep.return_value = env.ni
+    env.backend.motion_adapter.plan = env.backend.plan
+    env.backend.motion_adapter.native = True
+    env.backend.native_raster = True
     session = PhysicalNativeRasterSession(env.backend, (first, second), 8)
     session.prepare()
     assert seen[0].fast.travel_limits_mm == (-5, 5)
@@ -389,10 +401,11 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     session.restore_daq()
     session.restore_stage()
     session.finalize_position(success=False)
+    session.restore_polling()
     assert session.evidence["final_positions_um"] == {
         axis: env.tiger.get_axis_position_um(axis) for axis in "XYZ"
     }
     session.restore_polling()
-    assert session.restored and not session._transition_saved
+    assert session.restored and not session.motion._transition_saved
     assert env.tiger._scan_exchange("S Y?") == ":A Y=1.34"
-    assert settling[0] == session.saved_t == 0.03631
+    assert settling[0] == session.motion.saved_t == 0.03631

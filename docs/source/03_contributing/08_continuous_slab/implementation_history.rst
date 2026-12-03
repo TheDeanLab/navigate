@@ -38,6 +38,8 @@ Continuous Slab implementation history
   Received camera thumbnails now have a separate, bounded Camera-tab display;
   see :doc:`gui_image_feedback` for behavior and qualification. This does not
   provide a reconstructed slab, MIP or tile mosaic during acquisition.
+  General instrument profiles now provide explicit device/routing bindings and
+  vendor-neutral stage/camera interfaces; see :doc:`instrument_configuration`.
   A USB image-delivery/SDK-stop hang recurred during that qualification;
   camera reinitialization has not eliminated this reliability limitation.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample

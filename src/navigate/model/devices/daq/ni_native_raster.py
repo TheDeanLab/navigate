@@ -1,17 +1,17 @@
 # Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
 # All rights reserved. See LICENSE.md for license terms.
 
-"""Hardware-latched native row boundaries for the installed scope-only profile.
+"""Hardware-latched native row boundaries using declared NI signal routes.
 
-PXIe-6363 P0.0 change detection exports both SYNC edges on PXI_Trig0.
-Four extra PXIe-6612 counters latch encoder, trigger, exposure and 100 kHz
-clock counts on that shared hardware event. Serial polling is not a row clock.
+A change-detection input exports both SYNC edges onto a shared PXI line.
+Four configured counters latch encoder, trigger, exposure and 100 kHz clock
+counts on that shared hardware event. Serial polling is not a row clock.
 The input must be wired and electrically qualified before native motion.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from collections.abc import Mapping
 from math import isclose
 from typing import Any
@@ -99,43 +99,125 @@ class NativeLineBoundaries:
 
 
 @dataclass(frozen=True)
+class NativeReceiverRouting:
+    """Explicit row-boundary wiring; separate from a stage manufacturer's API."""
+
+    sync_input: str
+    export_terminal: str
+    sample_clock: str
+    latched_counters: tuple[str, ...]
+    timestamp_terminal: str
+    timestamp_hz: int
+
+    def __post_init__(self) -> None:
+        from navigate.model.devices.daq.encoder_program import _resource
+
+        for field, suffix in (
+            ("sync_input", r"port\d+/line\d+"),
+            ("export_terminal", r"PXI_Trig\d+"),
+            ("sample_clock", r"PXI_Trig\d+"),
+            ("timestamp_terminal", r"100kHzTimebase"),
+        ):
+            object.__setattr__(
+                self, field, _resource(getattr(self, field), suffix, field)
+            )
+        counters = tuple(
+            _resource(c, r"ctr\d+", "latched counter") for c in self.latched_counters
+        )
+        if len(counters) != 4 or len({canonical_resource(c) for c in counters}) != 4:
+            raise ValueError("Native receiver needs four distinct latched counters")
+        object.__setattr__(self, "latched_counters", counters)
+        board = self.sample_clock.split("/")[0].lower()
+        if any(
+            c.split("/")[0].lower() != board
+            for c in (*counters, self.timestamp_terminal)
+        ):
+            raise ValueError("Native latch clock and counters must share a device")
+        if (
+            self.sync_input.split("/")[0].lower()
+            != self.export_terminal.split("/")[0].lower()
+        ):
+            raise ValueError("SYNC input and event export must share a device")
+        if (
+            self.export_terminal.split("/")[1].lower()
+            != self.sample_clock.split("/")[1].lower()
+        ):
+            raise ValueError("Native receiver requires the same PXI backplane line")
+        if type(self.timestamp_hz) is not int or self.timestamp_hz != 100000:
+            raise ValueError("NI receiver currently supports the 100 kHz timebase")
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> NativeReceiverRouting:
+        """Parse a complete route, rejecting unknown or missing fields."""
+        return cls(**dict(value))
+
+
+@dataclass(frozen=True)
 class NativeEncoderProgram(EncoderProgram):
-    """Include the row receiver's devices and backplane routes in NI ownership."""
+    """Reserve declared boundary devices, counters and backplane terminals."""
+
+    receiver: NativeReceiverRouting | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.receiver, NativeReceiverRouting):
+            raise ValueError("Explicit native receiver routing is required")
+        if {v.role for v in self.counters} != {
+            "position",
+            "frame_launch",
+            "camera_exposure",
+        }:
+            raise ValueError(
+                "Native capture requires encoder, trigger and exposure monitors"
+            )
+        reserved = set(super().resources)
+        additions = (
+            self.receiver.sync_input,
+            *self.receiver.latched_counters,
+            self.receiver.export_terminal,
+            self.receiver.sample_clock,
+        )
+        if any(
+            canonical_resource(v) == r
+            or canonical_resource(v).startswith(r + "/")
+            or r.startswith(canonical_resource(v) + "/")
+            for v in additions
+            for r in reserved
+        ):
+            raise ValueError(
+                "Native receiver conflicts with waveform/counter resources"
+            )
 
     @property
     def resources(self) -> tuple[str, ...]:
         return tuple(
-            canonical_resource(r)
-            for r in (
-                *super().resources,
-                "PXI1Slot2/port0/line0",
-                "PXI1Slot2/PXI_Trig0",
-                "PXI1Slot3/PXI_Trig0",
-                *(f"PXI1Slot3/ctr{i}" for i in range(3, 7)),
+            dict.fromkeys(
+                canonical_resource(r)
+                for r in (
+                    *super().resources,
+                    self.receiver.sync_input,
+                    self.receiver.export_terminal,
+                    self.receiver.sample_clock,
+                    *self.receiver.latched_counters,
+                )
             )
         )
 
     def to_dict(self) -> dict[str, Any]:
         result = super().to_dict()
-        result["native_line_receiver"] = {
-            "sync_input": "PXI1Slot2/port0/line0",
-            "sample_clock": "PXI_Trig0",
-            "timestamp_hz": 100000,
-            "latched_roles": ["position", "frame_launch", "camera_exposure"],
-        }
+        result.pop("receiver", None)
+        result["native_line_receiver"] = asdict(self.receiver)
         return result
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> NativeEncoderProgram:
         fields = dict(value)
-        receiver = fields.pop("native_line_receiver", None)
-        result = super().from_dict(fields)
-        if (
-            receiver is not None
-            and receiver != result.to_dict()["native_line_receiver"]
-        ):
-            raise ValueError("Unsupported native line receiver routing")
-        return result
+        receiver = NativeReceiverRouting.from_dict(fields.pop("native_line_receiver"))
+        base = EncoderProgram.from_dict(fields)
+        return cls(
+            **{name: getattr(base, name) for name in base.__dataclass_fields__},
+            receiver=receiver,
+        )
 
 
 class NINativeRasterExecutor(NIEncoderExecutor):
@@ -161,31 +243,31 @@ class NINativeRasterExecutor(NIEncoderExecutor):
 
     def _discover(self) -> None:
         super()._discover()
-        device = self._system.devices["PXI1Slot2"]
-        self._record_device("PXI1Slot2", device)
-        if device.is_simulated or device.product_type != "PXIe-6363":
-            raise NIEncoderError("Native row input requires the physical PXIe-6363")
-        if not self._has("PXI1Slot2/port0/line0", device.di_lines.channel_names):
+        route = self.program.receiver
+        name = route.sync_input.split("/")[0]
+        device = self._system.devices[name]
+        self._record_device(name, device)
+        if device.is_simulated:
+            raise NIEncoderError("Native row input requires a physical device")
+        if not self._has(route.sync_input, device.di_lines.channel_names):
             raise NIEncoderError("Native row SYNC input is unavailable")
-        expected = (
-            ("position", "PXI1Slot3/PFI39"),
-            ("frame_launch", "PXI1Slot3/PFI35"),
-            ("camera_exposure", "PXI1Slot3/PFI31"),
-        )
-        actual = tuple((c.role, c.terminal.lstrip("/")) for c in self.program.counters)
-        if actual != expected:
-            raise NIEncoderError(
-                "Native receiver requires the installed counter wiring"
-            )
+        for counter in route.latched_counters:
+            owner = self._system.devices[counter.split("/")[0]]
+            self._record_device(counter.split("/")[0], owner)
+            if owner.is_simulated or not self._has(
+                counter, owner.ci_physical_chans.channel_names
+            ):
+                raise NIEncoderError("Native latch counter is unavailable")
 
     def _configure_counter_tasks(self) -> None:
         if self.boundaries is None:
             raise NIEncoderError("Configure native row counts before preparation")
         super()._configure_counter_tasks()
         constants = self.driver.constants
+        route = self.program.receiver
         # A low initial SYNC is mandatory; no output or motion is started here.
         level = self._new_task("row_edges")
-        level.di_channels.add_di_chan("PXI1Slot2/port0/line0")
+        level.di_channels.add_di_chan(route.sync_input)
         try:
             initial = level.read(timeout=0.1)
             if initial is not False:
@@ -194,22 +276,25 @@ class NINativeRasterExecutor(NIEncoderExecutor):
             if not self._close_task("row_edges"):
                 raise NIEncoderError("Unconfirmed initial SYNC read cleanup")
         edges = self._new_task("row_edges")
-        edges.di_channels.add_di_chan("PXI1Slot2/port0/line0")
+        edges.di_channels.add_di_chan(route.sync_input)
         edges.timing.cfg_change_detection_timing(
-            rising_edge_chan="PXI1Slot2/port0/line0",
-            falling_edge_chan="PXI1Slot2/port0/line0",
+            rising_edge_chan=route.sync_input,
+            falling_edge_chan=route.sync_input,
             sample_mode=constants.AcquisitionType.CONTINUOUS,
             samps_per_chan=128,
         )
         edges.export_signals.export_signal(
-            constants.Signal.CHANGE_DETECTION_EVENT, "/PXI1Slot2/PXI_Trig0"
+            constants.Signal.CHANGE_DETECTION_EVENT, "/" + route.export_terminal
         )
-        sources = [v.terminal for v in self.program.counters]
-        sources.append("/PXI1Slot3/100kHzTimebase")
-        for index, (role, source) in enumerate(zip(self._LATCH, sources), 3):
+        sources = [
+            next(v.terminal for v in self.program.counters if v.role == role)
+            for role in ("position", "frame_launch", "camera_exposure")
+        ]
+        sources.append("/" + route.timestamp_terminal)
+        for index, (role, source) in enumerate(zip(self._LATCH, sources)):
             task = self._new_task(role)
             channel = task.ci_channels.add_ci_count_edges_chan(
-                f"PXI1Slot3/ctr{index}",
+                route.latched_counters[index],
                 initial_count=0,
                 edge=constants.Edge.RISING,
                 count_direction=constants.CountDirection.COUNT_UP,
@@ -222,39 +307,41 @@ class NINativeRasterExecutor(NIEncoderExecutor):
                 channel.ci_count_edges_dig_fltr_enable = True
             task.timing.cfg_samp_clk_timing(
                 1000,
-                source="/PXI1Slot3/PXI_Trig0",
+                source="/" + route.sample_clock,
                 sample_mode=constants.AcquisitionType.CONTINUOUS,
                 samps_per_chan=128,
             )
 
     def _verify_readbacks(self) -> None:
         super()._verify_readbacks()
+        route = self.program.receiver
         edges = self._tasks["row_edges"]
         timing = edges.timing
         if (
             not self._has(
                 timing.change_detect_di_rising_edge_physical_chans.name,
-                ["PXI1Slot2/port0/line0"],
+                [route.sync_input],
             )
             or not self._has(
                 timing.change_detect_di_falling_edge_physical_chans.name,
-                ["PXI1Slot2/port0/line0"],
+                [route.sync_input],
             )
             or not self._has(
                 edges.export_signals.change_detect_event_output_term,
-                ["/PXI1Slot2/PXI_Trig0"],
+                ["/" + route.export_terminal],
             )
         ):
             raise NIEncoderError("Native SYNC event routing readback mismatch")
-        sources = [v.terminal for v in self.program.counters] + [
-            "/PXI1Slot3/100kHzTimebase"
-        ]
+        sources = [
+            next(v.terminal for v in self.program.counters if v.role == role)
+            for role in ("position", "frame_launch", "camera_exposure")
+        ] + ["/" + route.timestamp_terminal]
         for role, source in zip(self._LATCH, sources):
             task = self._tasks[role]
             channel = task.ci_channels.all
             if (
                 not self._has(channel.ci_count_edges_term, [source])
-                or not self._has(task.timing.samp_clk_src, ["/PXI1Slot3/PXI_Trig0"])
+                or not self._has(task.timing.samp_clk_src, ["/" + route.sample_clock])
                 or task.timing.samp_clk_active_edge != self.driver.constants.Edge.RISING
             ):
                 raise NIEncoderError(

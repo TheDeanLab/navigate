@@ -12,6 +12,7 @@ from navigate.model.devices.daq.ni_native_raster import (
     NINativeRasterExecutor,
 )
 from navigate.model.physical_sweep import scope_encoder_program
+from test.model.slab_instrument_helpers import instrument
 from test.model.devices.daq.test_daq_ni import _build_ni_daq
 from test.model.devices.daq.test_daq_ni import ni_module as _ni_module_fixture
 
@@ -19,13 +20,13 @@ ni_module = _ni_module_fixture
 
 
 def test_native_resources_and_serialization_preserve_receiver():
-    program = NativeEncoderProgram.from_dict(scope_encoder_program(20).to_dict())
+    program = instrument().program(20, native=True)
     assert NativeEncoderProgram.from_dict(program.to_dict()) == program
     assert "pxi1slot2/port0/line0" in program.resources
     assert all(f"pxi1slot3/ctr{i}" in program.resources for i in range(7))
     modified = program.to_dict()
     modified["native_line_receiver"]["sync_input"] = "wrong"
-    with pytest.raises(ValueError, match="routing"):
+    with pytest.raises(ValueError, match="sync_input"):
         NativeEncoderProgram.from_dict(modified)
 
 
@@ -76,7 +77,7 @@ def test_missing_end_or_missing_row_cannot_complete():
 
 
 def test_partial_sample_arrival_waits_and_extra_samples_fail(monkeypatch):
-    program = NativeEncoderProgram.from_dict(scope_encoder_program(20).to_dict())
+    program = instrument().program(20, native=True)
     executor = NINativeRasterExecutor(program)
     executor.configure_rows(2, 10)
     executor._armed = True
@@ -106,9 +107,7 @@ def test_partial_sample_arrival_waits_and_extra_samples_fail(monkeypatch):
 
 
 def test_finish_after_release_is_idempotent():
-    executor = NINativeRasterExecutor(
-        NativeEncoderProgram.from_dict(scope_encoder_program(20).to_dict())
-    )
+    executor = NINativeRasterExecutor(instrument().program(20, native=True))
     executor.configure_rows(2, 10)
     executor._released = True
     executor._state = "finished"
@@ -119,7 +118,7 @@ def test_finish_after_release_is_idempotent():
 def test_native_factory_reserves_all_devices_without_touching_hardware(ni_module):
     module, tasks, _ = ni_module
     daq = _build_ni_daq(module)
-    program = NativeEncoderProgram.from_dict(scope_encoder_program(20).to_dict())
+    program = instrument().program(20, native=True)
     executor = daq.create_native_encoder_sweep(program)
     assert daq.active_sweep is executor and daq.active_encoder_sweep is executor
     assert not tasks.created
@@ -154,3 +153,29 @@ def test_pending_feedback_never_masks_wrong_row_start_counts(counts):
     assert not receiver.completed
     assert receiver.samples[-1]["counts"] == counts
     assert len(receiver.events) == 2
+
+
+def test_native_monitor_roles_do_not_depend_on_configuration_order(monkeypatch):
+    from dataclasses import replace
+
+    program = instrument().program(20, native=True)
+    program = replace(program, counters=tuple(reversed(program.counters)))
+    driver = SimpleNamespace(constants=MagicMock(), Task=MagicMock())
+    driver.Task.side_effect = lambda: MagicMock(read=MagicMock(return_value=False))
+    executor = NINativeRasterExecutor(program, driver=driver)
+    executor.configure_rows(2, 10)
+    monkeypatch.setattr(
+        NIEncoderExecutor, "_configure_counter_tasks", lambda self: None
+    )
+    executor._configure_counter_tasks()
+    for role, terminal in zip(
+        executor._LATCH,
+        (
+            "/PXI1Slot3/PFI39",
+            "/PXI1Slot3/PFI35",
+            "/PXI1Slot3/PFI31",
+            "/PXI1Slot3/100kHzTimebase",
+        ),
+    ):
+        channel = executor._tasks[role].ci_channels.add_ci_count_edges_chan.return_value
+        assert channel.ci_count_edges_term == terminal

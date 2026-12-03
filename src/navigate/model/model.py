@@ -1173,11 +1173,35 @@ class Model:
                     frame_period_ns=period_ns, exposure_time_ns=exposure_ns
                 ).to_dict()
 
+            def instrument_configuration() -> dict[str, Any]:
+                from navigate.config.slab_instrument import plain
+
+                name = self.active_microscope_name
+                configuration = self.configuration["configuration"]["microscopes"][name]
+                return {
+                    "microscope": name,
+                    "profile": plain(configuration.get("continuous_slab")),
+                    "bindings": plain(
+                        {
+                            "camera": configuration["camera"]["hardware"],
+                            "stage": configuration["stage"],
+                            "daq": configuration["daq"],
+                        }
+                    ),
+                }
+
             def physical_backend(settings: dict[str, Any]) -> Any:
                 from navigate.model.physical_sweep import PhysicalEncoderBackend
 
                 microscope = self.active_microscope
-                stage = microscope.stages.get("z")
+                axes = settings["instrument"]["stage"]["axes"]
+                stage = microscope.stages.get(axes["fast"])
+                if stage is None or any(
+                    microscope.stages.get(axis) is not stage for axis in axes.values()
+                ):
+                    raise ValueError(
+                        "Configured slab axes must belong to one shared stage adapter"
+                    )
                 monitor = getattr(self, "_stage_position_monitor", None)
                 suspension = []
 
@@ -1204,6 +1228,8 @@ class Model:
                     )
                 return backend_type(
                     **native_options,
+                    instrument=settings["instrument"],
+                    operating_point=settings["operating_point"],
                     camera=microscope.camera,
                     stage=stage,
                     daq=microscope.daq,
@@ -1218,6 +1244,7 @@ class Model:
                 active_changed=active_changed,
                 camera_readiness=camera_readiness,
                 physical_backend_factory=physical_backend,
+                instrument_configuration=instrument_configuration,
                 preview_queue=getattr(self, "slab_preview_queue", None),
             )
             self._slab_service = service

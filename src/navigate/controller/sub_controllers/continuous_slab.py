@@ -574,7 +574,7 @@ class ContinuousSlabController:
             self._render_preview(preview)
             self.view.status.set(
                 (
-                    "Physical — scope only. Nominal 100 ms (~101.8 ms). Rows/heights enabled; Tiger Z span ≤2 mm. Y/Z remain at the last row/height. "
+                    "Physical — scope only. Instrument axes, timing and wiring are listed in Readiness. "
                     if settings.get("backend") == "physical"
                     else "Simulation. "
                 )
@@ -634,6 +634,28 @@ class ContinuousSlabController:
             )
         self._update_buttons()
 
+    @staticmethod
+    def _instrument_summary(report: dict[str, Any]) -> list[str]:
+        """Describe resolved bindings without exposing per-frame implementation details."""
+        instrument = report["instrument"]
+        camera = instrument["camera"]
+        lines = [
+            "",
+            "Instrument: " + instrument["profile_id"],
+            f"Camera: {camera['serial_number']} via {camera['transport']}",
+            "Physical axes: "
+            + str(report.get("axis_bindings", instrument["stage"]["axes"])),
+            f"Interval: requested {report['nominal_period_ns']/1e6:g} ms; achievable {report['actual_period_ns']/1e6:.3f} ms",
+            f"Maximum height span: {instrument['motion']['max_height_span_um']:g} µm",
+            "",
+            "Wiring:",
+        ]
+        lines.extend(
+            f"• {row['signal']}: {row['terminal']}" for row in report.get("wiring", [])
+        )
+        lines.append("Device detection does not verify physical cable connections.")
+        return lines
+
     def _render_preview(self, preview: dict[str, Any]) -> None:
         summary = preview.get("summary", preview)
         count = summary.get("sweep_count", summary.get("total_sweeps", "?"))
@@ -690,6 +712,8 @@ class ContinuousSlabController:
             )
         report = preview.get("camera_readiness", preview.get("quest_readiness"))
         if isinstance(report, dict):
+            if "instrument" in report:
+                readiness.extend(self._instrument_summary(report))
             readiness.extend(
                 (
                     "",

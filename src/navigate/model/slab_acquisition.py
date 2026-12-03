@@ -234,6 +234,7 @@ class SlabAcquisitionService:
         backend_factory: Callable[
             [SyntheticSweepConfig], SyntheticSweepBackend
         ] = SyntheticSweepBackend,
+        instrument_configuration: Callable[[], dict[str, Any]] | None = None,
         physical_backend_factory: (
             Callable[[dict[str, Any]], SweepBackend] | None
         ) = None,
@@ -247,6 +248,7 @@ class SlabAcquisitionService:
         self._camera_readiness = camera_readiness or quest_readiness
         self._backend_factory = backend_factory
         self._physical_backend_factory = physical_backend_factory
+        self._instrument_configuration = instrument_configuration
         self._execution_allowed = False
         self._lock = threading.RLock()
         self._cancel = threading.Event()
@@ -384,28 +386,38 @@ class SlabAcquisitionService:
             self._plan = None
             self._execution_allowed = False
             requested = _snapshot(dict(settings))
-            installed_profile = (
+            configured_profile = (
                 requested.get("backend") == "physical"
                 and self._physical_backend_factory is not None
                 and requested.get("scope_only") is True
             )
-            if installed_profile:
-                rate = requested["request"]["frame_rate_hz"]
-                installed_rate = 13.75 / 1.4
-                if (
-                    not isinstance(rate, (int, float))
-                    or min(abs(rate - 10), abs(rate - installed_rate)) > 1e-6
-                ):
+            instrument = point = owner = None
+            if configured_profile:
+                from navigate.config.slab_instrument import SlabInstrument
+
+                if self._instrument_configuration is None:
                     raise ValueError(
-                        "The installed profile requires the nominal 100 ms interval"
+                        "Configure the microscope's continuous_slab instrument profile first"
                     )
-                if requested.get("exposure_time_ms") != 10.0:
-                    raise ValueError(
-                        "The installed scope-only profile requires 10 ms exposure"
-                    )
-                requested["request"]["frame_rate_hz"] = installed_rate
+                current = self._instrument_configuration()
+                owner = current["microscope"]
+                instrument = SlabInstrument.from_dict(current["profile"])
+                point = instrument.operating_point(
+                    requested["request"]["frame_rate_hz"], requested["exposure_time_ms"]
+                )
+                requested["request"]["frame_rate_hz"] = (
+                    point["speed_um_s"] / point["spacing_um"]
+                )
             normalized, plan = _normalize(requested)
             normalized["scope_only"] = requested.get("scope_only") is True
+            if instrument is not None:
+                normalized.update(
+                    instrument=instrument.to_dict(),
+                    instrument_microscope=owner,
+                    instrument_fingerprint=instrument.fingerprint,
+                    operating_point=point,
+                    instrument_bindings=current.get("bindings", {}),
+                )
             blockers = []
             readiness = None
             if normalized["backend"] == "synthetic":
@@ -413,7 +425,7 @@ class SlabAcquisitionService:
                 coordinator.preflight(plan)
                 del backend
             else:
-                if not installed_profile:
+                if not configured_profile:
                     blockers.append(
                         "Physical slab acquisition remains unqualified: no installed backend"
                         if self._physical_backend_factory is None
@@ -439,6 +451,9 @@ class SlabAcquisitionService:
                     try:
                         coordinator.preflight(plan)
                         readiness = backend.confirmed_context()
+                        normalized["resolved_instrument_fingerprint"] = readiness[
+                            "instrument_fingerprint"
+                        ]
                     except Exception as error:
                         self._retain_preflight_failure(
                             error,
@@ -480,7 +495,27 @@ class SlabAcquisitionService:
                 )
             from navigate.model.sweep_coordinator import threaded_sweep_writer
 
+            current = (
+                self._instrument_configuration()
+                if self._instrument_configuration
+                else None
+            )
+            if (
+                current is None
+                or current["microscope"] != settings.get("instrument_microscope")
+                or _canonical(current["profile"])
+                != _canonical(settings.get("instrument"))
+                or _canonical(current.get("bindings", {}))
+                != _canonical(settings.get("instrument_bindings", {}))
+            ):
+                raise ValueError("Instrument configuration changed; preview again")
             backend = self._physical_backend_factory(settings)
+            frozen_identity = settings.get("resolved_instrument_fingerprint")
+            if (
+                frozen_identity is not None
+                and backend.instrument.fingerprint != frozen_identity
+            ):
+                raise ValueError("Connected instrument identity changed; preview again")
             duration = max(
                 abs(s.departure_um - s.approach_um) / s.speed_um_s for s in plan.sweeps
             )
@@ -639,6 +674,19 @@ class SlabAcquisitionService:
         }
         if settings.get("scan_execution") == "native":
             requested["scan_execution"] = "native"
+        if settings["backend"] == "physical":
+            requested.update(
+                {
+                    key: settings[key]
+                    for key in (
+                        "instrument",
+                        "instrument_microscope",
+                        "instrument_bindings",
+                        "instrument_fingerprint",
+                        "operating_point",
+                    )
+                }
+            )
         simulation = settings["backend"] == "synthetic"
         confirmed = {"simulation": simulation}
         try:

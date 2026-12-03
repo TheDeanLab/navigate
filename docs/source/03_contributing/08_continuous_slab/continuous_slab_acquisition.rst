@@ -455,6 +455,13 @@ leases, and failed releases remain available for cleanup retry. NI ownership
 bookkeeping uses one short shared lock and never takes locks from task weakref
 callbacks.
 
-These review follow-ups have software regression coverage. The dated physical
-qualification reports describe their recorded source revisions and do not
-constitute a hardware retest of these newer changes.
+The December 3 :doc:`return-cancel hardware requalification
+<continuous_slab_return_cancel_qualification>` exercised the installed
+Tiger/NI/Quest path at source ``3a23bf405``. Forward/reverse moving-return
+cancellation and controlled capture Cancel/Recover were followed by complete
+new scans in the same application session. All 956 saved frames matched their
+independent counts and recorded checksums. One isolated Y-busy preflight refusal
+remains unexplained and is retained in that report. Yooka-specific behavior,
+actual failed SDK stops and other unexercised review branches still rely on
+their software regression coverage; this installed-hardware test does not
+qualify those branches.

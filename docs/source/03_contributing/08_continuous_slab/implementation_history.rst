@@ -9,11 +9,13 @@ Continuous Slab implementation history
    bench evidence. They are not current operating instructions. See
    :doc:`continuous_slab_acquisition`, :doc:`continuous_slab_reconstruction` and
    :doc:`continuous_slab_multiformat_qualification` for the current workflow and
-   latest format qualification.
+   latest format qualification. The December 3
+   :doc:`continuous_slab_return_cancel_qualification` records the later
+   moving-return Cancel and same-session recovery retest at ``3a23bf405``.
 
 
 - Saved: 2026-11-27.
-- Last hardware/results update: 2026-12-02.
+- Last hardware/results update: 2026-12-03.
 - Repository baseline reviewed for this plan: ``40834ba2e``.
 - Status: phases 1–10 have the software implementation described below, except native
   pixel-saving execution. A restricted physical encoder backend is now connected to

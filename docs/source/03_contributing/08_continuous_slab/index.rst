@@ -13,6 +13,7 @@ hardware observations below have different scopes and are not interchangeable.
    continuous_slab_acquisition
    continuous_slab_reconstruction
    continuous_slab_multiformat_qualification
+   continuous_slab_return_cancel_qualification
    native_raster_qualification
    ni_cyclic_qualification
    ni_encoder_qualification

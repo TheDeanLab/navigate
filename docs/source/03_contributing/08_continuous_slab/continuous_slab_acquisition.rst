@@ -8,7 +8,7 @@ Tiger/NI/Quest setup. The physical profile uses scope-only output across rows an
 other physical acquisition modes remain unavailable. Software tests do not
 establish camera, stage, optical or storage performance. Hardware acceptance
 results and remaining work are recorded in
-``TEMP_CONTINUOUS_SLAB_IMPLEMENTATION_PLAN.md`` at the repository root.
+:doc:`implementation_history`.
 
 Try a small synthetic slab
 --------------------------
@@ -51,7 +51,7 @@ does not reuse execution permission: preview again before acquiring. Acquisition
 runs on a model worker, so setup/status handling and cancellation do not depend
 on the legacy per-frame image loop. This path saves raw sweeps. Completed sources
 can be processed separately using the offline
-`reconstruction and calibrated export workflow <CONTINUOUS_SLAB_RECONSTRUCTION.rst>`_.
+:doc:`reconstruction and calibrated export workflow <continuous_slab_reconstruction>`.
 Live image display and automatic reconstruction during acquisition remain
 separate work.
 
@@ -252,6 +252,11 @@ for its existing workflow.
 Stop and recover
 ----------------
 
+If Cancel arrives during the monitored X return after a fully saved sweep,
+that bounded return and speed restoration finish before cancellation is honored
+between sweeps. This preserves the completed sweep and avoids abandoning a
+moving stage. The usual position, timeout and excursion guards remain active.
+
 Cancel, Stop acquisition and Stop stages all request the same coordinated slab
 cleanup. Because the inhibit-request wire is unconnected in this profile,
 setting that line alone cannot suppress pulses. The backend closes the NI output
@@ -354,7 +359,7 @@ native-raster simulator tests independent line edges, trigger gating, camera
 readout and bounded writer ownership; it does not save image pixels or compose
 the physical ASI, NI and camera adapters. Serial polling and an expected frame
 count cannot substitute for independent line identity. Follow
-`Native raster qualification <NATIVE_RASTER_QUALIFICATION.rst>`_ before building
+:doc:`Native raster qualification <native_raster_qualification>` before building
 or enabling that physical execution path.
 
 Use measured calibration for the instrument
@@ -425,3 +430,31 @@ qualification with electrical captures and one short sweep, then compare a bead 
 a stationary reference, verify overlapping rows/heights, and finally run a
 representative sustained slab. Keep those results separate from synthetic and
 mocked software test results.
+
+Review follow-up behavior
+-------------------------
+
+A blank acquisition ID remains automatic in the editable and persisted GUI
+settings; only the frozen preview receives the generated identity. An explicit
+user ID remains unchanged. The main acquisition mode is restored after the
+slab releases ownership. Exit while recovery is already required reports the
+refusal immediately and does not queue a hidden exit after recovery.
+
+A Yooka preview with a failed selector rollback retains that camera's exact
+restoration snapshot. Recover retries it on the model worker and releases the
+owner only after verified restoration. It cannot use a previous acquisition's
+backend to declare an unrelated camera safe. Unknown cleanup remains blocked.
+Ordinary ASI ``scanr``/``scanv`` callers retain their programmed pattern and line
+count when starting through the stage wrapper; speed dictionaries accept both
+logical axes and their mapped physical controller names, rejecting collisions.
+
+Legacy Hamamatsu captures may retry after a failed stop/release, while strict
+receipt arming remains blocked until both operations succeed. Yooka receipt
+batches are bounded by available producer buffers; failed copies release their
+leases, and failed releases remain available for cleanup retry. NI ownership
+bookkeeping uses one short shared lock and never takes locks from task weakref
+callbacks.
+
+These review follow-ups have software regression coverage. The dated physical
+qualification reports describe their recorded source revisions and do not
+constitute a hardware retest of these newer changes.

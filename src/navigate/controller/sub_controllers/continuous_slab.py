@@ -547,8 +547,14 @@ class ContinuousSlabController:
             frozen: dict[str, Any] = _snapshot(settings)
             self._preview_settings = frozen
             self._execution_allowed = preview.get("execution_allowed") is True
-            self._populate(frozen)
-            self._persist(frozen)
+            # Freeze the generated identity for Acquire, but keep the user's
+            # blank automatic-ID choice in the editable/persisted settings.
+            editable = {
+                **frozen,
+                "acquisition_id": self.view.variables["acquisition_id"].get(),
+            }
+            self._populate(editable)
+            self._persist(editable)
             self._render_preview(preview)
             self.view.status.set(
                 (

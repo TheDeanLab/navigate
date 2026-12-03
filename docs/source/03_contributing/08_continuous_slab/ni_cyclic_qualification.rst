@@ -78,7 +78,7 @@ Limits and resource ownership
   state externally before another run.
 
 Use the wiring and fault-inhibition requirements in
-``docs/NI_ENCODER_QUALIFICATION.rst`` as the common bench baseline. This development
+``docs/source/03_contributing/08_continuous_slab/ni_encoder_qualification.rst`` as the common bench baseline. This development
 Mac cannot operate the native NI-DAQmx runtime; no physical qualification has
 been performed here. The quoted NI equipment is not an installed inventory.
 

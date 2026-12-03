@@ -600,3 +600,20 @@ def test_fetch_timeout_is_always_explicit_and_bounded(timeout):
     connection, _, owner = started()
     with pytest.raises(ValueError):
         connection.fetch(owner, timeout)
+
+
+def test_failed_settings_recovery_requires_retained_owner_and_readback():
+    connection, harvester = connect()
+    owner = object()
+    connection.claim(owner)
+    node = harvester.acquirer.nodes.ExposureTime
+    connection.mark_cleanup_failed(owner, "readiness restoration")
+    node.writable = False
+    with pytest.raises(RuntimeError):
+        connection.restore_failed_settings(owner, {"ExposureTime": 5.0})
+    assert connection.cleanup_failed
+    node.writable = True
+    connection.restore_failed_settings(owner, {"ExposureTime": 5.0})
+    assert not connection.cleanup_failed
+    connection.release(owner)
+    connection.close()

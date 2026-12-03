@@ -465,16 +465,27 @@ class ASIScanMixin:
             self._scan_ack(f"{caps.card_address or ''}SCANV {fields}")
             self._check_values(dict(self._scan_values(caps, "SCANV", "XYZF")), values)
 
-    def start_scan(self, axis: str, is_single_axis_scan: bool = True) -> None:
+    def start_scan(self, axis: str, is_single_axis_scan: bool | None = True) -> None:
         """Select the actual fast axis and start using family-specific syntax.
 
         Tiger starts explicitly from idle. MS2000 retains its documented toggle
         semantics; use only with an externally established stopped/idle state.
         For multi-axis legacy scans, the existing slow-axis selection is kept.
+        ``None`` starts the previously configured scan without changing any roles
+        or SCANV settings; the legacy stage wrapper uses this mode.
         """
         with self.scan_transaction():
             caps = self._legacy_scan_target(axis)
             prefix = caps.card_address or ""
+            if is_single_axis_scan is None:
+                # The stage wrapper already configured SCANR/SCANV and roles.
+                # Start without overwriting its slow axis, line count or pattern.
+                if caps.family == "tiger" and self.scan_state(caps) != "I":
+                    raise ScanError("Cannot start a scan that is not idle")
+                self._scan_ack(
+                    f"{prefix}SCAN X=83" if caps.family == "tiger" else "SCAN"
+                )
+                return
             if caps.family == "tiger":
                 if self.scan_state(caps) != "I":
                     raise ScanError("Cannot start a scan that is not idle")

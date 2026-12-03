@@ -407,14 +407,17 @@ def test_legacy_cleanup_failure_blocks_receipt_arming_until_success(
     assert not camera.stop_acquisition()
     if operation == "stop":
         assert camera._receipt_state().running
-        assert events == ["stop"]
+        assert events == ["stop", "release"]
     else:
         assert not camera._receipt_state().running
         assert events == ["stop", "release"]
     with pytest.raises(RuntimeError):
         camera.arm_frame_receipts(replace(STREAM, attempt_id=1))
-    with pytest.raises(RuntimeError, match="cleanup"):
-        camera.start_acquisition(camera.data_buffer, 3)
+    # Ordinary acquisition preserves its retry contract. Receipt ownership
+    # still requires a subsequent confirmed stop and release.
+    assert camera.start_acquisition(camera.data_buffer, 3)
+    with pytest.raises(RuntimeError):
+        camera.arm_frame_receipts(replace(STREAM, attempt_id=1))
     values[operation] = 1
     assert camera.stop_acquisition()
     camera.arm_frame_receipts(replace(STREAM, attempt_id=1))

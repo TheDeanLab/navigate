@@ -251,7 +251,9 @@ class NIDAQ(DAQBase):
         self.trigger_reset_count = self._get_trigger_reset_count(self.microscope_name)
 
         #: RLock: Short ownership bookkeeping only; never held during legacy I/O.
-        self._encoder_ownership_lock = RLock()
+        # All instance and process ownership bookkeeping shares one short gate.
+        # Legacy I/O runs outside it; cross-instance sweeps cannot invert locks.
+        self._encoder_ownership_lock = _static_ownership_lock
         #: object or None: Exclusive opt-in executor reservation shared by microscopes.
         self._encoder_owner = None
         #: NIEncoderExecutor or NICyclicExecutor or None: Retained until safe cleanup.
@@ -275,6 +277,9 @@ class NIDAQ(DAQBase):
 
     def _track_legacy_tasks(self) -> None:
         """Remember uncertain task lifetime without extending native task ownership."""
+        for identity, reference in tuple(self._legacy_closed_refs.items()):
+            if reference() is None:
+                del self._legacy_closed_refs[identity]
         for identity, reference in tuple(self._legacy_task_refs.items()):
             if reference() is None:
                 self._mark_legacy_release_uncertain()
@@ -314,19 +319,9 @@ class NIDAQ(DAQBase):
         with self._encoder_ownership_lock:
             identity = id(task)
             self._legacy_task_refs.pop(identity, None)
-            owner = weakref.ref(self)
-
-            def forget(reference: weakref.ReferenceType[Any]) -> None:
-                daq = owner()
-                lock = getattr(daq, "_encoder_ownership_lock", None)
-                if lock is not None:
-                    with lock:
-                        closed = getattr(daq, "_legacy_closed_refs", {})
-                        if closed.get(identity) is reference:
-                            closed.pop(identity, None)
-
             try:
-                self._legacy_closed_refs[identity] = weakref.ref(task, forget)
+                # Prune dead closed refs lazily; GC callbacks must not take locks.
+                self._legacy_closed_refs[identity] = weakref.ref(task)
             except TypeError:
                 self._mark_legacy_release_uncertain()
 

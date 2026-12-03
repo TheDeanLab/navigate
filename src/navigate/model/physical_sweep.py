@@ -1155,7 +1155,14 @@ class PhysicalEncoderSession:
         self.evidence["return_start_um"] = position
         self.evidence["return_samples"] = []
         if abs(position - self.origin_um) > 0.3:
-            self._move_position(self.origin_um, start=position)
+            # The saved sweep is complete. Finish this bounded, guarded return
+            # and restore speed before honoring Cancel between sweeps.
+            check = self._check_cancel
+            self._check_cancel = lambda: None
+            try:
+                self._move_position(self.origin_um, start=position)
+            finally:
+                self._check_cancel = check
         self._returned = True
         samples = self.evidence["return_samples"]
         self.evidence["return_final_error_um"] = (

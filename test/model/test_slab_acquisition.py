@@ -781,3 +781,35 @@ def test_recovery_persistence_failure_retains_ownership_until_retry(
     assert service.join(5)
     assert service.status()["cleanup_safe"] is True
     assert (tmp_path / "hardware-recovery.json").is_file()
+
+
+@pytest.mark.parametrize("stale_backend", [False, True])
+def test_preview_recovery_targets_failed_camera_not_previous_backend(
+    tmp_path, stale_backend
+):
+    from unittest.mock import Mock
+    from navigate.model.devices.camera.yooka_slab import YookaReadinessError
+
+    recover_camera = Mock(side_effect=[False, True])
+    old = SimpleNamespace(recover=Mock(return_value=True), sessions=[])
+
+    def readiness(*args):
+        raise YookaReadinessError(
+            "selector rollback failed", recovery_required=True, recover=recover_camera
+        )
+
+    service = SlabAcquisitionService(camera_readiness=readiness)
+    service._backend = old if stale_backend else None
+    settings = settings_for(tmp_path)
+    settings["backend"] = "physical"
+    with pytest.raises(YookaReadinessError):
+        service.preview(settings)
+    assert service._backend is None and service.busy
+    assert service.recover()["request_id"] == settings["request_id"]
+    assert not service.join(5) and service.busy
+    service.recover()
+    assert service.join(5) and not service.busy
+    assert service.status()["cleanup_safe"]
+    assert service.status()["request_id"] == settings["request_id"]
+    old.recover.assert_not_called()
+    assert recover_camera.call_count == 2

@@ -193,7 +193,7 @@ Each carries ``pixel-data-cleaned.json`` listing removed files; these evidence
 archives are intentionally no longer replayable acquisition datasets. Both
 1,200-frame sources and their three export types are retained.
 
-See `reconstruction and export instructions <CONTINUOUS_SLAB_RECONSTRUCTION.rst>`_
+See :doc:`reconstruction and export instructions <continuous_slab_reconstruction>`
 for API and command-line use, and `Neuroglancer N5 documentation
 <https://neuroglancer-docs.web.app/datasource/n5/>`_ and
 `Neuroglancer Zarr documentation

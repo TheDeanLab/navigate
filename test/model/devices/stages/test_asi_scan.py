@@ -230,7 +230,10 @@ def test_legacy_scan_wrappers_map_axes_and_return_success(
 ):
     stage, controller = stage_factory()
     assert getattr(stage, operation)(*args)
-    getattr(controller, operation).assert_called_once_with(*expected)
+    getattr(controller, operation).assert_called_once_with(
+        *expected,
+        **({"is_single_axis_scan": None} if operation == "start_scan" else {}),
+    )
 
 
 @pytest.mark.parametrize("error", [ScanError("unsupported"), ValueError("invalid")])
@@ -266,3 +269,18 @@ def test_legacy_scan_unknown_axis_never_reaches_controller(
     stage, controller = stage_factory()
     assert not getattr(stage, operation)(*args)
     assert controller.mock_calls == []
+
+
+def test_speed_accepts_legacy_physical_keys_and_rejects_alias_collision(stage_factory):
+    stage, controller = stage_factory()
+    assert stage.set_speed({"X": 0.12, "y": 0.25})
+    controller.set_speed.assert_called_once_with({"X": 0.12, "Y": 0.25})
+    controller.reset_mock()
+    assert not stage.set_speed({"X": 0.12, "z": 0.25})
+    controller.set_speed.assert_not_called()
+
+
+def test_stage_start_preserves_preconfigured_scan(stage_factory):
+    stage, controller = stage_factory()
+    assert stage.start_scan("z")
+    controller.start_scan.assert_called_once_with("X", is_single_axis_scan=None)

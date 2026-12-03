@@ -105,4 +105,4 @@ check never enables physical slab acquisition. A failed selector restoration
 retains ownership and requires recovery instead of reporting an idle camera.
 
 The complete commissioning checklist is available in
-:download:`Yooka slab qualification <../../../YOOKA_SLAB_QUALIFICATION.rst>`.
+:doc:`Yooka slab qualification </03_contributing/08_continuous_slab/yooka_slab_qualification>`.

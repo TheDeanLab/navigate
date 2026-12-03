@@ -1123,3 +1123,17 @@ def test_natural_stop_check_allows_serial_latency_without_host_stop(
     handle.stop()
     assert "1SCAN X=80" not in tiger.serial.commands
     assert "HALT" not in tiger.serial.commands
+
+
+def test_legacy_start_only_preserves_raster_configuration(tiger):
+    tiger.scanr(0.2, 0.8, 0.001, axis="Y")
+    tiger.scanv(0.1, 0.5, 4, 25, axis="Y")
+    tiger.serial.settings["1", "SCAN"].update(Y=1, Z=0, F=1)
+    before = deepcopy(tiger.serial.settings)
+    tiger.serial.mutations.clear()
+    tiger.start_scan("Y", is_single_axis_scan=None)
+    assert tiger.serial.mutations == ["1SCAN X=83"]
+    for key, values in before.items():
+        for field, value in values.items():
+            if key[1] != "SCAN" or field != "X":
+                assert tiger.serial.settings[key][field] == value

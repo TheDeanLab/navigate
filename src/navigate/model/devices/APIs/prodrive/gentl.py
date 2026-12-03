@@ -160,8 +160,9 @@ class GenTLConnection:
         harvester: Any,
         acquirer: Any,
         callback_base: type,
-        access_checks: tuple[Callable[[Any], bool], Callable[[Any], bool]]
-        | None = None,
+        access_checks: (
+            tuple[Callable[[Any], bool], Callable[[Any], bool]] | None
+        ) = None,
     ) -> None:
         self.lock = RLock()
         self._harvester, self._acquirer = harvester, acquirer
@@ -201,8 +202,9 @@ class GenTLConnection:
         expected_vendor: str | None = None,
         harvester_factory: Callable[[], Any] | None = None,
         callback_base: type | None = None,
-        access_checks: tuple[Callable[[Any], bool], Callable[[Any], bool]]
-        | None = None,
+        access_checks: (
+            tuple[Callable[[Any], bool], Callable[[Any], bool]] | None
+        ) = None,
     ) -> GenTLConnection:
         """Open one explicitly selected camera through its installed producer.
 
@@ -289,9 +291,9 @@ class GenTLConnection:
                 "cti_path": cti_path,
                 "api_version": api_version,
                 "genicam_version": genicam_version,
-                "producer_version": producer_version
-                if isinstance(producer_version, str)
-                else None,
+                "producer_version": (
+                    producer_version if isinstance(producer_version, str) else None
+                ),
                 "stream_count": len(acquirer.data_streams),
                 "minimum_buffers": _integer(
                     acquirer.min_num_buffers, "producer minimum buffers", 1
@@ -553,6 +555,37 @@ class GenTLConnection:
                 raise GenTLNodeError(
                     f"Configuration failed and was restored: {exc}"
                 ) from exc
+
+    def restore_failed_settings(self, owner: object, values: Mapping[str, Any]) -> None:
+        """Restore a retained settings snapshot while idle, then clear its latch.
+
+        The caller must retain the exact pre-operation values and shared owner.
+        A stream, outstanding lease or failed stop still forbids this operation.
+
+        Parameters
+        ----------
+        owner : object
+            Token retaining exclusive ownership after the failed transaction.
+        values : Mapping[str, Any]
+            Exact pre-operation feature values to restore and verify.
+        """
+        with self.lock:
+            self._require_owner(owner)
+            if (
+                self._active
+                or self._frames
+                or self._stop_failed
+                or self._queue_failures
+            ):
+                raise GenTLError("Confirm stream cleanup before restoring settings")
+            if not values:
+                raise ValueError("A retained settings snapshot is required")
+            for name, value in values.items():
+                self._node(name).value = value
+            for name, value in values.items():
+                if self.read_node(name) != value:
+                    raise GenTLNodeError(f"Feature {name} restoration readback differs")
+            self._rollback_failed = False
 
     def execute_node(self, owner: object, name: str) -> None:
         """Execute a documented camera command under the shared transaction lock."""

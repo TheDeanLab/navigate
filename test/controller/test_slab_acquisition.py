@@ -17,6 +17,7 @@ def bridge():
     bar = SimpleNamespace(
         is_acquiring=False,
         set_mode=MagicMock(),
+        get_mode=MagicMock(return_value="z-stack"),
         slab_progress=MagicMock(),
         view=SimpleNamespace(acquire_btn=MagicMock(), pull_down=MagicMock()),
     )
@@ -386,3 +387,26 @@ def test_explicit_backend_recovery_releases_bridge_only_after_confirmation(bridg
         )
     )
     assert not value.busy and not value.recovery_required
+
+
+def test_exit_during_retained_recovery_is_visible_and_not_deferred(bridge):
+    value, parent, jobs, _ = bridge
+    value.busy = value.recovery_required = True
+    value.request_id = "request"
+    assert value.block_legacy("exit")
+    assert not value._exit_pending and not jobs
+    assert (
+        "Exit was not performed"
+        in parent.continuous_slab_controller.handle_status.call_args.args[0]["error"]
+    )
+    value.handle_status(status(status="recovered", cleanup_safe=True, sequence=5))
+    parent.execute.assert_not_called()
+
+
+def test_prior_acquisition_mode_is_restored_after_slab(bridge):
+    value, parent, _, _ = bridge
+    value._set_controls(True)
+    value._set_controls(False)
+    assert [
+        c.args[0] for c in parent.acquire_bar_controller.set_mode.call_args_list
+    ] == ["continuous-slab", "z-stack"]

@@ -240,6 +240,7 @@ class SlabAcquisitionService:
         self._settings: dict[str, Any] | None = None
         self._plan: SlabPlan | None = None
         self._backend: SweepBackend | None = None
+        self._preflight_recovery: Callable[[], bool] | None = None
         self._coordinator: SweepCoordinator | None = None
         self._active = False
         self._recovery_required = False
@@ -328,8 +329,14 @@ class SlabAcquisitionService:
         if getattr(error, "recovery_required", False) is not True:
             return
         self._recovery_required = True
+        if self._settings is None:
+            self._settings = {"request_id": request_id}
         self._execution_allowed = False
-        self._non_device_recovery_errors = ("preflight: " + str(error),)
+        recovery = getattr(error, "recover", None)
+        self._preflight_recovery = recovery if callable(recovery) else None
+        self._non_device_recovery_errors = (
+            () if self._preflight_recovery else ("preflight: " + str(error),)
+        )
         if self._active_changed is not None:
             self._active_changed(True)
         self._payload(
@@ -348,6 +355,9 @@ class SlabAcquisitionService:
             if self.busy:
                 raise RuntimeError("Stop the active slab before creating a new preview")
             # A failed replacement preview must invalidate the previous token too.
+            self._backend = None
+            self._preflight_recovery = None
+            self._non_device_recovery_errors = ()
             self._settings = None
             self._plan = None
             self._execution_allowed = False
@@ -709,8 +719,9 @@ class SlabAcquisitionService:
                 raise RuntimeError("Wait for acquisition or recovery to finish")
             if not self._recovery_required:
                 return self.query_status()
-            if self._backend is None or not callable(
-                getattr(self._backend, "recover", None)
+            if self._preflight_recovery is None and (
+                self._backend is None
+                or not callable(getattr(self._backend, "recover", None))
             ):
                 raise RuntimeError(
                     "No recoverable backend is available; device recovery remains required"
@@ -734,9 +745,12 @@ class SlabAcquisitionService:
         error = None
         safe = False
         try:
-            safe = self._backend.recover() is True and all(
-                session.restored for session in self._backend.sessions
-            )
+            if self._preflight_recovery is not None:
+                safe = self._preflight_recovery() is True
+            else:
+                safe = self._backend.recover() is True and all(
+                    session.restored for session in self._backend.sessions
+                )
             if self._non_device_recovery_errors:
                 safe = False
                 raise RuntimeError(
@@ -748,7 +762,11 @@ class SlabAcquisitionService:
         except Exception as exc:
             error = str(exc)
         settings = self._settings or {}
-        if settings.get("backend") == "physical" and self._backend.sessions:
+        if (
+            settings.get("backend") == "physical"
+            and self._backend is not None
+            and self._backend.sessions
+        ):
             try:
                 from navigate.model.slab_manifest import _atomic_json
 
@@ -774,6 +792,8 @@ class SlabAcquisitionService:
         with self._lock:
             self._active = False
             self._recovery_required = not safe
+            if safe:
+                self._preflight_recovery = None
             self._plan = None
             self._execution_allowed = False
             if self._active_changed is not None:

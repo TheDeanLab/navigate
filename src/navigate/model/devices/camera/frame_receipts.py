@@ -51,10 +51,11 @@ class CameraReceiptState:
         self.origin: int | None = None
         self.issue: FrameIssue | None = None
         self.blocked_reason: str | None = None
+        self.legacy_cleanup_unconfirmed = False
 
     def arm(self, stream: FrameStream) -> None:
         """Bind the next capture before any images can arrive."""
-        if self.running or self.blocked_reason:
+        if self.running or self.blocked_reason or self.legacy_cleanup_unconfirmed:
             raise RuntimeError(
                 "Stop the current camera capture before arming receipts."
             )

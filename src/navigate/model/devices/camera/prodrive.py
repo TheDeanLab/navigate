@@ -93,6 +93,7 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
         self._owner = device_connection.owner_token
         self._claimed = False
         self._closed = False
+        self._readiness_restore: dict[str, Any] | None = None
         self._buffers: list[Any] = []
         self._pending: dict[int, tuple[FrameReceipt, Any]] = {}
         self._unissued: list[Any] = []
@@ -421,9 +422,13 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
         exposure = self._positive(exposure_time, "Exposure time") * 1e6
         with self._connection.lock:
             if self.is_acquiring:
-                if (
-                    self._connection.read_node("ExposureMode") == "Timed"
-                    and self._connection.read_node("ExposureTime") == exposure
+                if self._connection.read_node(
+                    "ExposureMode"
+                ) == "Timed" and math.isclose(
+                    self._connection.read_node("ExposureTime"),
+                    exposure,
+                    rel_tol=0.0,
+                    abs_tol=1e-3,
                 ):
                     return True
                 raise RuntimeError(
@@ -670,9 +675,11 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
         sequence = raw - self._origin
         if sequence != self._last_sequence + 1:
             self._issue = FrameIssue(
-                "camera_sequence_gap"
-                if sequence > self._last_sequence
-                else "counter_regression",
+                (
+                    "camera_sequence_gap"
+                    if sequence > self._last_sequence
+                    else "counter_regression"
+                ),
                 "Producer frame ID skipped, repeated or regressed; capture is invalid.",
             )
             frame.release()
@@ -705,7 +712,24 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
                 )
                 raise
 
-    def get_frame_receipts(self, timeout_ms: int = 0) -> FrameBatch:
+    def get_frame_receipts(
+        self, timeout_ms: int = 0, max_frames: int = 64
+    ) -> FrameBatch:
+        """Collect a bounded batch without exceeding retained producer capacity.
+
+        Parameters
+        ----------
+        timeout_ms : int
+            First-frame wait in milliseconds. Later fetches use the producer's
+            shortest bounded wait; a zero SDK timeout must not wait forever.
+        max_frames : int
+            Maximum receipts to collect, further limited by available buffers.
+
+        Returns
+        -------
+        FrameBatch
+            Available receipts and any latched transport or sequence fault.
+        """
         with self._connection.lock:
             if not self._receipts_enabled or self._stream is None:
                 raise RuntimeError("Frame receipts were not armed before capture")
@@ -715,6 +739,12 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
                 or timeout_ms < 0
             ):
                 raise ValueError("Receipt timeout must be a nonnegative integer")
+            if (
+                isinstance(max_frames, bool)
+                or not isinstance(max_frames, int)
+                or max_frames < 1
+            ):
+                raise ValueError("Receipt batch limit must be a positive integer")
             if self._issue:
                 return FrameBatch(
                     issues=(self._issue,),
@@ -735,36 +765,47 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
                     camera_count=self._last_sequence + 1,
                     status="error",
                 )
+            receipts = []
+            available = min(len(self._buffers), self._producer_capacity) - len(
+                self._pending
+            )
             try:
-                result = self._fetch(timeout_ms / 1000)
-                if result is None:
-                    return FrameBatch(
-                        camera_count=self._last_sequence + 1, status="timeout"
+                for index in range(min(max_frames, available)):
+                    result = self._fetch(timeout_ms / 1000 if index == 0 else 0.0)
+                    if result is None:
+                        break
+                    frame, sequence = result
+                    timestamp = (
+                        FrameTimestamp(
+                            frame.timestamp_ns, "camera", "producer_timestamp"
+                        )
+                        if frame.timestamp_ns is not None
+                        else FrameTimestamp(
+                            time.monotonic_ns(), "host_monotonic", "receipt_poll"
+                        )
                     )
-                frame, sequence = result
-                timestamp = (
-                    FrameTimestamp(frame.timestamp_ns, "camera", "producer_timestamp")
-                    if frame.timestamp_ns is not None
-                    else FrameTimestamp(
-                        time.monotonic_ns(), "host_monotonic", "receipt_poll"
+                    receipt = FrameReceipt(
+                        self._stream,
+                        sequence,
+                        sequence % len(self._buffers),
+                        sequence // len(self._buffers),
+                        timestamp,
+                        "gentl_frame_id_relative_to_first",
                     )
+                    self._pending[sequence] = (receipt, frame)
+                    self._unissued.remove(frame)
+                    receipts.append(receipt)
+                return FrameBatch(
+                    tuple(receipts),
+                    camera_count=self._last_sequence + 1,
+                    status="ready" if receipts else "timeout",
                 )
-                receipt = FrameReceipt(
-                    self._stream,
-                    sequence,
-                    sequence % len(self._buffers),
-                    sequence // len(self._buffers),
-                    timestamp,
-                    "gentl_frame_id_relative_to_first",
-                )
-                self._pending[sequence] = (receipt, frame)
-                self._unissued.remove(frame)
-                return FrameBatch((receipt,), camera_count=sequence + 1)
             except Exception as error:  # noqa: BLE001 - preserve SDK fault
                 self._issue = self._issue or FrameIssue(
                     "camera_transport_error", str(error)
                 )
                 return FrameBatch(
+                    tuple(receipts),
                     issues=(self._issue,),
                     camera_count=self._last_sequence + 1,
                     status="error",
@@ -780,9 +821,21 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
             if pending is None or pending[0] != receipt:
                 raise ValueError("Frame receipt is foreign, stale or already consumed")
             frame = pending[1]
-            frame.copy(target)
-            frame.release()
-            del self._pending[receipt.camera_sequence]
+            try:
+                frame.copy(target)
+            except Exception as error:
+                self._issue = self._issue or FrameIssue("camera_copy_error", str(error))
+                raise
+            finally:
+                try:
+                    frame.release()
+                except Exception as error:
+                    self._issue = self._issue or FrameIssue(
+                        "camera_release_error", str(error)
+                    )
+                    raise
+                else:
+                    del self._pending[receipt.camera_sequence]
 
     def close_image_series(self) -> None:
         """Stop after caller-owned receipts have been copied.
@@ -791,10 +844,15 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
         The acquisition coordinator must reconcile its expected count first.
         """
         with self._connection.lock:
-            if self._pending:
+            if self._pending and self._issue is None:
                 raise RuntimeError(
                     "Copy outstanding frame receipts before stopping the camera"
                 )
+            # Failed captures may discard remaining leases, but a failed queue
+            # keeps its exact frame for a later cleanup retry.
+            for sequence, (_, frame) in tuple(self._pending.items()):
+                frame.release()
+                del self._pending[sequence]
             if not self._claimed:
                 return
             for frame in tuple(self._unissued):
@@ -839,6 +897,7 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
         try:
             with self._idle():
                 selector = self._connection.read_node("TriggerSelector")
+                self._readiness_restore = {"TriggerSelector": selector}
                 try:
                     self._write({"TriggerSelector": "AcquisitionStart"})
                     acquisition_trigger = self._connection.read_node("TriggerMode")
@@ -848,6 +907,7 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
                     except Exception as error:
                         self._rollback_failed(error)
                         raise
+                self._readiness_restore = None
                 readbacks = read_yooka_readbacks(
                     self._connection,
                     timing_nodes=self.camera_parameters["hardware"].get("timing_nodes"),
@@ -858,5 +918,24 @@ class ProdriveYooka21FCamera(CameraBase, SharedCameraDevice):
                 )
         except Exception as error:
             if self._connection.cleanup_failed:
-                raise YookaReadinessError(str(error), recovery_required=True) from error
+                raise YookaReadinessError(
+                    str(error),
+                    recovery_required=True,
+                    recover=(
+                        self.recover_slab_readiness
+                        if getattr(self, "_readiness_restore", None)
+                        else None
+                    ),
+                ) from error
             raise
+
+    def recover_slab_readiness(self) -> bool:
+        """Retry only the selector restoration retained by this camera's preview."""
+        with self._connection.lock:
+            values = getattr(self, "_readiness_restore", None)
+            if not values:
+                raise RuntimeError("No retained readiness restoration is available")
+            self._connection.restore_failed_settings(self._owner, values)
+            self._connection.release(self._owner)
+            self._readiness_restore = None
+            return True

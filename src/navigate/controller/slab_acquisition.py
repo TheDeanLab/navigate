@@ -231,6 +231,18 @@ class SlabCommandBridge:
         return True
 
     def _block_legacy(self, command: str) -> None:
+        if command == "exit" and self.recovery_required:
+            self._exit_pending = False
+            self._forward(
+                {
+                    "request_id": self.request_id,
+                    "status": "failed",
+                    "recovery_required": True,
+                    "error": "Exit was not performed because cleanup remains unconfirmed. "
+                    "Resolve the reported recovery condition first.",
+                }
+            )
+            return
         if command in ("stop_acquire", "stop_stage", "exit"):
             if command == "exit":
                 self._exit_pending = True
@@ -248,6 +260,7 @@ class SlabCommandBridge:
     def _set_controls(self, active: bool) -> None:
         bar = self.parent.acquire_bar_controller
         if active:
+            self._previous_mode = bar.get_mode()
             bar.set_mode("continuous-slab")
             self.parent.set_mode_of_sub("continuous-slab")
             bar.is_acquiring = True
@@ -256,6 +269,10 @@ class SlabCommandBridge:
         else:
             self.parent.set_mode_of_sub("stop")
             bar.stop_acquire()
+            previous = getattr(self, "_previous_mode", None)
+            if previous is not None:
+                bar.set_mode(previous)
+                self._previous_mode = None
         menubar = getattr(getattr(self.parent, "view", None), "menubar", None)
         if menubar is None:
             return

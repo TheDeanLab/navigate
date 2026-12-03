@@ -457,7 +457,8 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
         Parameters
         ----------
         velocity_dict: dict
-            Speeds keyed by logical axis names, such as ``{'x': 0.12}``.
+            Speeds keyed by logical axes (``{'x': 0.12}``) or mapped physical
+            controller axes (``{'X': 0.12}``) for legacy callers.
             Linear speeds retain controller units of mm/s; theta uses degrees/s.
         percent : float
             Percent of maximum speed
@@ -478,7 +479,11 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
                 if not velocity_dict:
                     return False
                 mapped = {
-                    self.axes_mapping[axis]: speed
+                    (
+                        axis
+                        if axis in self.axes_mapping.values()
+                        else self.axes_mapping[axis]
+                    ): speed
                     for axis, speed in velocity_dict.items()
                 }
                 if len(mapped) != len(velocity_dict):
@@ -760,7 +765,7 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
         """
         try:
             axis = self.axes_mapping[axis]
-            self.asi_controller.start_scan(axis)
+            self.asi_controller.start_scan(axis, is_single_axis_scan=None)
         except (ASIException, ScanError, ValueError) as e:
             logger.exception(f"ASIException: {e}")
             return False

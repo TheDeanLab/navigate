@@ -1073,3 +1073,17 @@ def test_cancel_before_ni_creation_drains_without_fabricating_counts(setup):
     assert observations[-1].exposure_events is None
     setup.camera.get_frame_receipts.assert_not_called()
     setup.backend.daq.create_encoder_sweep.assert_not_called()
+
+
+def test_cancel_during_successful_return_finishes_guarded_cleanup(setup):
+    session = drained_natural_session(setup)
+    setup.positions["X"] = 3
+    check = MagicMock(side_effect=RuntimeError("cancel requested"))
+    session.set_cancel_check(check)
+    session.finalize_position(success=True)
+    check.assert_not_called()
+    assert session._check_cancel is check
+    assert session._position_speed_saved is None
+    assert session.evidence["return_final_error_um"] == 0
+    session.restore_polling()
+    assert session.restored

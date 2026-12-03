@@ -565,3 +565,30 @@ def test_unconfirmed_static_task_close_blocks_future_factory(ni_module, program)
         module.NIDAQ.wait_for_external_trigger("Bench/PFI0")
     with pytest.raises(RuntimeError, match="unconfirmed"):
         daq.create_encoder_sweep(program)
+
+
+def test_closed_task_gc_never_waits_for_ownership_lock(ni_module):
+    module, _, _ = ni_module
+    daq = _build_ni_daq(module)
+    other = _build_ni_daq(module)
+    assert daq._encoder_ownership_lock is other._encoder_ownership_lock
+    task = _FakeTask()
+    daq._close_legacy_task(task)
+    identity = id(task)
+    held = [task]
+    del task
+    done = threading.Event()
+
+    def collect():
+        held.clear()
+        gc.collect()
+        done.set()
+
+    with daq._encoder_ownership_lock:
+        thread = threading.Thread(target=collect, daemon=True)
+        thread.start()
+        assert done.wait(5), "GC tried to acquire the ownership lock"
+    thread.join(5)
+    with daq._encoder_ownership_lock:
+        daq._track_legacy_tasks()
+    assert identity not in daq._legacy_closed_refs

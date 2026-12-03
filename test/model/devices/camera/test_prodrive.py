@@ -227,9 +227,9 @@ def camera(monkeypatch):
     camera = ProdriveYooka21FCamera("scope", lease, config)
     yield camera, producer
     # Emulated blocked cases intentionally retain ownership; do not claim real cleanup.
-    producer.blocked = (
-        producer.fail_stop
-    ) = producer.fail_close = producer.stall_stop = False
+    producer.blocked = producer.fail_stop = producer.fail_close = (
+        producer.stall_stop
+    ) = False
     for frame in list(producer.held):
         frame.fail_release = False
         frame.release()
@@ -658,3 +658,75 @@ def test_setting_restore_recovers_dependent_frame_rate_and_enable(camera):
         if value.get("AcquisitionFrameRate") == 500.0
     )
     assert short_exposure < rate_restore
+
+
+@pytest.mark.parametrize("exposure_us", [123.0, 123.5, 800.0])
+def test_confirmed_exposure_roundtrip_is_accepted_without_writes(camera, exposure_us):
+    camera, producer = camera
+    camera.set_exposure_time(exposure_us / 1e6)
+    producer.values["ExposureTime"] = exposure_us
+    camera.initialize_image_series(ring(camera))
+    before = list(producer.writes)
+    assert camera.set_exposure_time(camera.get_exposure_time())
+    assert producer.writes == before
+    with pytest.raises(RuntimeError, match="cannot change"):
+        camera.set_exposure_time((exposure_us + 0.5) / 1e6)
+
+
+def test_copy_failure_releases_all_failed_capture_leases_and_allows_stop(camera):
+    camera, producer = camera
+    camera.arm_frame_receipts(FrameStream("copy-failure", "s", 0, "c"))
+    camera.initialize_image_series(ring(camera))
+    producer.frames = [ProducerFrame(producer, 1), ProducerFrame(producer, 2)]
+    batch = camera.get_frame_receipts()
+    assert len(batch.receipts) == 2
+    with pytest.raises(ValueError):
+        camera.copy_frame(batch.receipts[0], np.empty((1, 1), dtype="uint16"))
+    assert camera.get_frame_receipts().issues[0].code == "camera_copy_error"
+    camera.close_image_series()
+    assert not producer.held and not camera._pending and not camera.is_acquiring
+
+
+def test_batched_receipts_respect_limit_and_producer_capacity(camera):
+    camera, producer = camera
+    camera.arm_frame_receipts(FrameStream("batched", "s", 0, "c"))
+    camera.initialize_image_series(ring(camera, 4))
+    producer.frames = [ProducerFrame(producer, n) for n in range(6)]
+    first = camera.get_frame_receipts(max_frames=2)
+    second = camera.get_frame_receipts(max_frames=10)
+    assert [r.camera_sequence for r in first.receipts] == [0, 1]
+    assert [r.camera_sequence for r in second.receipts] == [2, 3]
+    assert len(producer.frames) == 2
+    for receipt in first.receipts + second.receipts:
+        camera.copy_frame(receipt, np.empty((64, 64), dtype="uint16"))
+    tail = camera.get_frame_receipts(max_frames=3)
+    assert [r.camera_sequence for r in tail.receipts] == [4, 5]
+    for receipt in tail.receipts:
+        camera.copy_frame(receipt, np.empty((64, 64), dtype="uint16"))
+
+
+def test_readiness_failure_exposes_retry_for_same_camera_owner(camera, monkeypatch):
+    from navigate.model.devices.camera.yooka_slab import YookaReadinessError
+
+    camera, producer = camera
+    producer.fail_write = lambda values: values.get("TriggerSelector") == "FrameStart"
+    with pytest.raises(YookaReadinessError) as error:
+        camera.get_slab_readiness(frame_period_ns=1000)
+    attempts = []
+
+    def restore(owner, values):
+        assert owner is producer.owner
+        attempts.append(dict(values))
+        if producer.fail_write:
+            raise RuntimeError("selector still unavailable")
+        producer.values.update(values)
+        producer.blocked = False
+
+    monkeypatch.setattr(producer, "restore_failed_settings", restore, raising=False)
+    with pytest.raises(RuntimeError, match="still unavailable"):
+        error.value.recover()
+    assert producer.owner is camera._owner
+    producer.fail_write = None
+    assert error.value.recover()
+    assert producer.owner is None and not producer.blocked
+    assert attempts == [{"TriggerSelector": "FrameStart"}] * 2

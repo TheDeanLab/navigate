@@ -154,9 +154,9 @@ Before enabling native start, implement and qualify the following together:
    broadening after composed reconstruction. Confirm long-run counts and disk
    throughput at the actual camera format and data volume.
 
-The existing `encoder qualification procedure <NI_ENCODER_QUALIFICATION.rst>`_,
-`cyclic qualification procedure <NI_CYCLIC_QUALIFICATION.rst>`_ and
-`Quest slab procedure <QUEST_SLAB_QUALIFICATION.rst>`_ remain applicable. Native
+The existing :doc:`encoder qualification procedure <ni_encoder_qualification>`,
+:doc:`cyclic qualification procedure <ni_cyclic_qualification>` and
+:doc:`Quest slab procedure <quest_slab_qualification>` remain applicable. Native
 line qualification adds to those measurements; it does not replace them.
 
 .. _ASI scan-module documentation: https://docs.asiimaging.com/scan_module

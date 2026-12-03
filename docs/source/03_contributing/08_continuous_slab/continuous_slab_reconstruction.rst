@@ -13,7 +13,7 @@ This is an offline developer workflow. Run it in the **navigate** Python
 environment, outside the acquisition worker and the Tk interface thread. The
 desktop acquisition path still saves native raw attempts; it does not invoke
 reconstruction automatically. Start with the synthetic acquisition described in
-`Continuous Slab software commissioning <CONTINUOUS_SLAB_ACQUISITION.rst>`_.
+:doc:`Continuous Slab software commissioning <continuous_slab_acquisition>`.
 
 Choose an output
 ----------------
@@ -361,8 +361,7 @@ establish an acceptable exposure, photon budget, or camera frame rate.
 Synthetic landmarks and independently reopened XML/HDF5/Zarr data test axis
 order, calibration, intensities, identities, masks, and failure handling. The
 format profile was checked against the `BDV 10.6.4 HDF5 writer`_ and
-`BDV 10.6.4 HDF5 reader`_; Zarr metadata follows `OME-NGFF 0.4`_. The subsequent `physical multiformat qualification
-<CONTINUOUS_SLAB_MULTIFORMAT_QUALIFICATION.rst>`_ exercised Fiji/BigStitcher Java
+`BDV 10.6.4 HDF5 reader`_; Zarr metadata follows `OME-NGFF 0.4`_. The subsequent :doc:`physical multiformat qualification <continuous_slab_multiformat_qualification>` exercised Fiji/BigStitcher Java
 readers and direct N5 viewing in Neuroglancer, including unsigned intensities
 and the different voxel-center conventions.
 
@@ -373,7 +372,7 @@ Record landmark residuals, overlap alignment, and point-spread-function (PSF)
 broadening. Confirm the display reader preserves unsigned intensities above
 32767 and interprets physical coordinates correctly. Keep these results separate
 from software tests and the electrical/camera checks in
-`Quest slab qualification <QUEST_SLAB_QUALIFICATION.rst>`_.
+:doc:`Quest slab qualification <quest_slab_qualification>`.
 
 .. _BDV 10.6.4 HDF5 writer: https://raw.githubusercontent.com/bigdataviewer/bigdataviewer-core/bigdataviewer-core-10.6.4/src/main/java/bdv/export/HDF5Access.java
 .. _BDV 10.6.4 HDF5 reader: https://raw.githubusercontent.com/bigdataviewer/bigdataviewer-core/bigdataviewer-core-10.6.4/src/main/java/bdv/img/hdf5/Hdf5ImageLoader.java

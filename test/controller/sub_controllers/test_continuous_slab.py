@@ -511,3 +511,17 @@ def test_preview_rounds_imaging_duration_without_changing_plan(ui):
     controller.handle_status(response)
     assert "10.18 s imaging time" in view.preview_summary.get()
     assert response["preview"]["imaging_seconds"] == 10.181818181818182
+
+
+@pytest.mark.parametrize("identity", ["", "user-specified-run"])
+def test_preview_freezes_identity_without_overwriting_automatic_choice(ui, identity):
+    controller, parent, view, _ = ui
+    view.variables["acquisition_id"].set(identity)
+    response = ready(ui, acquisition_id=identity or "generated-run")
+    assert controller._preview_settings["acquisition_id"] == (
+        identity or "generated-run"
+    )
+    assert view.variables["acquisition_id"].get() == identity
+    assert controller._collect_settings()["acquisition_id"] == identity
+    assert controller.preview()
+    assert parent.execute.call_args.args[1]["acquisition_id"] == identity

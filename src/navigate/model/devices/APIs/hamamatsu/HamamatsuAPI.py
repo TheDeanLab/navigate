@@ -1584,10 +1584,12 @@ class DCAM:
             stable,
             "dcam_transfer_count",
             "receipt_poll",
-            "SDK-owned checked copy is enabled; physical acceptance is pending."
-            if stable
-            else "Enable SDK-owned copy while idle; legacy attached buffers "
-            "have no stable-copy guarantee.",
+            (
+                "SDK-owned checked copy is enabled; physical acceptance is pending."
+                if stable
+                else "Enable SDK-owned copy while idle; legacy attached buffers "
+                "have no stable-copy guarantee."
+            ),
         )
 
     def arm_frame_receipts(self, stream: FrameStream) -> None:
@@ -2035,6 +2037,22 @@ class DCAM:
                 and not getattr(self, "_receipt_buffers_attached", False)
             ):
                 return True
+            if not state.enabled:
+                # Legacy callers may retry capture, but cannot switch to strict
+                # receipt ownership until both stop and release are confirmed.
+                state.legacy_cleanup_unconfirmed = True
+                state.blocked_reason = None
+                stopped = False
+                try:
+                    stopped = dcamcap_stop(self.__hdcam) > 0
+                    if stopped:
+                        state.running = False
+                finally:
+                    released = (
+                        dcambuf_release(self.__hdcam, DCAMBUF_ATTACHKIND_FRAME) > 0
+                    )
+                state.legacy_cleanup_unconfirmed = not (stopped and released)
+                return stopped and released
             try:
                 result = dcamcap_stop(self.__hdcam)
             except Exception:

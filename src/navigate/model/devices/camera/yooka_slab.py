@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from numbers import Real
 from typing import Any, Union
@@ -26,9 +26,16 @@ Scalar = Union[str, int, float, bool, None]
 class YookaReadinessError(RuntimeError):
     """Preserve shared ownership when a selector query cannot restore its state."""
 
-    def __init__(self, message: str, *, recovery_required: bool) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        recovery_required: bool,
+        recover: Callable[[], bool] | None = None,
+    ) -> None:
         super().__init__(message)
         self.recovery_required = recovery_required
+        self.recover = recover
 
 
 YOOKA_PROPERTIES = (

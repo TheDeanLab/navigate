@@ -229,6 +229,63 @@ not an optically measured trajectory. Larger row counts and the 600-frame
 batch ceiling remain limits enforced by software, not a claim that every
 allowed geometry has been exercised on hardware.
 
+Repeated longer upward-height stress test — December 3, 2026
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Acquisition source ``9af761be0`` completed four native slabs in one GUI/model
+session: forward, reverse, forward, reverse. Each used three rows at each of
+two heights, 100 frames per row, indexed raw Zarr disk writing and scope-only
+illumination. The nominal interval remained 100 ms (actual 101.818182 ms),
+with 10 ms requested exposure. No acquisition code changed for this test.
+
+.. list-table:: Repeated native GUI matrix
+   :header-rows: 1
+
+   * - Run
+     - Confirmed Tiger Z heights (µm)
+     - Encoder / trigger / exposure / camera / saved
+   * - Forward 1
+     - 9,753.5 → 9,773.5
+     - 600 / 600 / 600 / 600 / 600
+   * - Reverse 1
+     - 9,773.5 → 9,793.5
+     - 600 / 600 / 600 / 600 / 600
+   * - Forward 2
+     - 9,793.5 → 9,813.5
+     - 600 / 600 / 600 / 600 / 600
+   * - Reverse 2
+     - 9,813.5 → 9,833.5
+     - 600 / 600 / 600 / 600 / 600
+
+All five counts matched at 100 per row across 24 rows: 2,400 saved full-frame
+4096 × 2304 uint16 images. Every image was reopened and matched its capture
+SHA-256. Metadata checks covered stream identity, row/height/frame indices,
+view/channel and destination, signed spacing and planned coordinates, actual
+cadence, array axes/shape/dtype, and truthful host-receipt timestamp provenance.
+The metadata retained ``camera_order_unverified``; this is not optical
+frame-order or timing qualification.
+
+Eight native batches completed naturally without a host SCAN stop or HALT.
+Seven camera reinitializations succeeded after the initial capture; no USB
+image-delivery failure or Recover operation occurred. Four upward transitions
+of 20 µm gave a sampled Z span of 80.0 µm, including recorded transition
+samples, within the 2 mm restriction. Maximum sampled X return error was
+0.1 µm and outside-segment excursion was zero. These are controller readbacks,
+not continuous independent position measurements.
+
+The GUI closed cleanly and the original joystick mappings and motion settings
+were restored. Z remained at 9,833.5 µm. Disk capacity was bounded by auditing
+each of the first three slabs completely before deleting its redundant middle
+pixel chunks: 33,294,385,152 bytes reclaimed. First/last images from each row,
+all metadata, hashes and logs remain, with explicit ``PIXEL_RETENTION.json``
+markers identifying those datasets as partial pixel archives. The final
+600-frame reverse slab remains complete. Evidence and per-run audits are under
+``/home/mindspan/Downloads/usb4-diagnostics/native-raster-stress-20261203``.
+
+This matrix qualifies longer repeats of the installed three-row profile;
+it does not exercise the eight-row/600-frame-per-batch ceilings, indefinite
+USB reliability, other instruments or real illumination.
+
 Software validation
 ~~~~~~~~~~~~~~~~~~~
 

@@ -552,7 +552,7 @@ class ContinuousSlabController:
             self._render_preview(preview)
             self.view.status.set(
                 (
-                    "Physical — scope only. Nominal 100 ms; installed cadence approximately 101.8 ms. "
+                    "Physical — scope only. Nominal 100 ms (~101.8 ms). Rows/heights enabled; Tiger Z span ≤2 mm. Y/Z remain at the last row/height. "
                     if settings.get("backend") == "physical"
                     else "Simulation. "
                 )

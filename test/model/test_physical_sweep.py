@@ -59,20 +59,33 @@ def setup(monkeypatch):
     tiger.move_axis.side_effect = lambda axis, value: positions.__setitem__(
         axis, value / 10
     )
-    speeds = {"X": 1.34}
+    speeds = {axis: 1.34 for axis in "XYZ"}
+    corrections = {
+        (command, axis): 0.0 for command in ("BACKLASH", "OS") for axis in "XYZ"
+    }
 
     def acknowledge(command):
-        if command.startswith("S X="):
-            speeds["X"] = float(command.split("=")[1])
+        if command.startswith("S "):
+            speeds[command[2]] = float(command.split("=")[1])
+        elif command.startswith(("BACKLASH ", "OS ")):
+            name, assignment = command.split()
+            corrections[name, assignment[0]] = float(assignment.split("=")[1])
 
     tiger._scan_ack.side_effect = acknowledge
 
     def exchange(command, **kwargs):
-        if command == "S X?":
-            return f":A X={speeds['X']}"
+        if command.startswith("S "):
+            axis = command[2]
+            return f":A {axis}={speeds[axis]}"
+        if command.startswith(("BACKLASH ", "OS ")):
+            name, assignment = command.split()
+            axis = assignment[0]
+            return f":A {axis}={corrections[name, axis]}"
+        if command.startswith("J "):
+            return f":A {command[2]}=0"
         if command.startswith("RS "):
             return ":A N"
-        if command == "INFO X":
+        if command.startswith("INFO "):
             return "enc_backlash: 0\nenc_overshoot: 0"
         if command == "1SCANV T?":
             return ":A T=0"
@@ -87,7 +100,7 @@ def setup(monkeypatch):
     tiger.scan_state.return_value = "I"
     stage = SimpleNamespace(
         asi_controller=tiger,
-        axes_mapping={"z": "X", "x": "Z", "y": "Y"},
+        axes_mapping={"z": "X", "x": "Y", "y": "Z"},
         z_min=-10000,
         z_max=10000,
     )
@@ -772,18 +785,14 @@ def test_camera_delivery_watchdog_resets_on_progress_and_abort(setup, monkeypatc
     assert "camera_delivery_stall" not in session.evidence
 
 
-@pytest.mark.parametrize("offset,allowed", [(0.3, True), (-0.3, True), (0.31, False)])
-def test_scope_position_tolerance_accepts_decimal_boundary(setup, offset, allowed):
-    sweep = replace(setup.plan.sweeps[0], slow_um=-4735.3)
-    plan = replace(setup.plan, sweeps=(sweep,))
-    setup.positions["Z"] = -4735.3 + offset
-    setup.session.backend.sessions.clear()  # No prepared or armed hardware.
-    # The fixture's slow role maps to physical Z.
-    if allowed:
-        setup.session.backend.preflight(plan)
-    else:
-        with pytest.raises(ValueError, match="does not move"):
-            setup.session.backend.preflight(plan)
+@pytest.mark.parametrize("offset,moved", [(0.3, False), (-0.3, False), (0.31, True)])
+def test_row_position_deadband_accepts_decimal_boundary(setup, offset, moved):
+    setup.positions["Y"] = offset
+    setup.session.prepare()
+    assert (
+        any(call.args[0] == "Y" for call in setup.tiger.move_axis.call_args_list)
+        == moved
+    )
 
 
 def test_position_speed_mismatch_blocks_motion_and_retains_restore(setup):
@@ -808,3 +817,259 @@ def test_position_move_deadline_includes_slow_travel_time(setup, monkeypatch):
     monkeypatch.setattr(session, "_wait_position", wait)
     session.finalize_position(success=True)
     wait.assert_called_once_with(0, start=840, timeout=pytest.approx(13.4))
+
+
+def multi_plan(env, **changes):
+    """Return two rows at two physical heights with distinct sweep identities."""
+    sweeps = tuple(
+        replace(
+            env.plan.sweeps[0],
+            sweep_id=i,
+            row_index=i % 2,
+            height_index=i // 2,
+            slow_um=(i % 2) * 20,
+            height_um=(i // 2) * 30,
+            **changes,
+        )
+        for i in range(4)
+    )
+    env.backend.sessions.clear()
+    return replace(env.plan, sweeps=sweeps)
+
+
+def test_all_sweeps_checked_before_motion(setup):
+    plan = multi_plan(setup)
+    plan = replace(
+        plan, sweeps=(*plan.sweeps[:-1], replace(plan.sweeps[-1], fast_start_um=9990))
+    )
+    with pytest.raises(ValueError, match="envelope"):
+        setup.backend.preflight(plan)
+    setup.tiger.move_axis.assert_not_called()
+    setup.tiger._scan_ack.assert_not_called()
+
+
+@pytest.mark.parametrize("height", [2000, -2000, float("nan")])
+def test_entire_height_span_rejected_before_motion(setup, height):
+    plan = multi_plan(setup)
+    plan = replace(
+        plan, sweeps=(*plan.sweeps[:-1], replace(plan.sweeps[-1], height_um=height))
+    )
+    with pytest.raises(ValueError):
+        setup.backend.preflight(plan)
+    setup.tiger.move_axis.assert_not_called()
+
+
+@pytest.mark.parametrize("directions", [(1, 1, 1, 1), (-1, -1, -1, -1), (1, -1, 1, -1)])
+@pytest.mark.parametrize("descending", [False, True])
+def test_physical_rows_heights_prepare_in_order_and_restore(
+    setup, directions, descending
+):
+    plan = multi_plan(setup)
+    plan = replace(
+        plan,
+        sweeps=tuple(
+            replace(
+                sweep,
+                signed_step_um=direction * 1.4,
+                fast_end_um=direction * 12.6,
+                height_um=30 - sweep.height_um if descending else sweep.height_um,
+            )
+            for sweep, direction in zip(plan.sweeps, directions)
+        ),
+    )
+    setup.backend.height_window_um = None
+    setup.backend.preflight(plan)
+    for i, sweep in enumerate(plan.sweeps):
+        spec = replace(
+            setup.session.spec,
+            sweep=sweep,
+            position_index=i,
+            stream=replace(setup.session.spec.stream, sweep_id=str(i)),
+            destination_bounds=(4, 1, 1, 10),
+        )
+        session = setup.backend.create_session(spec, 8)
+        setup.scan.closed = False
+        session.prepare()
+        program = setup.tiger.prepare_scan.call_args.args[1]
+        assert program.expected_encoder_pulses == 10
+        assert program.stop_mm == pytest.approx(directions[i] * 0.0133)
+        assert setup.positions["Y"] == sweep.slow_um
+        assert setup.positions["Z"] == sweep.height_um
+        assert session.evidence["ni_program"]["expected_frames"] == 10
+        assert session.evidence["position_index"] == i
+        assert session._transition_saved == {}
+        setup.dcam.start_acquisition.assert_not_called()
+        cleanup(session)
+    assert setup.backend.confirmed_context()["ni_program"]["expected_frames"] == 10
+    assert len(setup.backend.sessions) == 4
+
+
+@pytest.mark.parametrize("axis,index", [("Y", 1), ("Z", 2)])
+def test_cancel_during_transition_stops_and_restores_before_next_sweep(
+    setup, axis, index
+):
+    plan = multi_plan(setup)
+    setup.backend.height_window_um = None
+    setup.backend.preflight(plan)
+    session = setup.backend.create_session(
+        replace(setup.session.spec, sweep=plan.sweeps[index]), 8
+    )
+    moving = [False]
+
+    def move(moved_axis, value):
+        assert moved_axis == axis
+        moving[0] = True
+
+    setup.tiger.move_axis.side_effect = move
+    original = setup.tiger._scan_ack.side_effect
+
+    def ack(command):
+        if command == "HALT":
+            moving[0] = False
+        else:
+            original(command)
+
+    setup.tiger._scan_ack.side_effect = ack
+    setup.tiger._scan_exchange.side_effect = lambda command, **kwargs: (
+        ":A B"
+        if command == f"RS {axis}?" and moving[0]
+        else setup.exchange(command, **kwargs)
+    )
+
+    def cancel():
+        if moving[0]:
+            raise RuntimeError("cancelled during height transition")
+
+    session.set_cancel_check(cancel)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        session.prepare()
+    assert axis in session._transition_saved
+    setup.tiger.prepare_scan.assert_not_called()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()
+    with pytest.raises(RuntimeError, match="owns"):
+        setup.backend.create_session(
+            replace(setup.session.spec, sweep=plan.sweeps[3]), 8
+        )
+    assert setup.backend.recover()
+    assert not session._transition_saved
+    setup.tiger._scan_ack.assert_any_call("HALT")
+    assert len(setup.tiger.move_axis.call_args_list) == 1
+
+
+def test_height_window_cannot_be_reset_by_second_preflight(setup):
+    setup.backend.sessions.clear()
+    setup.positions["Z"] = 1
+    with pytest.raises(ValueError, match="preflight height window"):
+        setup.backend.preflight(setup.plan)
+
+
+def test_unknown_axis_mapping_rejects_rows(setup):
+    setup.backend.sessions.clear()
+    setup.backend.stage.axes_mapping["x"] = "Z"
+    with pytest.raises(ValueError, match="mapped"):
+        setup.backend.preflight(setup.plan)
+
+
+def test_xy_not_subject_to_height_cap(setup):
+    setup.backend.sessions.clear()
+    sweep = replace(
+        setup.plan.sweeps[0], fast_start_um=8000, fast_end_um=8012.6, slow_um=-8000
+    )
+    setup.backend.preflight(replace(setup.plan, sweeps=(sweep,)))
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_transition_restore_failure_retains_owner_and_settings(setup):
+    setup.positions["Y"] = 10
+    setup.session.prepare()
+    setup.session._transition_saved = {"Z": {"BACKLASH": 0.01}}
+    setup.session._stage_stopped = False
+    with pytest.raises(RuntimeError, match="motor stop"):
+        setup.session._restore_transition_settings()
+    original = setup.tiger._scan_ack.side_effect
+
+    def fail_restore(command):
+        if command == "BACKLASH Z=0.010000":
+            raise RuntimeError("restore rejected")
+        original(command)
+
+    setup.tiger._scan_ack.side_effect = fail_restore
+    with pytest.raises(RuntimeError, match="restore rejected"):
+        setup.backend.recover()
+    assert setup.tiger._physical_sweep_owner is setup.session
+    assert setup.session._transition_saved
+    setup.tiger._scan_ack.side_effect = original
+    assert setup.backend.recover()
+    assert setup.session._transition_saved == {}
+
+
+@pytest.mark.parametrize("phase", ["transition", "armed"])
+def test_nonfinite_row_readback_never_arms_hardware(setup, monkeypatch, phase):
+    # Inject a read failure after the initial all-axis stationary check.
+    monkeypatch.setattr(setup.session, "_verify_stationary", lambda: None)
+    values = iter([float("nan")] if phase == "transition" else [0.0, float("nan")])
+    setup.tiger.get_axis_position_um.side_effect = lambda axis: (
+        next(values) if axis == "Y" else setup.positions[axis]
+    )
+    with pytest.raises(RuntimeError, match="Nonfinite|not confirmed"):
+        setup.session.prepare()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()
+    setup.tiger.prepare_scan.assert_not_called()
+
+
+@pytest.mark.parametrize("axis", list("XYZ"))
+@pytest.mark.parametrize("phase", ["preflight", "prepare", "arm_camera"])
+def test_manual_inputs_must_remain_disabled(setup, axis, phase):
+    if phase == "preflight":
+        setup.backend.sessions.clear()
+    elif phase == "arm_camera":
+        setup.session.prepare()
+    original = setup.tiger._scan_exchange.side_effect
+    setup.tiger._scan_exchange.side_effect = lambda command, **kw: (
+        f":A {axis}=2" if command == f"J {axis}?" else original(command, **kw)
+    )
+    with pytest.raises(RuntimeError, match="joystick"):
+        if phase == "preflight":
+            setup.backend.preflight(setup.plan)
+        else:
+            getattr(setup.session, phase)()
+    setup.dcam.start_acquisition.assert_not_called()
+    if phase != "arm_camera":
+        setup.tiger.move_axis.assert_not_called()
+
+
+def test_changed_height_blocks_even_the_first_row_move(setup):
+    setup.positions.update(Y=10, Z=1)
+    with pytest.raises(ValueError, match="height window"):
+        setup.session.prepare()
+    setup.tiger.move_axis.assert_not_called()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()
+
+
+def test_cancel_before_fast_approach_does_not_start_motion(setup):
+    setup.session._stage_stopped = True
+
+    def cancel():
+        raise RuntimeError("cancelled before approach")
+
+    setup.session.set_cancel_check(cancel)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        setup.session._move_position(5, start=0)
+    setup.tiger.move_axis.assert_not_called()
+    assert setup.session._position_speed_saved == 1.34
+    setup.session._restore_position_speed()
+    assert setup.session._position_speed_saved is None
+
+
+def test_cancel_before_ni_creation_drains_without_fabricating_counts(setup):
+    session = setup.session
+    assert session.ni is None and not session._capture_started
+    session.inhibit_outputs()
+    observations = [session.collect_status(8) for _ in range(10)]
+    assert observations[-1].camera_done
+    assert observations[-1].camera_frames == 0
+    assert observations[-1].position_events is None
+    assert observations[-1].frame_launches is None
+    assert observations[-1].exposure_events is None
+    setup.camera.get_frame_receipts.assert_not_called()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()

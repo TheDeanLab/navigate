@@ -576,6 +576,9 @@ class SweepCoordinator:
             report_progress("preparing")
             check_cancel()
             session = self.backend.create_session(spec, options.ring_capacity)
+            bind_cancel = getattr(session, "set_cancel_check", None)
+            if callable(bind_cancel):
+                bind_cancel(check_cancel)
             started_ns = clock_now()
             writer = self.writer_factory(path, spec, caps, options, session.clock)
             _save_json(

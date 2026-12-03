@@ -3,9 +3,9 @@
 - Saved: 2026-11-27.
 - Last hardware/results update: 2026-12-02.
 - Repository baseline reviewed for this plan: `40834ba2e`.
-- Status: phases 1–10 have the software implementation described below, except native pixel-saving execution. A restricted physical encoder backend is now connected to Window → Continuous Slab for the installed Tiger/NI/Quest setup: one scope-only sweep at the nominal 100 ms interval. Stop/recovery verification, independent exposure reconciliation and production indexed writing are implemented. GUI hardware acceptance is recorded below; independent illumination inhibition, additional physical modes, optical quality and Fiji/BDV acceptance remain open.
+- Status: phases 1–10 have the software implementation described below, except native pixel-saving execution. A restricted physical encoder backend is now connected to Window → Continuous Slab for the installed Tiger/NI/Quest setup: scope-only rows and heights at the nominal 100 ms interval. Stop/recovery verification, independent exposure reconciliation and production indexed writing are implemented. GUI hardware acceptance is recorded below; independent illumination inhibition, additional physical modes, optical quality and Fiji/BDV acceptance remain open.
 - Purpose: preserve the implementation plan from the discussion and track incremental delivery.
-- Current work: diagnose intermittent USB frame delivery and an isolated excess-edge failure. The captured vendor USB stop wait subsequently returned; the new retained-operation timeout and explicit recovery passed a controlled delay test with real hardware, followed by successful capture. Counted GUI acquisitions and production saving are recorded below. Other physical modes remain blocked.
+- Current work: implement scope-only physical rows/heights and qualify them; the first multi-height GUI run was interrupted by concurrent use of the stage; exclusive-access forward, reverse and alternating-row tests subsequently passed. Transition cancellation validation is recorded below. Also diagnose intermittent USB frame delivery and an isolated excess-edge failure. The captured vendor USB stop wait subsequently returned; the new retained-operation timeout and explicit recovery passed a controlled delay test with real hardware, followed by successful capture. Counted GUI acquisitions and production saving are recorded below. Other physical modes remain blocked.
 - Scope: continuous fast sweeps, slow-axis slab coverage, multiple physical sample heights, both encoder-triggered and cyclic DAQ timing, and calibrated reconstruction.
 - Hardware: installed ASI Tiger with `ENC_INT_2`, PXIe-6738/6612 and Hamamatsu ORCA-Quest 2. The December bench uses full-frame USB3 readout without a frame grabber. CoaXPress and future Prodrive Yooka 21F operation remain separate, unqualified targets.
 
@@ -667,12 +667,212 @@ with `sha256.json` digest
 `c00f33605b34e1d9276c23b2c1cbf4f82a7043a51d72d760920dfd9716a242a4`. Raw Zarr images remain outside Git.
 The user's pre-existing GUI configuration edit remained unchanged.
 
+### Multi-row and multi-height GUI implementation — 2026-12-02
+
+The physical adapter now executes the existing GUI's frozen row/height plan,
+with one Quest view/channel, encoder timing, 2–600 frames **per sweep**, nominal
+100 ms (installed approximately 101.818 ms), 10 ms exposure, production indexed
+Zarr writing, and scope-only illumination. Navigate `z/y/z2` map to physical
+Tiger `X/Y/Z`. Forward, reverse and Alternate rows plans share this path;
+physical resume, multiple channels/views, focus, cyclic and native raster remain
+blocked. No remote push is requested for this change.
+
+Before any motion, every sweep's fast envelope and row/height target is checked
+against calibration and configured travel limits. X/Y have no added 2 mm cap.
+The entire planned physical Z range, including its starting position, must fit
+in 1,999 µm plus 0.5 µm monitoring margin at each end. This is a maximum excursion
+window, not cumulative travel. No Z return is attempted after cancellation.
+Keep calibrated absolute Z bounds appropriate to the actual specimen/setup.
+
+Between sweeps, the prior writer and devices must finish verified cleanup.
+Row/height motion occurs with the camera stopped and NI tasks closed, uses a
+checked speed of at most 0.1 mm/s, and requires idle/settled target readback.
+The controller's existing Y/Z speed, backlash and overshoot are retained;
+corrections are temporarily zeroed and internal encoder corrections checked,
+then settings restored after verified stop. The installed Z axis had 10 µm
+backlash before this test. Its requested 0.099 mm/s move speed read back as
+0.098952 mm/s; restoration permits one installed Z speed quantum (0.00015 mm/s).
+No settings are saved to flash. X retains its existing successful-sweep return;
+Y/Z stay at the last row/height. This is sequential per-sweep orchestration, not
+native rastering or an optimized continuous serpentine return path.
+
+A coordinator cancellation callback now interrupts blocking positioning. Stop
+checks all controller axes when no prepared SCAN owns the motion, and retains
+unrestored transition settings/ownership for Recover. Per-session evidence now
+includes sweep/stream identity, row/height and writer position indices,
+per-sweep NI budgets, measured Y/Z positions before arming, and transition
+samples/settings. The root NI example uses the first sweep's budget instead of
+the incorrect slab-total budget.
+
+#### Partial physical result and unexpected motion
+
+The real GUI planned two rows at Y −6231.5/−6211.5 µm and two heights at
+Z 3069.2/3089.2 µm, with 20 frames per forward sweep. Three sweeps completed
+naturally with no host-issued stop, retaining 60 full-frame images:
+
+| Sweep | Row / height indices | Encoder / trigger / exposure / camera / saved | Pixel checksums | Measured Y / Z (µm) |
+| --- | --- | --- | --- | --- |
+| 0 | 0 / 0 | 20 / 20 / 20 / 20 / 20 | 20 verified | −6231.5 / 3069.2 |
+| 1 | 1 / 0 | 20 / 20 / 20 / 20 / 20 | 20 verified | −6211.5 / 3069.2 |
+| 2 | 0 / 1 | 20 / 20 / 20 / 20 / 20 | 20 verified | −6231.5 / 3089.3 |
+
+All three X returns had zero measured outside-segment excursion and zero final
+return error. Reopened Zarr records had distinct destination position indices
+0/1/2 and matching row/height identities. Their `planned_position_um` values are
+specimen-relative image centers, not absolute Tiger coordinates; the independent
+verifier checks the calibrated sweep origin and signed fast direction.
+
+During the fourth sweep's Y positioning, readback moved outside its commanded
+segment; acquisition stopped before camera/NI arming. Cleanup initially could
+not confirm all motors stopped, retained ownership, and **Recover hardware**
+subsequently verified cleanup. The partial run is not a complete slab or a
+passing hardware matrix. The original three successful sweep records remain
+intact; no attempt was overwritten.
+
+After recovery, Y and Z changed by much more than the requested transition.
+Raw serial queries confirmed Z near 13,451.2 µm, about 10,382 µm above the original
+3069.2 µm position. Coordinates continued changing after Navigate closed while
+the diagnostic client sent only queries. The operator reported being away from
+the lab and no known other operator. The initial harness did not record every
+transmitted command. The operator subsequently confirmed that **another person was in the lab using the stage**.
+The concurrent use explains why this run cannot qualify autonomous row/height
+behavior; the observations do not establish an uncommanded hardware fault.
+A scan-planning limit is not an independent hardware motion interlock.
+
+For containment, the diagnostic saved manual input assignments X=2, Y=3, Z=22,
+set each `J axis=0`, verified zero readbacks and issued HALT. Coordinates then
+stabilized near X −1704.2, Y −4287.5, Z 13451.2 µm during the recorded idle window.
+No large return move or flash save was performed. A later idle check found Z
+already re-enabled (`J Z=22`). After the user explicitly requested joystick
+restoration, X=2 and Y=3 were restored and all three assignments verified; the
+controller was released to the person in the lab. No device-acquisition tests
+were run until the user subsequently confirmed exclusive access. `manual-input-restoration.json` records that handoff. ASI
+documents the commands at <https://docs.asiimaging.com/commands/joystick>.
+
+The final backend additionally requires zero X/Y/Z manual-input assignments at
+preflight, prepare and camera arming. This guard is covered by software tests;
+no further physical run was attempted while the other person used the stage.
+Testing was held until the user confirmed exclusive access; the resumed
+results below supersede that hold. Commissioning references and absolute Z
+limits were refreshed from the then-current safe stage position, without a
+return to the old Z reference. Optical overlap/focus and reconstruction remain
+separately unqualified.
+
+Artifacts, raw partial Zarr data, recovery evidence, raw serial snapshots and
+the independent 60-frame verification are retained under
+`/home/mindspan/Downloads/usb4-diagnostics/gui-multirow-height-20261202-192522/`.
+The first diagnostic verifier compared specimen-relative records to absolute
+stage positions and rejected that comparison; it was corrected to use calibrated
+image-center coordinates. Pixel checksum comparison was unchanged.
+
+#### Resumed exclusive-access validation
+
+The user subsequently confirmed that the other person had finished and the
+stage was at a vertically safe position, and authorized further device tests.
+Fresh initial positions were X −1704.4, Y −4287.8, Z 5975.4 µm. The local
+commissioning calibration was rebased there, with Z limits 4976.4–6974.4 µm;
+no return to the earlier Z location was commanded. Manual assignments X=2,
+Y=3, Z=22 were recorded, set to zero and verified before reopening the GUI.
+The current backend, including the manual-input and height-change guards,
+was loaded into a new real Navigate/controller/model process.
+
+The following full slabs completed naturally. Each row/height is a separate
+production Zarr sweep. All encoder / trigger / exposure / camera / saved counts
+matched; every raw pixel checksum and the distinct writer destinations were
+independently checked. No successful sweep issued a host SCAN stop or HALT.
+
+| Run | Sweeps × frames | Row spacing | Height spacing/order | Verified frames |
+| --- | --- | --- | --- | ---: |
+| `forward-2x2-exclusive` | 4 × 20, forward | 20 µm | 20 µm, ascending | 80 |
+| `reverse-2x2-exclusive` | 4 × 20, reverse | 20 µm | 20 µm, descending | 80 |
+| `alternating-2x2-wide` | 4 × 100, alternating rows | 800 µm | 500 µm, ascending | 400 |
+| `warmup-after-drain-fix` | 2 × 20, forward | 20 µm | One height | 40 |
+| `after-transition-cancel` | 4 × 20, reverse | 20 µm | 20 µm, descending | 80 |
+
+The wider plan initially requested 10% height overlap, which correctly failed
+preview because a 500 µm step provides less than that overlap with this field
+of view. It was changed to a 5% minimum before acquisition; no motion occurred
+for the rejected preview. The reverse run's external monitoring process exited
+with code 143 before writing its summary. The still-running GUI reported Slab
+complete, all four durable attempt results were complete, and independent data
+verification passed. The GUI/model was not restarted for that monitoring issue.
+
+The first transition-cancel test stopped a Z move before camera/NI arming and
+retained an empty cancelled attempt with verified cleanup. It exposed an
+unnecessary 30-second abort-drain timeout: no NI executor had been created, but
+closure was not recognized until after the drain. The final code now marks that
+unallocated NI ownership as closed when inhibition is requested, allowing the
+empty camera drain to finish. Unmeasured feedback counts remain `None`, not
+invented zero counts. A regression test checks that no camera or DAQ call is
+made by this path. The original timeout record is retained.
+
+After reloading the fix, a two-row warmup, another cancellation during a Z
+move, and a complete reverse 2 × 2 slab ran in the **same Navigate/model
+process**. Cancellation issued one HALT about 0.275 s after its request and
+verified cleanup in 2.788 s, compared with 32.259 s before the fix. The Z samples
+confirmed busy motion when cancellation occurred. There was no automatic
+position return, no later move in the cancelled attempt, no drain timeout, and
+no cleanup error or need for Recover. The intentionally cancelled attempt has
+zero camera/saved frames and unmeasured NI counters (`None`); it is not marked
+complete. Recover after retained transition-setting failures is separately
+covered by software tests. The subsequent 80-frame reverse slab completed
+without restarting Navigate.
+
+In total, **680 full-frame images across 18 successful sweeps** were reopened
+and checksum verified in the exclusive-access tests. Sixteen camera
+reinitializations were confirmed across the two GUI/model lifetimes (the reload
+was required to test the drain fix). Measured Z positions across the completed
+runs spanned **5975.4–6475.6 µm, or 500.2 µm**. Maximum sampled transition
+excursions outside commanded segments were 0.4 µm on Y and 0.2 µm on Z.
+
+The test GUI closed cleanly. Final idle X/Y/Z readbacks were
+−1704.1/−4277.9/5975.5 µm. Speed, backlash and overshoot were restored: X/Y speed
+1.286250 mm/s and zero corrections; Z speed 1.286377 mm/s, backlash 0.010000 mm
+and zero overshoot. The original joystick assignments X=2, Y=3, Z=22 were
+restored and verified. No further motion or flash save was commanded.
+
+Final software validation is separate from those device observations:
+
+- **223 focused tests passed** after the drain fix, covering the physical
+  adapter, coordinator, service and Continuous Slab controller.
+- **1,511 related tests passed, 14 deselected** on the final code across
+  physical/synthetic slab execution, receipts/writing/manifests, NI, ASI and
+  Hamamatsu adapters. Log: `final-drain-regression.log`.
+- The preceding broad row/height run passed **5,949 tests, 8 skipped,
+  23 deselected**, in 791.61 s, with `PYTHONPATH=src`, coverage/addopts disabled
+  and `-m 'not hardware and not integration'`. It covered `test/model`,
+  `test/controller`, `test/tools` and `test/view`, excluding the two previously
+  documented environment-sensitive popup/galvo modules. It predates only the
+  small empty-NI-drain fix and its new regression test; the final-code checks
+  above cover that change. Log: `software-regression-final.log`. This is a
+  selected-suite result, not a claim that all repository/environment tests pass.
+- Black, compilation, RST parsing and `git diff --check` passed. Current Ruff
+  reported the same seven pre-existing findings reproduced from HEAD in the
+  physical adapter/test files; no new finding was introduced.
+- The pre-existing user edit in `src/navigate/config/gui_configuration.yml`
+  remained byte-for-byte unchanged (SHA-256
+  `ece81f88a15c1641cb12589f917fa96cf3f26c83e2a5597324e7fee0cc0c7e8d`) and is
+  excluded from this commit.
+
+`multirow-height-audit.json`, `transition-cancel-audit.json`,
+`final-stage-state.json`, per-run independent verification, UI/event records,
+and `frozen-final/sha256.json` retain the evidence. That 168-file frozen index
+has SHA-256 `c97274bb9eb86d2e10994ff575144349d39c5192bd9a8d8fad5aced8b82a19d1`.
+The diagnostic file named
+`all-tiger-commands.jsonl` records calls through the public `send_command`
+method; internal transactional stop commands are in `stop-commands.jsonl`.
+These are complementary logs, not a complete serial-wire trace. Raw Zarr images
+remain outside Git. No remote push was requested.
+
+These tests use scope-only output and verify acquisition bookkeeping, not
+optical overlap, focus or specimen reconstruction.
+
 ### Remaining physical gates
 
 1. Diagnose the missing USB frames, intermittent restart failure and isolated excess-edge observation. The controlled stop delay and subsequent capture passed, but do not establish the root cause or a reliable fix for the vendor USB wait. Complete additional fault injections for disconnected/unresponsive devices, camera overrun and writer/storage failure; distinguish software tests from physical observations.
 2. Verify saved zero-correction retention after a normal cold controller power cycle. The existing flash acknowledgement and serial reconnect do not establish cold-boot retention.
 3. Wire and qualify independent illumination inhibition before using real light. Actual illumination, galvo/focus behavior, moving beads/PSF, optical calibration, overlap and reconstructed Fiji/BDV output remain unqualified.
-4. Implement and qualify physical resume, multiple rows/heights, slow/height moves, cyclic timing, native raster line events, simultaneous views, CoaXPress and Yooka/dual-Apollo separately. These modes remain blocked by the installed physical profile. Observe the physical Tiger Z travel restriction of at most 2 mm.
+4. Extend multi-row/height commissioning to representative specimens and longer repeated slabs under exclusive stage access; the engineering GUI matrix above passed. Implement and qualify physical resume, cyclic timing, native raster line events, multiple channels/views, CoaXPress and Yooka/dual-Apollo separately; those modes remain blocked. Observe the physical Tiger Z travel restriction of at most 2 mm.
 
 Software regressions for the two hardware fixes are separate from the physical
 measurements above. The post-fix DAQ/ASI suite passed **928 tests**, including

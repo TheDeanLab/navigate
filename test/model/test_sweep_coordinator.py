@@ -615,3 +615,36 @@ def test_final_position_only_allowed_after_verified_writer_checkpoint(
     )
     assert decisions == [close_ok]
     assert result.complete == close_ok
+
+
+def test_cancel_check_interrupts_blocking_prepare_and_prevents_next_row(tmp_path):
+    """Physical positioning can raise the same cancellation as the frame loop."""
+    backend = SyntheticSweepBackend()
+    create = backend.create_session
+    cancelled = [False]
+
+    def wrapped_create(spec, ring_capacity):
+        session = create(spec, ring_capacity)
+
+        def bind(check):
+            def prepare():
+                cancelled[0] = True
+                check()
+                raise AssertionError("Cancellation did not interrupt positioning")
+
+            session.prepare = prepare
+
+        session.set_cancel_check = bind
+        return session
+
+    backend.create_session = wrapped_create
+    result = SweepCoordinator(backend).run_slab(
+        make_slab(multi=True),
+        tmp_path / "cancel-transition",
+        "cancel-transition",
+        cancelled=lambda: cancelled[0],
+    )
+    assert result.cancelled and not result.complete
+    assert len(result.attempts) == 1
+    for name in CLEANUP_METHODS:
+        assert any(event[1] == name for event in backend.trace)

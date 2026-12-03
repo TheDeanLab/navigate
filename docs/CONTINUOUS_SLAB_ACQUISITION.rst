@@ -4,7 +4,7 @@ Continuous Slab: software commissioning
 The separate Continuous Slab mode in **navigate** previews calibrated fast
 sweeps, slow-axis rows, and physical sample heights. It provides deterministic
 simulation and a restricted physical encoder profile for the installed
-Tiger/NI/Quest setup. The physical profile uses scope-only output and one sweep;
+Tiger/NI/Quest setup. The physical profile uses scope-only output across rows and heights;
 other physical acquisition modes remain unavailable. Software tests do not
 establish camera, stage, optical or storage performance. Hardware acceptance
 results and remaining work are recorded in
@@ -69,14 +69,27 @@ must go only to the oscilloscope for this profile.
    A configuration that uses real camera/stage devices but ``daq.hardware.type:
    Synthetic`` cannot run this profile. Do not start in Virtual Devices mode.
    Close separate bench scripts and other device-control applications first.
+   With the stage stopped, use the ASI controller console to record ``J X?``,
+   ``J Y?`` and ``J Z?``, then set ``J X=0``, ``J Y=0`` and ``J Z=0`` and verify
+   zero readbacks. Close the console before opening Navigate. Preflight,
+   positioning and camera arming reject enabled manual inputs. Do not save these
+   temporary assignments to flash. See `ASI JOYSTICK documentation
+   <https://docs.asiimaging.com/commands/joystick>`_.
+   Restore the recorded input assignments only after acquisition is stopped and
+   the manual controls are known to be safe. Software ownership cannot exclude
+   motion from a joystick, another controller interface or external inputs.
 2. Open Window -> Continuous Slab. Load the installed commissioning calibration,
    including the current slow/height coordinates. Do not use the synthetic
    demonstration calibration: its image dimensions and axis scale differ.
-3. Choose one view and channel, one slow row and one height, encoder timing,
-   mechanical pitch 1.400 micrometers, 10 Hz and 10 ms exposure. Leave focus
-   commands blank. Choose forward or reverse direction and a volume producing
-   2 to 600 frames. The slow and height targets must match current positions;
-   this profile moves only the fast axis.
+3. Choose one view and channel, encoder timing, mechanical pitch 1.400
+   micrometers, 10 Hz and 10 ms exposure. Leave focus commands blank. Set
+   specimen bounds and slow overlap to cover multiple rows. Choose automatic
+   heights, an absolute height list, or a start/end/step range. Each fast sweep
+   must contain 2 to 600 frames. Forward, reverse and Alternate rows traversal
+   use the same checked per-sweep acquisition path.
+   The installed roles are Navigate ``z`` -> Tiger X (fast), ``y`` -> Tiger Y
+   (rows), and ``z2`` -> Tiger Z (heights). Height entries are absolute
+   coordinates in micrometers, not offsets from the current position.
 4. Select ``physical`` and check the scope-only wiring confirmation. The
    nominal 100 ms setting is explicitly normalized in the frozen preview to
    the installed 13.75 micrometers/s speed: approximately 101.8 ms per encoder
@@ -85,13 +98,59 @@ must go only to the oscilloscope for this profile.
    frame count, installed cadence and Readiness report. The backend verifies
    camera format, axis mapping, all-controller idle state, saved zero X
    corrections and encoder calibration before enabling acquisition. It does
-   not change stage tuning or save temporary scan settings to flash.
+   not change settings during preview or save temporary settings to flash.
 6. Acquire the frozen preview. The camera uses external positive-edge triggers;
    exposure activity comes from Timing Output 1. The production writer saves
    indexed Zarr frames and manifests. The backend records measured encoder,
    trigger and exposure counts alongside camera and saved-frame counts.
    ``hardware-evidence.json`` adds hardware/session details without rewriting
    the immutable initial manifest.
+
+The December 2 GUI tests completed forward and reverse 2 by 2 slabs, plus
+alternating rows with 800 micrometer row spacing and 500 micrometer height
+spacing. Encoder, trigger, exposure, camera and saved counts matched, and all
+saved pixel checksums passed. An earlier run was interrupted by another person
+using the stage, so reserve exclusive use before acquisition. These are
+scope-only acquisition checks; optical overlap and focus remain unqualified.
+
+Physical row and height transitions
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Preflight checks **every sweep** against calibrated and configured travel limits
+before motion. Tiger X and Y can use their configured travel ranges. Only
+physical Tiger Z has the additional 2 mm excursion cap: the current Z position
+and every planned height must fit within a 1,999 micrometer span, leaving a
+0.5 micrometer readback guard at each end. This is an excursion limit, not a
+cumulative-distance allowance. The frozen window is checked again before each
+height transition and during its measured motion. A new run uses its current
+position and requested heights; preserve appropriate absolute Z limits in the
+commissioning calibration as well.
+
+Each sweep finishes, drains, closes its writer, validates counts, and completes
+cleanup before another row or height can begin. Between sweeps the NI outputs
+are closed and the camera is stopped. Row/height moves use at most 0.1 mm/s,
+verify motor idle and settling within 0.3 micrometers, and reject measured travel
+outside the commanded segment by more than 0.5 micrometers. Their speed,
+backlash and overshoot settings are read first; corrections are temporarily
+zeroed, including internal encoder readback, then restored after confirmed
+stop. Tiger Z speed restoration allows one installed encoder speed quantum
+(0.00015 mm/s). No settings are saved to controller flash.
+
+Cancel also interrupts positioning between sweeps. A cancellation before NI
+task creation completes an empty drain without waiting for nonexistent outputs;
+unmeasured counters remain explicitly unknown. Cleanup stops any moving
+owned axis, restores retained settings only after confirmed stop, and prevents
+the next sweep if cleanup fails. Recover hardware retries that cleanup without
+starting a move. After a successful sweep, X returns to its pre-sweep position;
+Y and Z remain at the last acquired row and height. Cancel does not automatically
+return any axis. Alternate rows changes fast acquisition direction but still
+uses these conservative dark returns, rather than native continuous rastering.
+
+Each session in ``hardware-evidence.json`` identifies its sweep, capture stream,
+row, height, saved position index and per-sweep NI frame budget. It includes
+measured Y/Z positions before arming and transition samples/settings. Each
+sweep retains its own raw array, validity mask and frame records; the destination
+position index distinguishes physical row/height pairs.
 
 The installed scope profile enables a 5.12 microsecond hardware input filter
 on the encoder trigger and all three feedback counters. The requested width is
@@ -225,10 +284,10 @@ the latest recovery outcome and device evidence separately from the original
 failed attempt. If that record cannot be saved, ownership remains held and
 Recover hardware can be retried after resolving the storage problem.
 
-Physical resume, multiple rows/heights, focus motion, cyclic timing,
-simultaneous cameras and native raster are blocked for this installed profile.
-They require additional backend work and physical acceptance beyond the initial
-scope-only single-sweep GUI path.
+Physical resume, multiple views/channels, focus motion, cyclic timing,
+simultaneous cameras and native raster remain blocked for this installed profile.
+They require additional backend work and physical acceptance beyond the
+scope-only encoder rows/heights path.
 
 Plan traversals and shared passes
 ---------------------------------

@@ -1,7 +1,7 @@
 """Restricted installed Quest/Tiger/NI encoder acquisition for scope commissioning.
 
 This adapter reuses the model's device connections. It is deliberately limited
-to the recorded 1.4 um, approximately 101.8 ms, single-sweep configuration;
+to the recorded 1.4 um, approximately 101.8 ms, encoder-sweep configuration;
 scope-only wiring is an explicit operator assertion, not a measured interlock.
 """
 
@@ -124,7 +124,7 @@ def scope_encoder_program(frames: int) -> EncoderProgram:
 
 
 class PhysicalEncoderBackend:
-    """Use exclusively reserved model devices for one scope-only encoder sweep.
+    """Use exclusively reserved model devices for scope-only encoder rows and heights.
 
     Parameters
     ----------
@@ -159,6 +159,7 @@ class PhysicalEncoderBackend:
         self.clock = MonotonicSweepClock()
         self.sessions: list[PhysicalEncoderSession] = []
         self.plan: SlabPlan | None = None
+        self.height_window_um: tuple[float, float] | None = None
 
     @property
     def tiger(self) -> Any:
@@ -186,6 +187,15 @@ class PhysicalEncoderBackend:
             if self.tiger._scan_exchange(f"RS {axis}?") != ":A N":
                 raise RuntimeError(f"Tiger {axis} is busy or unreadable")
 
+    def _manual_inputs_disabled(self) -> None:
+        """Require manual motion sources to be disabled for exclusive scans."""
+        for axis in "XYZ":
+            value = number_assignment(self.tiger._scan_exchange(f"J {axis}?"), axis)
+            if value != 0:
+                raise RuntimeError(
+                    f"Disable Tiger {axis} joystick input before physical slab acquisition"
+                )
+
     def _validate_sweep(self, sweep: SweepPlan) -> None:
         if not 2 <= sweep.frame_count <= 600:
             raise ValueError("Scope commissioning supports 2 to 600 frames")
@@ -207,15 +217,29 @@ class PhysicalEncoderBackend:
             or getattr(self.tiger, "_physical_sweep_owner", None) is not None
         ):
             raise RuntimeError("Previous physical sweep requires recovery")
-        if len(plan.sweeps) != 1 or plan.request.timing_mode != "encoder":
-            raise ValueError("Scope commissioning supports one encoder sweep only")
+        if not plan.sweeps or plan.request.timing_mode != "encoder":
+            raise ValueError("Scope commissioning requires encoder sweeps")
         if (
-            plan.calibration.roles.fast != "z"
-            or self.stage.axes_mapping.get("z") != "X"
+            len({s.view.view_id for s in plan.sweeps}) != 1
+            or len({s.channel for s in plan.sweeps}) != 1
+            or plan.request.view_groups
         ):
-            raise ValueError("Scope profile requires Navigate z mapped to Tiger X")
-        sweep = plan.sweeps[0]
-        self._validate_sweep(sweep)
+            raise ValueError("Scope profile requires one sequential view and channel")
+        roles = plan.calibration.roles
+        if roles.fast != "z" or any(
+            self.stage.axes_mapping.get(role) != axis
+            for role, axis in (
+                (roles.fast, "X"),
+                (roles.slow, "Y"),
+                (roles.height, "Z"),
+            )
+        ):
+            raise ValueError(
+                "Scope profile requires fast/row/height mapped to Tiger X/Y/Z"
+            )
+        for sweep in plan.sweeps:
+            self._validate_sweep(sweep)
+            self._validate_targets(plan, sweep)
         if not callable(getattr(self.daq, "create_encoder_sweep", None)):
             raise ValueError("A real shared NI DAQ is required")
         if getattr(self.camera, "is_acquiring", False):
@@ -245,21 +269,51 @@ class PhysicalEncoderBackend:
         if caps.card_address != "1" or caps.encoder_counts_per_mm != 100000:
             raise ValueError("Unexpected Tiger card or encoder calibration")
         self._all_axes_idle()
+        self._manual_inputs_disabled()
         self._corrections()
-        for role, target in (
-            (plan.calibration.roles.slow, sweep.slow_um),
-            (plan.calibration.roles.height, sweep.height_um),
+        height = self.tiger.get_axis_position_um("Z")
+        heights = [height, *(s.height_um for s in plan.sweeps)]
+        if not all(math.isfinite(value) for value in heights):
+            raise ValueError("Nonfinite Tiger Z position")
+        # Reserve the segment-check tolerance inside the operator's 2 mm cap.
+        if max(heights) - min(heights) > 1999.0:
+            raise ValueError("Tiger Z height travel must remain within 2 mm")
+        if self.height_window_um is None:
+            self.height_window_um = (min(heights) - 0.5, max(heights) + 0.5)
+        elif not all(
+            self.height_window_um[0] <= h <= self.height_window_um[1] for h in heights
         ):
-            axis = self.stage.axes_mapping.get(role)
-            if axis is None or not math.isclose(
-                self.tiger.get_axis_position_um(axis),
-                target,
-                rel_tol=0.0,
-                # Preserve the 0.3 um limit at decimal readback boundaries.
-                abs_tol=0.3 + 1e-9,
-            ):
-                raise ValueError(f"Scope profile does not move the {role} axis")
+            raise ValueError("Tiger Z moved outside the preflight height window")
         self.plan = plan
+
+    def _limits(self, plan: SlabPlan, role: str) -> tuple[float, float]:
+        """Intersect calibrated travel with configured stage limits."""
+        lo, hi = plan.calibration.axis(role).limits_um
+        return (
+            max(lo, getattr(self.stage, f"{role}_min", lo)),
+            min(hi, getattr(self.stage, f"{role}_max", hi)),
+        )
+
+    def _validate_targets(self, plan: SlabPlan, sweep: SweepPlan) -> None:
+        """Reject any unsafe sweep before the first move in the slab."""
+        roles = plan.calibration.roles
+        for role, target in (
+            (roles.slow, sweep.slow_um),
+            (roles.height, sweep.height_um),
+        ):
+            lo, hi = self._limits(plan, role)
+            if not math.isfinite(target) or not lo + 0.5 <= target <= hi - 0.5:
+                raise ValueError(f"Physical {role} target exceeds configured limits")
+        end = sweep.fast_start_um + math.copysign(
+            (sweep.frame_count - 0.5) * 1.4, sweep.signed_step_um
+        )
+        lo, hi = self._limits(plan, roles.fast)
+        margin = 0.01375 * 22 + 50
+        if not all(math.isfinite(v) for v in (sweep.fast_start_um, end)) or (
+            min(sweep.fast_start_um, end) - margin < lo
+            or max(sweep.fast_start_um, end) + margin > hi
+        ):
+            raise ValueError("Physical scan envelope exceeds configured limits")
 
     def describe(self, sweep: SweepPlan) -> SweepCapabilities:
         self._validate_sweep(sweep)
@@ -290,6 +344,7 @@ class PhysicalEncoderBackend:
             "simulation": False,
             "scope_only": True,
             "independent_inhibit_qualified": False,
+            "manual_inputs_required_disabled": ["X", "Y", "Z"],
             "encoder_spacing_um": 1.4,
             "speed_um_s": 13.75,
             "nominal_period_ns": 100000000,
@@ -297,8 +352,10 @@ class PhysicalEncoderBackend:
             "camera_serial": "000473",
             "position_quality": "planned_encoder_lattice_not_optically_qualified",
             "sessions": [session.evidence for session in self.sessions],
+            "height_window_um": self.height_window_um,
+            "end_position_policy": "X returns after each successful sweep; Y/Z stay at last row/height",
             "ni_program": scope_encoder_program(
-                self.plan.total_frames if self.plan else 1
+                self.plan.sweeps[0].frame_count if self.plan else 1
             ).to_dict(),
         }
 
@@ -359,8 +416,16 @@ class PhysicalEncoderSession:
         self.allow_return = False
         self._stage_stopped = False
         self._position_speed_saved: float | None = None
+        self._transition_saved: dict[str, dict[str, float]] = {}
+        self._check_cancel: Callable[[], None] = lambda: None
         self.restored = False
         self.evidence: dict[str, Any] = {
+            "sweep_id": spec.sweep.sweep_id,
+            "stream": asdict(spec.stream),
+            "position_index": spec.position_index,
+            "row_index": spec.sweep.row_index,
+            "height_index": spec.sweep.height_index,
+            "ni_program": scope_encoder_program(spec.sweep.frame_count).to_dict(),
             "host_stop_issued": False,
             "return_samples": [],
         }
@@ -369,23 +434,43 @@ class PhysicalEncoderSession:
     def tiger(self) -> Any:
         return self.backend.tiger
 
-    def _busy(self) -> bool:
-        reply = self.tiger._scan_exchange("RS X?")
+    def set_cancel_check(self, check: Callable[[], None]) -> None:
+        """Bind cancellation for blocking positioning.
+
+        Parameters
+        ----------
+        check : callable
+            Coordinator check that raises its cancellation exception on request.
+        """
+        self._check_cancel = check
+
+    def _busy(self, axis: str = "X") -> bool:
+        reply = self.tiger._scan_exchange(f"RS {axis}?")
         if reply not in (":A N", ":A B"):
-            raise RuntimeError(f"Unconfirmed X busy response: {reply!r}")
+            raise RuntimeError(f"Unconfirmed {axis} busy response: {reply!r}")
         return reply == ":A B"
 
     def _wait_position(
-        self, target: float, *, start: float, timeout: float = 5
+        self, target: float, *, start: float, timeout: float = 5, axis: str = "X"
     ) -> None:
         lo, hi = sorted((start, target))
         deadline, stable = time.monotonic() + timeout, None
         while True:
-            position, busy = self.tiger.get_axis_position_um("X"), self._busy()
+            self._check_cancel()
+            position, busy = self.tiger.get_axis_position_um(axis), self._busy(axis)
             now = time.monotonic()
-            self.evidence["return_samples"].append(
-                {"time": now, "position_um": position, "busy": busy}
-            )
+            sample = {"time": now, "position_um": position, "busy": busy}
+            if axis == "X":
+                self.evidence["return_samples"].append(sample)
+            else:
+                self.evidence["transitions"][-1]["samples"].append(sample)
+                if (
+                    axis == "Z"
+                    and not self.backend.height_window_um[0]
+                    <= position
+                    <= self.backend.height_window_um[1]
+                ):
+                    raise RuntimeError("Tiger Z exceeded the preflight height window")
             if (
                 not math.isfinite(position)
                 or not lo - 0.500001 <= position <= hi + 0.500001
@@ -416,9 +501,35 @@ class PhysicalEncoderSession:
             b.suspend_polling()
             self._polling_suspended = True
         b._all_axes_idle()
+        b._manual_inputs_disabled()
         b._corrections()
         self._verify_stationary()
         self.origin_um = self.tiger.get_axis_position_um("X")
+        sweep = self.spec.sweep
+        b._validate_targets(b.plan, sweep)
+        # Reject an externally changed height before moving even the row axis.
+        height = self.tiger.get_axis_position_um("Z")
+        if not b.height_window_um[0] <= height <= b.height_window_um[1]:
+            raise ValueError("Tiger Z moved outside the preflight height window")
+        for axis, target in (("Y", sweep.slow_um), ("Z", sweep.height_um)):
+            self._check_cancel()
+            position = self.tiger.get_axis_position_um(axis)
+            if axis == "Z" and not all(
+                b.height_window_um[0] <= value <= b.height_window_um[1]
+                for value in (position, target)
+            ):
+                raise ValueError("Tiger Z moved outside the preflight height window")
+            if not math.isfinite(position):
+                raise RuntimeError(f"Nonfinite Tiger {axis} transition position")
+            if abs(position - target) > 0.3 + 1e-9:
+                self._move_transition(axis, target, start=position)
+        self.evidence["armed_positions_um"] = {
+            axis: self.tiger.get_axis_position_um(axis) for axis in "YZ"
+        }
+        for axis, target in (("Y", sweep.slow_um), ("Z", sweep.height_um)):
+            actual = self.evidence["armed_positions_um"][axis]
+            if not math.isfinite(actual) or abs(actual - target) > 0.300001:
+                raise RuntimeError(f"Tiger {axis} target not confirmed before arming")
         self.ni = b.daq.create_encoder_sweep(
             scope_encoder_program(self.spec.sweep.frame_count)
         )
@@ -465,6 +576,7 @@ class PhysicalEncoderSession:
         self.ni.prepare()
 
     def arm_camera(self) -> None:
+        self.backend._manual_inputs_disabled()
         self._require_camera_stop_acknowledged()
         camera = self.backend.camera
         dcam = self.backend.dcam
@@ -720,7 +832,11 @@ class PhysicalEncoderSession:
 
     def inhibit_outputs(self) -> None:
         self._inhibited = True
-        if self.ni is not None and not self._ni_closed:
+        if self.ni is None:
+            # Positioning can be cancelled before any NI executor is created.
+            # There are no owned output tasks to close; permit the empty drain.
+            self._ni_closed = True
+        elif not self._ni_closed:
             # The request line is UNCONNECTED in this profile. Closing tasks
             # and writing verified safe values is necessary to suppress TTL.
             if not self.ni.close():
@@ -732,11 +848,14 @@ class PhysicalEncoderSession:
         deadline, stable, previous = time.monotonic() + timeout, None, None
         while True:
             self.backend._all_axes_idle()
-            position = self.tiger.get_axis_position_um("X")
-            if not math.isfinite(position):
-                raise RuntimeError("Nonfinite Tiger X position")
+            position = tuple(self.tiger.get_axis_position_um(axis) for axis in "XYZ")
+            if not all(math.isfinite(value) for value in position):
+                raise RuntimeError("Nonfinite Tiger position")
             now = time.monotonic()
-            if previous is not None and abs(position - previous) <= 0.1:
+            if previous is not None and all(
+                abs(value - prior) <= 0.100001
+                for value, prior in zip(position, previous)
+            ):
                 stable = now if stable is None else stable
                 if now - stable >= 0.2:
                     self._stage_stopped = True
@@ -768,7 +887,7 @@ class PhysicalEncoderSession:
                         "Cannot stop controller with another prepared scan owner"
                     )
                 self.tiger.resynchronize_scan_replies(timeout_s=0.5)
-                if self._busy():
+                if any(self._busy(axis) for axis in self.tiger.default_axes_sequence):
                     self.allow_return = False
                     self.evidence["host_stop_issued"] = True
                     self.tiger._scan_ack("HALT")
@@ -897,6 +1016,7 @@ class PhysicalEncoderSession:
         if self.scan is not None:
             self.scan.restore()
         self._restore_position_speed()
+        self._restore_transition_settings()
         if self.saved_t is not None:
             self.tiger._scan_ack(f"1SCANV T={self.saved_t:.6f}")
             actual = number_assignment(self.tiger._scan_exchange("1SCANV T?"), "T")
@@ -910,6 +1030,81 @@ class PhysicalEncoderSession:
         if self._claimed:
             self.backend._corrections()
         self._stage_restored = True
+
+    def _restore_transition_settings(self) -> None:
+        """Retain row/height settings until stopped and verified restored."""
+        if self._transition_saved and not self._stage_stopped:
+            raise RuntimeError(
+                "Confirm motor stop before restoring transition settings"
+            )
+        for axis, values in list(self._transition_saved.items()):
+            for command, saved in values.items():
+                self.tiger._scan_ack(f"{command} {axis}={saved:.6f}")
+                actual = number_assignment(
+                    self.tiger._scan_exchange(f"{command} {axis}?"), axis
+                )
+                tolerance = 0.00015 if axis == "Z" and command == "S" else 1e-8
+                if not math.isclose(actual, saved, rel_tol=0.0, abs_tol=tolerance):
+                    raise RuntimeError(f"Tiger {axis} {command} restoration mismatch")
+            del self._transition_saved[axis]
+
+    def _move_transition(self, axis: str, target: float, *, start: float) -> None:
+        """Move a row/height with outputs dark and temporary zero corrections."""
+        role = (
+            self.backend.plan.calibration.roles.slow
+            if axis == "Y"
+            else self.backend.plan.calibration.roles.height
+        )
+        lo, hi = self.backend._limits(self.backend.plan, role)
+        if not all(math.isfinite(v) and lo <= v <= hi for v in (start, target)):
+            raise ValueError(f"Tiger {axis} transition exceeds configured limits")
+        saved = {
+            command: number_assignment(
+                self.tiger._scan_exchange(f"{command} {axis}?"), axis
+            )
+            for command in ("S", "BACKLASH", "OS")
+        }
+        if not all(math.isfinite(v) for v in saved.values()) or saved["S"] <= 0:
+            raise RuntimeError(f"Invalid Tiger {axis} settings snapshot")
+        self._transition_saved[axis] = saved
+        for command in ("BACKLASH", "OS"):
+            self.tiger._scan_ack(f"{command} {axis}=0")
+            if (
+                number_assignment(self.tiger._scan_exchange(f"{command} {axis}?"), axis)
+                != 0
+            ):
+                raise RuntimeError(f"Tiger {axis} zero {command} unconfirmed")
+        info = self.tiger._scan_exchange(f"INFO {axis}", multiline=True)
+        for name in ("enc_backlash", "enc_overshoot"):
+            match = re.search(rf"{name}\s*:\s*(-?\d+)", info)
+            if match is None or int(match[1]) != 0:
+                raise RuntimeError(f"Tiger {axis} zero {name} unconfirmed")
+        speed = min(saved["S"], 0.099 if axis == "Z" else 0.1)
+        self.tiger._scan_ack(f"S {axis}={speed:.6f}")
+        actual = number_assignment(self.tiger._scan_exchange(f"S {axis}?"), axis)
+        if not 0 < actual <= 0.100001 or abs(actual - speed) > 0.00015:
+            raise RuntimeError(f"Tiger {axis} transition speed mismatch")
+        self.evidence.setdefault("transitions", []).append(
+            {
+                "axis": axis,
+                "start_um": start,
+                "target_um": target,
+                "speed_mm_s": actual,
+                "saved_settings": saved,
+                "samples": [],
+            }
+        )
+        self._check_cancel()
+        self._stage_stopped = False
+        self.tiger.move_axis(axis, target * 10)
+        self._wait_position(
+            target,
+            start=start,
+            timeout=abs(target - start) / (actual * 1000) + 5,
+            axis=axis,
+        )
+        self._stage_stopped = True
+        self._restore_transition_settings()
 
     def _restore_position_speed(self) -> None:
         """Restore a temporary move speed only after confirmed motor stop."""
@@ -938,6 +1133,7 @@ class PhysicalEncoderSession:
         self.evidence.setdefault("position_moves", []).append(
             {"start_um": start, "target_um": target, "speed_mm_s": actual}
         )
+        self._check_cancel()
         self._stage_stopped = False
         self.tiger.move_axis("X", target * 10)
         self._wait_position(

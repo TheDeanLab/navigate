@@ -78,9 +78,26 @@ class SlabInstrument:
         stage = data["stage"]
         _fields(
             stage,
-            {"adapter", "axes", "encoder_output", "encoder_counts_per_mm"},
+            {"adapter", "axes", "encoder_output", "encoder_counts_per_mm"}
+            | (
+                {"fixed_height_um", "adapter_settings"} & set(stage)
+                if isinstance(stage, dict)
+                else set()
+            ),
             "stage",
         )
+        if "fixed_height_um" in stage:
+            height = stage["fixed_height_um"]
+            if (
+                isinstance(height, bool)
+                or not isinstance(height, (int, float))
+                or not math.isfinite(height)
+            ):
+                raise ValueError("stage.fixed_height_um must be finite")
+        if "adapter_settings" in stage and not isinstance(
+            stage["adapter_settings"], dict
+        ):
+            raise ValueError("stage.adapter_settings must be a mapping")
         _fields(stage["axes"], {"fast", "slow", "height"}, "stage.axes")
         axes = list(stage["axes"].values())
         if (

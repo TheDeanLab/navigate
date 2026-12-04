@@ -110,7 +110,7 @@ class StageBase(ABC):
         stage_configuration = configuration["configuration"]["microscopes"][
             microscope_name
         ]["stage"]
-        if type(stage_configuration["hardware"]) == ListProxy:
+        if isinstance(stage_configuration["hardware"], (list, ListProxy)):
 
             #: list: List of stage axes available.
             self.axes = list(stage_configuration["hardware"][device_id]["axes"])

@@ -312,6 +312,8 @@ def test_non_asi_stage_and_non_dcam_camera_use_only_defined_interfaces(monkeypat
             calls.append("motion.release")
 
     class Stage(SlabStageAdapter):
+        supports_encoder_frame_events = True
+
         def __init__(self, **kwargs):
             self.connection = kwargs["stage"]
 

@@ -784,6 +784,119 @@ The Newport `ESP302 Motion Controller <https://www.newport.com/f/esp30x-3-axis-d
 
 ---------------
 
+.. _zaber_stages:
+
+Zaber Stages
+------------
+
+**navigate** supports Zaber ASCII controllers through the optional
+`Zaber Motion Library <https://software.zaber.com/motion-library/>`_. The stage
+driver uses the standard movement, stop, software-limit, and position-monitoring
+interfaces. Multiple microscope definitions can share one serial connection.
+
+Install the dependency in the same Python environment as **navigate**:
+
+.. code-block:: console
+
+    pip install "navigate-micro[zaber]"
+
+For a source checkout, use ``pip install -e ".[zaber]"`` instead.
+
+1. Connect the controller and use Zaber Launcher to identify its serial port,
+   device address, and output numbers. Configure and reference the stages there.
+2. Close the connection in Zaber Launcher before starting **navigate**.
+3. Select :guilabel:`Zaber ASCII Controller` in the configurator. Set the port,
+   controller address, software axes, and output mapping.
+4. Set each linear axis's limits in **micrometres**. A 0--300 mm stage uses
+   ``0.0`` and ``300000.0``. Keep the other microscope axes configured using
+   their existing hardware or synthetic stages.
+
+The following stage section configures an X-MCC2-T8N2 at address 2 on COM4
+with two LDQ0300C-AE53T10A stages. Output 1 controls ``x`` and output 2 controls
+``y``. The serial number is an optional identity check; replace it when using
+a different controller. Merge this section into the appropriate microscope.
+
+.. code-block:: yaml
+
+    stage:
+      hardware:
+        - type: zaber.ZaberStage
+          port: COM4
+          baudrate: 115200
+          timeout: 0.25
+          device_number: 2
+          serial_number: "157208"
+          axes: [x, y]
+          axes_mapping: [1, 2]
+          motion_timeout: 60.0
+      x_min: 0.0
+      x_max: 300000.0
+      y_min: 0.0
+      y_max: 300000.0
+      x_offset: 0.0
+      y_offset: 0.0
+      flip_x: false
+      flip_y: false
+
+``device_number`` is the controller's ASCII address, not its serial number.
+``axes_mapping`` contains one-based output numbers on that controller. Omit the
+mapping to use outputs 1, 2, and so on in software-axis order. Rotary stages
+must map to ``theta`` and use degrees.
+
+Startup identifies devices without moving, homing, activating, or changing
+speed, acceleration, or tuning. An unreferenced axis rejects movement; reference
+it in Zaber Launcher before use. Existing controller travel limits remain in
+effect even if **navigate** software limits are disabled. ``timeout`` bounds
+individual responses; ``motion_timeout`` bounds blocking moves and stops the
+affected outputs if the deadline expires. Multi-axis moves start each output
+before waiting, but do not provide hardware-synchronized trajectories.
+
+Hardware qualification
+~~~~~~~~~~~~~~~~~~~~~~
+
+The repository includes an opt-in stress test for two linear stages with a clear
+0--300 mm travel envelope. It tests full-range moves, steps from 10 micrometres
+down to 1 nanometre, concurrent monitoring, stopping, and reconnection. Encoder
+readback measures controller behavior; it does not establish absolute physical
+positioning accuracy or prove that a commanded nanometre step is resolved.
+
+Run only after checking the travel envelope and closing other serial clients.
+For the example hardware, these PowerShell commands run a ten-minute test at
+100 mm/s and save the measurements as JSON:
+
+.. code-block:: powershell
+
+    $env:PYTHONPATH = "src"
+    $env:NAVIGATE_ZABER_PORT = "COM4"
+    $env:NAVIGATE_ZABER_ADDRESS = "2"
+    $env:NAVIGATE_ZABER_SERIAL = "157208"
+    $env:NAVIGATE_ZABER_DURATION = "600"
+    $env:NAVIGATE_ZABER_MAX_SPEED = "100"
+    pytest -p no:cov -o addopts= -m hardware test/model/devices/stages/test_zaber_hardware.py
+
+The test never writes acceleration or servo tuning. It restores the original
+speed settings and positions, and checks that acceleration is unchanged.
+``NAVIGATE_ZABER_MAX_SPEED`` optionally extends the speed sweep through 250, 500,
+1000, and 1500 mm/s; select a value appropriate for the installed stages and
+load. ``NAVIGATE_ZABER_REPORT`` selects the JSON output path (default:
+``.cache/zaber-stress.json``). Ordinary tests do not access hardware.
+
+Continuous-slab motion
+~~~~~~~~~~~~~~~~~~~~~~
+
+The :ref:`Zaber slab motion adapter <zaber_slab_motion>` uses the Continuous Slab
+interfaces from PR #1278. It supports finite forward/reverse sweeps, bounded
+positioning, encoder-based settling checks and retained ownership during recovery.
+The current two-axis stack uses an explicit fixed height. A future height motor
+can be supplied by a separate vendor through a composite adapter.
+
+This is motion support, not qualified image acquisition. Camera/DAQ arming is
+blocked until finite position pulses, pulse division and scan-window gating are
+implemented and checked with the PXI system. Raw encoder quadrature must not be
+treated as one frame trigger per requested image spacing.
+
+---------------
+
 Synthetic Stage
 ---------------
 If no stage is present for a particular axis, one must configure the software to use a synthetic

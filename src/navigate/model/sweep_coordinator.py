@@ -10,8 +10,6 @@ No ordinary model per-frame feature, DAQ restart or stage polling loop is invoke
 
 from __future__ import annotations
 
-import math
-
 from collections.abc import Mapping
 from dataclasses import asdict, replace
 from numbers import Integral
@@ -176,20 +174,8 @@ class SweepCoordinator:
             if pixels * dtype.itemsize * buffers > self.options.max_buffer_bytes:
                 raise ValueError("Camera and staging buffers exceed the memory budget")
             capabilities.append(caps)
-        if getattr(self.backend, "native_raster", False):
-            for indices in self.backend.execution_groups(plan):
-                first = plan.sweeps[indices[0]]
-                buffers = (
-                    self.options.ring_capacity
-                    + len(indices) * self.options.pool_capacity
-                )
-                owned_bytes = (
-                    math.prod(first.view.shape) * first.view.bytes_per_pixel * buffers
-                )
-                if owned_bytes > self.options.max_buffer_bytes:
-                    raise ValueError(
-                        "Combined native row buffers exceed the memory budget"
-                    )
+        # Native rows reuse the one camera ring and staging pool budget checked
+        # above. Simultaneous cameras below still need independent allocations.
         for indices in plan_sweep_groups(plan):
             if len(indices) == 1:
                 continue

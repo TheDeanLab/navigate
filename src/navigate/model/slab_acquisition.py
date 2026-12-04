@@ -402,8 +402,13 @@ class SlabAcquisitionService:
                 current = self._instrument_configuration()
                 owner = current["microscope"]
                 instrument = SlabInstrument.from_dict(current["profile"])
+                # Resolve normal-distance requests and encoder-grid rounding
+                # before selecting a qualified mechanical operating point.
+                _, requested_plan = _normalize(requested)
                 point = instrument.operating_point(
-                    requested["request"]["frame_rate_hz"], requested["exposure_time_ms"]
+                    requested["request"]["frame_rate_hz"],
+                    requested["exposure_time_ms"],
+                    spacing_um=requested_plan.sampling.mechanical_spacing_um,
                 )
                 requested["request"]["frame_rate_hz"] = (
                     point["speed_um_s"] / point["spacing_um"]
@@ -519,10 +524,8 @@ class SlabAcquisitionService:
             duration = max(
                 abs(s.departure_um - s.approach_um) / s.speed_um_s for s in plan.sweeps
             )
-            rows = 1
             if getattr(backend, "native_raster", False):
                 groups = backend.execution_groups(plan)
-                rows = max(map(len, groups))
                 duration = max(
                     2
                     * sum(
@@ -535,8 +538,8 @@ class SlabAcquisitionService:
                 )
             options = CoordinatorOptions(
                 ring_capacity=32,
-                pool_capacity=max(1, 8 // rows),
-                writer_capacity=max(1, 8 // rows),
+                pool_capacity=8,
+                writer_capacity=8,
                 max_buffer_bytes=1024 * 1024 * 1024,
                 sweep_timeout_ns=max(60_000_000_000, ceil((duration + 30) * 1e9)),
                 drain_timeout_ns=30_000_000_000,

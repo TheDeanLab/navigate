@@ -125,10 +125,100 @@ def test_unconfirmed_ni_identity_is_rejected(change):
 
 
 def test_operating_point_reports_quantized_cadence_and_rejects_unqualified_rate():
-    p = instrument().operating_point(10, 10)
+    p = instrument().operating_point(10, 10, spacing_um=1.4)
     assert p["spacing_um"] / p["speed_um_s"] * 1000 == pytest.approx(101.8181818)
     with pytest.raises(ValueError, match="operating point"):
-        instrument().operating_point(20, 10)
+        instrument().operating_point(20, 10, spacing_um=1.4)
+
+
+@pytest.mark.parametrize("rate", [10, 13.75 / 1.4])
+@pytest.mark.parametrize("spacing", [1.4, 2.8])
+def test_operating_point_distinguishes_equal_cadences_by_spacing(rate, spacing):
+    data = instrument().to_dict()
+    second = dict(
+        data["timing"]["operating_points"][0], spacing_um=2.8, speed_um_s=27.5
+    )
+    data["timing"]["operating_points"].append(second)
+    profile = SlabInstrument.from_dict(data)
+    point = profile.operating_point(rate, 10, spacing_um=spacing)
+    assert point["spacing_um"] == spacing
+    assert point["speed_um_s"] == pytest.approx(spacing * 13.75 / 1.4)
+    with pytest.raises(ValueError, match="operating point"):
+        profile.operating_point(rate, 10, spacing_um=2)
+
+
+@pytest.mark.parametrize("interval", [100, 1.4 / 13.75 * 1000])
+def test_indistinguishable_operating_points_rejected_at_load(interval):
+    data = instrument().to_dict()
+    data["timing"]["operating_points"].append(
+        dict(data["timing"]["operating_points"][0], nominal_interval_ms=interval)
+    )
+    with pytest.raises(ValueError, match="Indistinguishable"):
+        SlabInstrument.from_dict(data)
+
+
+@pytest.mark.parametrize("spacing", [1.4, 2.8])
+@pytest.mark.parametrize("mode", ["normal", "mechanical"])
+def test_preview_selects_quantized_spacing_and_accepts_its_normalized_rate(
+    tmp_path, spacing, mode
+):
+    data = instrument().to_dict()
+    data["timing"]["operating_points"].append(
+        dict(data["timing"]["operating_points"][0], spacing_um=2.8, speed_um_s=27.5)
+    )
+    profile = SlabInstrument.from_dict(data)
+
+    def factory(settings):
+        backend = SyntheticSweepBackend()
+        backend.instrument = profile
+        backend.confirmed_context = lambda: {
+            "simulation": False,
+            "instrument_fingerprint": profile.fingerprint,
+        }
+        return backend
+
+    service = SlabAcquisitionService(
+        physical_backend_factory=factory,
+        instrument_configuration=lambda: {"microscope": "test", "profile": data},
+    )
+    settings = settings_for(tmp_path)
+    settings.update(backend="physical", scope_only=True, exposure_time_ms=10)
+    settings["request"].update(
+        frame_rate_hz=10, spacing_um=spacing + 0.098, spacing_mode=mode
+    )
+    frozen = service.preview(settings)["preview"]["normalized_settings"]
+    assert frozen["operating_point"]["spacing_um"] == spacing
+    assert frozen["request"]["frame_rate_hz"] == pytest.approx(13.75 / 1.4)
+    again = service.preview(frozen)["preview"]["normalized_settings"]
+    assert again["operating_point"] == frozen["operating_point"]
+    assert not (tmp_path / "slab").exists()
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(
+    "missing", ["get_slab_device_inventory", "preflight_slab_program", "capture"]
+)
+def test_incompatible_daq_reports_readiness_before_device_access(native, missing):
+    from navigate.model.physical_native_raster import PhysicalNativeRasterBackend
+
+    capture = "create_native_encoder_sweep" if native else "create_encoder_sweep"
+    methods = {
+        name: MagicMock()
+        for name in ("get_slab_device_inventory", "preflight_slab_program", capture)
+    }
+    del methods[capture if missing == "capture" else missing]
+    backend = PhysicalNativeRasterBackend if native else PhysicalEncoderBackend
+    profile = instrument().to_dict()
+    with pytest.raises(ValueError, match="real shared NI DAQ"):
+        backend(
+            camera=object(),
+            stage=object(),
+            daq=SimpleNamespace(**methods),
+            instrument=profile,
+            operating_point=profile["timing"]["operating_points"][0],
+        )
+    for operation in methods.values():
+        operation.assert_not_called()
 
 
 @pytest.mark.parametrize("change", ["profile", "microscope", "stage_binding"])
@@ -148,6 +238,7 @@ def test_configuration_change_invalidates_preview_before_new_backend(tmp_path, c
     settings = settings_for(tmp_path)
     settings.update(backend="physical", scope_only=True, exposure_time_ms=10)
     settings["request"]["frame_rate_hz"] = 10
+    settings["request"]["spacing_um"] = 1.4
     frozen = service.preview(settings)["preview"]["normalized_settings"]
     if change == "profile":
         current["profile"]["profile_id"] = "changed"

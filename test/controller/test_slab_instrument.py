@@ -1,6 +1,8 @@
 """Instrument editor round trips with typed device identities and no hardware IO."""
 
 from types import SimpleNamespace
+import os
+import stat
 from unittest.mock import MagicMock
 import tkinter as tk
 import pytest
@@ -13,6 +15,7 @@ from navigate.controller.sub_controllers.slab_instrument import (
     profile_fields,
 )
 from navigate.config.preload import PreloadReport
+from navigate.config.slab_instrument import SlabInstrument
 from navigate.config.preload_rules.configuration import validate_slab_instruments
 from test.model.slab_instrument_helpers import instrument
 
@@ -43,6 +46,64 @@ def test_configurator_preserves_profile_on_device_save():
     c.slab_profiles["Scope"]["motion"]["max_height_span_um"] = 3000
     with pytest.raises(ValueError, match="2 mm"):
         c.build_configuration()
+
+
+def test_editor_can_add_operating_points_axis_limits_and_toggle_native():
+    data = instrument().to_dict()
+    disabled = edit_profile_field(data, ("native",), "null")
+    assert SlabInstrument.from_dict(disabled).to_dict()["native"] is None
+    enabled = edit_profile_field(disabled, ("native",), yaml.safe_dump(data["native"]))
+    assert enabled == data
+    fields = dict(profile_fields(data))
+    assert ("timing", "operating_points") in fields
+    assert ("motion", "axis_max_span_um") in fields
+    points = data["timing"]["operating_points"] + [
+        dict(data["timing"]["operating_points"][0], spacing_um=2.8, speed_um_s=27.5)
+    ]
+    edited = edit_profile_field(
+        data, ("timing", "operating_points"), yaml.safe_dump(points)
+    )
+    edited = edit_profile_field(
+        edited, ("motion", "axis_max_span_um"), "{Z: 2000, W: 500}"
+    )
+    validated = SlabInstrument.from_dict(edited).to_dict()
+    assert len(validated["timing"]["operating_points"]) == 2
+    assert validated["motion"]["axis_max_span_um"]["W"] == 500
+    assert data == instrument().to_dict()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file permissions")
+def test_atomic_configuration_save_preserves_shared_read_permissions(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "configuration.yaml"
+    path.write_text("previous: configuration\n")
+    path.chmod(0o644)
+    c = Configurator.__new__(Configurator)
+    c.root = MagicMock()
+    c.last_configuration_path = path
+    for name in (
+        "invalid_stage_position_calibrations",
+        "required_settings_missing_values",
+        "invalid_zoom_pixel_sizes",
+        "duplicate_laser_wavelengths",
+        "duplicate_filter_wheel_numbers",
+    ):
+        setattr(c, name, lambda: [])
+    c.build_configuration = lambda: {
+        "microscopes": {"Scope": {"continuous_slab": instrument().to_dict()}}
+    }
+    monkeypatch.setattr(
+        "navigate.controller.configurator.filedialog.asksaveasfilename",
+        lambda **_: str(path),
+    )
+    monkeypatch.setattr(
+        "navigate.controller.configurator.messagebox.showinfo", lambda *a, **kw: None
+    )
+    c.save_configuration()
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    assert yaml.safe_load(path.read_text()) == c.build_configuration()
+    assert not list(tmp_path.glob(".navigate-config-*"))
 
 
 def test_invalid_loaded_profile_preserves_unsaved_configuration(tmp_path, monkeypatch):

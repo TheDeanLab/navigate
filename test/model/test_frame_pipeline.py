@@ -309,6 +309,35 @@ def test_pool_cannot_be_reused_for_another_capture_epoch(stream):
     assert pool.outstanding == 0
 
 
+def test_native_row_pool_shares_capacity_without_allowing_another_epoch(stream):
+    second = replace(stream, sweep_id="next-row")
+    pool = OwnedFramePool(2, (2, 3), np.uint16, streams=(stream, second))
+    first = pool.copy(record(receipt(stream)), np.zeros((2, 3), dtype=np.uint16))
+    other = pool.copy(record(receipt(second)), np.ones((2, 3), dtype=np.uint16))
+    assert pool.outstanding == 2
+    np.testing.assert_array_equal(first.pixels, 0)
+    np.testing.assert_array_equal(other.pixels, 1)
+    first.release()
+    with pytest.raises(FrameIntegrityError, match="another capture stream"):
+        pool.copy(
+            record(receipt(replace(second, attempt_id=1))),
+            np.zeros((2, 3), dtype=np.uint16),
+        )
+    other.release()
+    assert pool.outstanding == 0
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"attempt_id": 1}, {"camera_id": "another"}, {"acquisition_id": "another"}],
+)
+def test_shared_pool_rejects_mixed_camera_epochs(stream, changes):
+    with pytest.raises(ValueError, match="one camera epoch"):
+        OwnedFramePool(
+            2, (2, 3), np.uint16, streams=(stream, replace(stream, **changes))
+        )
+
+
 def test_camera_counter_reset_invalidates_the_attempt(stream):
     ledger = FrameLedger(stream, 2)
     ledger.receive(FrameBatch((receipt(stream),), camera_count=1))

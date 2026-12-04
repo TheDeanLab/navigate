@@ -26,7 +26,12 @@ class MonotonicSweepClock:
         return time.monotonic_ns()
 
     def advance_to(self, target_ns: int) -> None:
-        time.sleep(max(0.0, min(0.02, (target_ns - self.now_ns) / 1e9)))
+        # A sleep can finish before a coarse platform clock ticks (notably
+        # Windows before Python 3.13). Verify progress in the same clock domain
+        # used by the coordinator, while keeping the worker wait bounded.
+        deadline = min(target_ns, self.now_ns + 20_000_000)
+        while (remaining := deadline - self.now_ns) > 0:
+            time.sleep(remaining / 1e9)
 
 
 class _CameraStopOperation:
@@ -96,6 +101,23 @@ class PhysicalEncoderBackend:
 
         self.camera, self.stage, self.daq = camera, stage, daq
         self.requested_instrument = SlabInstrument.from_dict(instrument)
+        capture_method = (
+            "create_native_encoder_sweep"
+            if self.native_raster
+            else "create_encoder_sweep"
+        )
+        if any(
+            not callable(getattr(daq, method, None))
+            for method in (
+                "get_slab_device_inventory",
+                "preflight_slab_program",
+                capture_method,
+            )
+        ):
+            raise ValueError(
+                "A real shared NI DAQ with instrument inventory, program preflight "
+                "and the selected capture mode is required"
+            )
         self.instrument = self.requested_instrument.resolved(
             daq.get_slab_device_inventory()
         )

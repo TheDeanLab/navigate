@@ -69,10 +69,12 @@ def validate_native_group(
         raise ValueError("Native rows require distinct immutable streams")
     pixels = math.prod(first.sweep.view.shape) * first.sweep.view.bytes_per_pixel
     if (
-        pixels * (options.ring_capacity + len(specs) * options.pool_capacity)
+        pixels * (options.ring_capacity + options.pool_capacity)
         > options.max_buffer_bytes
     ):
-        raise ValueError("Native camera ring and row pools exceed their shared budget")
+        raise ValueError(
+            "Native camera ring and staging pool exceed their shared budget"
+        )
     if sum(s.sweep.frame_count for s in specs) > 600:
         raise ValueError("Native batch exceeds its installed frame budget")
 

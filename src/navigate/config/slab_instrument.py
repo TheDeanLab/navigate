@@ -167,7 +167,7 @@ class SlabInstrument:
             or not timing["operating_points"]
         ):
             raise ValueError("At least one verified operating point is required")
-        for point in timing["operating_points"]:
+        for index, point in enumerate(timing["operating_points"]):
             _fields(
                 point,
                 {"spacing_um", "nominal_interval_ms", "speed_um_s", "exposure_ms"},
@@ -182,6 +182,27 @@ class SlabInstrument:
                 raise ValueError(
                     "Actual interval cannot be shorter than requested interval"
                 )
+            for previous in timing["operating_points"][:index]:
+                if (
+                    math.isclose(
+                        point["spacing_um"], previous["spacing_um"], abs_tol=1e-8
+                    )
+                    and math.isclose(
+                        point["exposure_ms"], previous["exposure_ms"], abs_tol=1e-9
+                    )
+                    and any(
+                        math.isclose(a, b, abs_tol=1e-7)
+                        for a in (
+                            1000 / point["nominal_interval_ms"],
+                            point["speed_um_s"] / point["spacing_um"],
+                        )
+                        for b in (
+                            1000 / previous["nominal_interval_ms"],
+                            previous["speed_um_s"] / previous["spacing_um"],
+                        )
+                    )
+                ):
+                    raise ValueError("Indistinguishable timing operating points")
         daq = data["daq"]
         _fields(daq, {"devices", "program"}, "daq")
         if not isinstance(daq["devices"], dict) or not daq["devices"]:
@@ -259,13 +280,27 @@ class SlabInstrument:
         """Return the exact profile identity for preview and metadata."""
         return hashlib.sha256(self.configuration_json.encode()).hexdigest()
 
-    def operating_point(self, rate_hz: float, exposure_ms: float) -> dict[str, float]:
-        """Select an explicit commissioned timing point without hidden rate changes."""
+    def operating_point(
+        self, rate_hz: float, exposure_ms: float, *, spacing_um: float
+    ) -> dict[str, float]:
+        """Select an explicit commissioned timing point.
+
+        Parameters
+        ----------
+        rate_hz : float
+            Requested nominal rate or a previously normalized achievable rate.
+        exposure_ms : float
+            Common exposure used by the selected camera.
+        spacing_um : float
+            Mechanical spacing after calibration and encoder-grid rounding.
+        """
         _positive(rate_hz, "frame rate")
+        _positive(spacing_um, "mechanical encoder spacing")
         matches = [
             p
             for p in self.to_dict()["timing"]["operating_points"]
-            if math.isclose(exposure_ms, p["exposure_ms"], abs_tol=1e-9)
+            if math.isclose(spacing_um, p["spacing_um"], abs_tol=1e-8)
+            and math.isclose(exposure_ms, p["exposure_ms"], abs_tol=1e-9)
             and any(
                 math.isclose(rate_hz, rate, abs_tol=1e-7)
                 for rate in (
@@ -276,7 +311,7 @@ class SlabInstrument:
         ]
         if len(matches) != 1:
             raise ValueError(
-                "Select one configured operating point (interval and exposure); unqualified timing is blocked"
+                "Select one configured operating point (spacing, interval and exposure); unqualified timing is blocked"
             )
         return matches[0]
 

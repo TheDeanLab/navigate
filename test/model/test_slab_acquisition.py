@@ -490,6 +490,7 @@ def test_installed_physical_service_requires_scope_confirmation(tmp_path):
     value = settings_for(tmp_path)
     value["backend"] = "physical"
     value["request"]["frame_rate_hz"] = 10.0
+    value["request"]["spacing_um"] = 1.4
     preview = service.preview(value)["preview"]
     assert not preview["execution_allowed"]
     assert any("scope-only" in blocker for blocker in preview["blockers"])
@@ -534,6 +535,7 @@ def test_physical_service_uses_backend_and_reports_actual_cadence(tmp_path):
     value = settings_for(tmp_path)
     value.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
     value["request"]["frame_rate_hz"] = 10.0
+    value["request"]["spacing_um"] = 1.4
     preview = service.preview(value)["preview"]
     assert preview["execution_allowed"] and not preview["simulation"]
     assert preview["normalized_settings"]["request"]["frame_rate_hz"] == pytest.approx(
@@ -619,6 +621,7 @@ def test_installed_profile_rejects_unsupported_timing_before_backend(
     request = settings_for(tmp_path)
     request.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
     request["request"]["frame_rate_hz"] = 10.0
+    request["request"]["spacing_um"] = 1.4
     if field == "frame_rate_hz":
         request["request"][field] = value
     else:
@@ -705,6 +708,7 @@ def test_start_rechecks_preflight_and_preserves_new_backend_on_failure(
     value = settings_for(tmp_path)
     value.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
     value["request"]["frame_rate_hz"] = 10.0
+    value["request"]["spacing_um"] = 1.4
     frozen = service.preview(value)["preview"]["normalized_settings"]
     with pytest.raises(ReadbackFailure):
         service.start(frozen)
@@ -736,7 +740,7 @@ def test_failed_coordinator_reservation_does_not_write_other_run_evidence(tmp_pa
         instrument_microscope="test",
         instrument_bindings={},
         instrument_fingerprint=instrument().fingerprint,
-        operating_point=instrument().operating_point(10, 10),
+        operating_point=instrument().operating_point(10, 10, spacing_um=1.4),
     )
     output = tmp_path / "slab"
     output.mkdir()

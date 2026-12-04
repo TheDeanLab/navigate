@@ -32,6 +32,7 @@
 # Standard Library Imports
 import re
 import os
+import stat
 import tempfile
 import tkinter as tk
 from pathlib import Path
@@ -1168,6 +1169,8 @@ class Configurator:
                 stream.write(content)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if Path(filename).exists():
+                os.chmod(temporary, stat.S_IMODE(Path(filename).stat().st_mode))
             os.replace(temporary, filename)
             temporary = None
         except (OSError, ValueError, TypeError, yaml.YAMLError) as error:

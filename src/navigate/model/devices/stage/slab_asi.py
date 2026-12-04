@@ -752,19 +752,19 @@ class ASISlabMotion(SlabMotionSession):
             raise RuntimeError("Invalid native slow-axis settings snapshot")
         self._transition_saved[self.slow] = saved
         for key, value in (
-            ("S", self.motion["row_speed_um_s"] / 1000),
+            ("S", min(saved["S"], self.motion["row_speed_um_s"] / 1000)),
             ("BACKLASH", 0),
             ("OS", 0),
         ):
             self.tiger._scan_ack(f"{key} {self.slow}={value:.6f}")
+            actual = number_assignment(
+                self.tiger._scan_exchange(f"{key} {self.slow}?"), self.slow
+            )
+            tolerance = 0.00015 if key == "S" else 1e-8
             if (
-                abs(
-                    number_assignment(
-                        self.tiger._scan_exchange(f"{key} {self.slow}?"), self.slow
-                    )
-                    - value
-                )
-                > 1e-8
+                not math.isfinite(actual)
+                or abs(actual - value) > tolerance
+                or (key == "S" and actual <= 0)
             ):
                 raise RuntimeError("Native slow-axis setting readback mismatch")
         try:

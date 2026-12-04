@@ -287,6 +287,18 @@ def run_group_attempt(
         raise ValueError("Invalid group progress indices")
     if any(item is not None and not callable(item) for item in (progress, cancelled)):
         raise TypeError("Progress and cancellation must be callable")
+    # Native rows share one camera epoch and one bounded staging budget. Keep
+    # row identity on every lease while allowing the active row to use all slots.
+    shared_pool = (
+        OwnedFramePool(
+            options.pool_capacity,
+            specs[0].sweep.view.shape,
+            capabilities[0].dtype,
+            streams=tuple(spec.stream for spec in specs),
+        )
+        if native_raster
+        else None
+    )
     captures = [
         _Capture(
             spec,
@@ -301,7 +313,8 @@ def run_group_attempt(
                     spec.sweep.frame_count if caps.exposure_feedback_required else None
                 ),
             ),
-            OwnedFramePool(options.pool_capacity, spec.sweep.view.shape, caps.dtype),
+            shared_pool
+            or OwnedFramePool(options.pool_capacity, spec.sweep.view.shape, caps.dtype),
         )
         for spec, caps, path, index in zip(specs, capabilities, paths, indices)
     ]
@@ -378,12 +391,19 @@ def run_group_attempt(
             capture.ledger.mark_written(record)
             capture.saved += 1
 
-    def collect(capture: _Capture) -> None:
+    def collect(capture: _Capture) -> bool:
         assert session is not None and capture.writer is not None
         collect_writes(capture)
         batch_limit = min(
-            options.max_batch_frames, options.pool_capacity, options.writer_capacity
+            options.max_batch_frames,
+            capture.pool.capacity - capture.pool.outstanding,
+            options.writer_capacity - capture.writer.pending,
         )
+        if batch_limit <= 0:
+            # Leave receipts in the bounded camera ring until storage releases a
+            # lease. The outer loop still checks cancellation and deadlines; the
+            # receiver detects ring overwrite if storage cannot keep up.
+            return False
         status = session.collect_status(capture.spec.stream, batch_limit)
         if not isinstance(status, SweepObservation):
             raise TypeError("Group backend must return a SweepObservation")
@@ -423,6 +443,7 @@ def run_group_attempt(
                 raise
         collect_writes(capture)
         report(capture, "running")
+        return bool(receipts)
 
     def cleanup(name: str, capture: _Capture | None = None) -> None:
         if session is None:
@@ -511,8 +532,9 @@ def run_group_attempt(
         drain_deadline = None
         while True:
             check_cancel()
+            collected = False
             for capture in captures:
-                collect(capture)
+                collected |= collect(capture)
                 if capture.ledger.issues:
                     raise FrameIntegrityError(
                         "A grouped camera reported an integrity fault"
@@ -533,7 +555,7 @@ def run_group_attempt(
                     for capture in captures
                 ):
                     break
-                if any(
+                if collected and any(
                     item is not None and item.camera_done and item.batch.receipts
                     for item in observations
                 ):
@@ -566,15 +588,19 @@ def run_group_attempt(
                             )
                         if not capture.drain_failed:
                             try:
-                                collect(capture)
+                                collected = collect(capture)
                             except Exception as exc:  # noqa: BLE001
                                 capture.drain_failed = True
                                 capture.ledger.report_issue(
                                     FrameIssue("camera_drain_failed", str(exc))
                                 )
+                                collected = False
+                        else:
+                            collected = False
                         item = capture.observation
                         pending_receipts |= bool(
                             item
+                            and collected
                             and item.camera_done
                             and item.batch.receipts
                             and not capture.drain_failed

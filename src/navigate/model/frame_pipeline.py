@@ -670,7 +670,7 @@ class OwnedFrame:
 
 
 class OwnedFramePool:
-    """Preallocated, nonblocking staging storage for one capture stream.
+    """Preallocated, nonblocking storage for explicitly owned capture streams.
 
     Parameters
     ----------
@@ -680,6 +680,9 @@ class OwnedFramePool:
         Fixed two-dimensional image shape.
     dtype : str or numpy.dtype
         Exact storage dtype; implicit narrowing or widening is not allowed.
+    streams : tuple of FrameStream, optional
+        Fixed allowlist for a shared native camera epoch. By default the first
+        capture binds the pool to one stream for its entire lifetime.
 
     Notes
     -----
@@ -688,7 +691,12 @@ class OwnedFramePool:
     a guarantee. Pool exhaustion must abort an attempt, not wait for a moving stage."""
 
     def __init__(
-        self, capacity: int, shape: tuple[int, int], dtype: npt.DTypeLike
+        self,
+        capacity: int,
+        shape: tuple[int, int],
+        dtype: npt.DTypeLike,
+        *,
+        streams: tuple[FrameStream, ...] | None = None,
     ) -> None:
         _integer(capacity, "capacity", 1)
         dimensions = tuple(shape)
@@ -699,6 +707,16 @@ class OwnedFramePool:
         dtype_value = np.dtype(dtype)
         if dtype_value.kind not in "uif":
             raise ValueError("Expected a numeric image dtype")
+        if streams is not None and (
+            not streams
+            or any(not isinstance(stream, FrameStream) for stream in streams)
+            or len(set(streams)) != len(streams)
+            or len({(s.acquisition_id, s.attempt_id, s.camera_id) for s in streams})
+            != 1
+        ):
+            raise ValueError(
+                "Shared pool requires distinct row streams in one camera epoch"
+            )
         self.capacity = capacity
         self.shape = (int(dimensions[0]), int(dimensions[1]))
         self.dtype = dtype_value
@@ -709,6 +727,7 @@ class OwnedFramePool:
         self._owners: list[OwnedFrame | None] = [None] * capacity
         self._generations = [0] * capacity
         self._stream: FrameStream | None = None
+        self._streams = frozenset(streams) if streams is not None else None
 
     @property
     def outstanding(self) -> int:
@@ -723,7 +742,13 @@ class OwnedFramePool:
         if not isinstance(record, FrameRecord):
             raise TypeError("record must be a FrameRecord")
         with self._lock:
-            if self._stream is not None and self._stream != record.receipt.stream:
+            if (
+                self._streams is not None and record.receipt.stream not in self._streams
+            ) or (
+                self._streams is None
+                and self._stream is not None
+                and self._stream != record.receipt.stream
+            ):
                 raise FrameIntegrityError("Pool belongs to another capture stream")
             try:
                 slot = self._owners.index(None)

@@ -13,15 +13,15 @@ from navigate.config.slab_instrument import SlabInstrument
 
 
 def profile_fields(value: Any, path: tuple = ()) -> list[tuple[tuple, Any]]:
-    """Flatten editable fields while keeping scalar arrays together."""
+    """Expose containers as well as leaves so optional structures can be edited."""
     if isinstance(value, dict):
-        return [
+        return ([(path, value)] if path else []) + [
             field
             for key, child in value.items()
             for field in profile_fields(child, (*path, key))
         ]
     if isinstance(value, list) and value and isinstance(value[0], dict):
-        return [
+        return [(path, value)] + [
             field
             for index, child in enumerate(value)
             for field in profile_fields(child, (*path, index))
@@ -39,7 +39,12 @@ def edit_profile_field(
         parent = parent[key]
     old = parent[path[-1]]
     value = text if isinstance(old, str) else yaml.safe_load(text)
-    if type(value) is not type(old) and not (type(old) is float and type(value) is int):
+    optional_native = path == ("native",) and (value is None or isinstance(value, dict))
+    if (
+        not optional_native
+        and type(value) is not type(old)
+        and not (type(old) is float and type(value) is int)
+    ):
         raise ValueError(f"Expected {type(old).__name__} for {path[-1]}")
     parent[path[-1]] = value
     return result
@@ -63,7 +68,7 @@ class SlabInstrumentEditor:
         self.window.grab_set()
         ttk.Label(
             self.window,
-            text="Configure devices, axes, signal routes and operating limits.\nChanges take effect when you save and reopen the microscope configuration.",
+            text="Configure devices, axes, signal routes and operating limits. Edit a mapping or list as YAML to add or remove entries; native accepts null to disable row timing.\nChanges take effect when you save and reopen the microscope configuration.",
             wraplength=900,
         ).pack(anchor="w", padx=12, pady=8)
         bar = ttk.Frame(self.window)
@@ -129,7 +134,7 @@ class SlabInstrumentEditor:
             text = (
                 value
                 if isinstance(value, str)
-                else yaml.safe_dump(value, default_flow_style=True)
+                else yaml.safe_dump(value, default_flow_style=True, width=1_000_000)
                 .removesuffix("...\n")
                 .strip()
             )

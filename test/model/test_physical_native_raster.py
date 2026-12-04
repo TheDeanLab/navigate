@@ -12,7 +12,12 @@ import pytest
 
 from navigate.model.devices.APIs.asi.native_raster import native_execution_groups
 from navigate.model.devices.daq.ni_native_raster import NativeLineBoundaries
-from navigate.model.frame_pipeline import FrameBatch, FrameReceipt
+from navigate.model.frame_pipeline import (
+    FrameBatch,
+    FrameReceipt,
+    FrameIssue,
+    OwnedFramePool,
+)
 from navigate.model.physical_native_raster import (
     PhysicalNativeRasterBackend,
     PhysicalNativeRasterSession,
@@ -23,13 +28,14 @@ from navigate.model.sweep_contract import (
     CoordinatorOptions,
     SweepCapabilities,
     SweepObservation,
+    WriterProgress,
 )
 from navigate.model.sweep_coordinator import SweepCoordinator, threaded_sweep_writer
 from test.model.test_synthetic_slab_acquisition import make_slab, read_attempt
 from test.model.test_physical_sweep import setup as physical_setup
 
 
-def emulated_backend(monkeypatch, *, bad_boundary=False):
+def emulated_backend(monkeypatch, *, bad_boundary=False, cadence_ns=None):
     """Replace device operations while retaining real row demultiplexing/copy APIs."""
     caps = SweepCapabilities(
         "emulated-quest", "uint16", simulation=False, exposure_feedback_required=True
@@ -50,6 +56,7 @@ def emulated_backend(monkeypatch, *, bad_boundary=False):
         session = PhysicalNativeRasterSession(backend, specs, ring)
         session.trace = []
         session.cursor = 0
+        session.started_ns = backend.clock.now_ns
         session.ni = SimpleNamespace(
             boundaries=NativeLineBoundaries(len(specs), specs[0].sweep.frame_count)
         )
@@ -88,6 +95,17 @@ def emulated_backend(monkeypatch, *, bad_boundary=False):
 
     def collect(self, max_frames):
         end = min(self.frame_count, self.cursor + max_frames)
+        produced = (
+            min(self.frame_count, (self.clock.now_ns - self.started_ns) // cadence_ns)
+            if cadence_ns is not None
+            else end
+        )
+        issues = (
+            (FrameIssue("ring_overwrite", "Emulated camera ring was overwritten"),)
+            if cadence_ns is not None and produced - self.cursor > self.ring_capacity
+            else ()
+        )
+        end = min(end, produced)
         receipts = tuple(
             FrameReceipt(
                 self.spec.stream, k, k % self.ring_capacity, k // self.ring_capacity
@@ -98,14 +116,14 @@ def emulated_backend(monkeypatch, *, bad_boundary=False):
         if bad_boundary and end == self.frame_count:
             raise RuntimeError("Missing native row SYNC")
         return SweepObservation(
-            FrameBatch(receipts, camera_count=end),
-            end,
-            end,
-            end,
-            end == self.frame_count,
-            end == self.frame_count,
-            end == self.frame_count,
-            exposure_events=end,
+            FrameBatch(receipts, issues, camera_count=produced),
+            produced,
+            produced,
+            produced,
+            produced == self.frame_count,
+            produced == self.frame_count,
+            produced == self.frame_count,
+            exposure_events=produced,
         )
 
     def copy(self, receipt, target):
@@ -116,6 +134,104 @@ def emulated_backend(monkeypatch, *, bad_boundary=False):
     monkeypatch.setattr(PhysicalEncoderSession, "copy_frame", copy)
     backend.create_group_session = create
     return backend
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize(
+    "stall_ns, complete, cancel",
+    [
+        (1_100_000_000, True, False),
+        (5_000_000_000, False, False),
+        (1_100_000_000, False, True),
+    ],
+)
+def test_eight_native_rows_share_bounded_buffers_during_disk_stall(
+    tmp_path, monkeypatch, direction, stall_ns, complete, cancel
+):
+    from navigate.model.sweep_coordinator import _simulation_writer
+    from navigate.model.synthetic_sweep import VirtualClock
+    from navigate.tools.slab_geometry import Bounds3D, plan_slab
+
+    source = make_slab(direction=direction)
+    plan = plan_slab(
+        source.calibration,
+        replace(
+            source.request,
+            bounds=Bounds3D((0, -23, -1), (3, 23, 1)),
+            frame_rate_hz=10,
+            overscan_um=0,
+            focus_positions_um=(),
+        ),
+    )
+    assert len(plan.sweeps) == 8
+    backend = emulated_backend(monkeypatch, cadence_ns=100_000_000)
+    backend.clock = VirtualClock()
+    pools = []
+
+    def pool(*args, **kwargs):
+        result = OwnedFramePool(*args, **kwargs)
+        pools.append(result)
+        return result
+
+    monkeypatch.setattr("navigate.model.multiview_sweep.OwnedFramePool", pool)
+
+    def delayed_writer(path, spec, caps, options, clock):
+        # Real indexed files, with a deterministic initial storage stall; no
+        # wall-clock deadline or thread scheduling dependency in this test.
+        writer = _simulation_writer(path, spec, caps, options, clock)
+        poll = writer.poll
+        writer.poll = lambda: WriterProgress() if clock.now_ns < stall_ns else poll()
+        return writer
+
+    image_bytes = int(np.prod(plan.sweeps[0].view.shape)) * 2
+    options = CoordinatorOptions(
+        ring_capacity=4,
+        pool_capacity=8,
+        writer_capacity=8,
+        max_buffer_bytes=image_bytes * 12,
+    )
+    result = SweepCoordinator(
+        backend, options, writer_factory=delayed_writer, allow_physical=True
+    ).run_slab(
+        plan,
+        tmp_path / "slab",
+        "native-stall",
+        confirmed_context={"native_raster_groups": [list(range(8))]},
+        cancelled=lambda: cancel and backend.clock.now_ns >= 900_000_000,
+    )
+    assert result.complete is complete
+    assert len(pools) == 1 and pools[0].capacity == 8
+    assert pools[0].outstanding == 0
+    assert not any(attempt.cleanup_errors for attempt in result.attempts)
+    if complete:
+        for row, attempt in enumerate(result.attempts):
+            records, checkpoint = read_attempt(attempt)
+            assert checkpoint["complete"]
+            assert len(records) == plan.sweeps[row].frame_count
+            for ordinal, (record, pixels) in enumerate(records):
+                assert record["row_index"] == row
+                assert record["frame_ordinal"] == ordinal
+                assert np.all(pixels == row * len(records) + ordinal)
+    elif not cancel:
+        assert all(not attempt.complete for attempt in result.attempts)
+        assert (
+            "ring_overwrite"
+            in (
+                tmp_path / "slab" / "sweep-000000" / "attempt-000" / "checkpoint.json"
+            ).read_text()
+        )
+    else:
+        assert result.cancelled
+        fresh = SweepCoordinator(
+            backend, options, writer_factory=delayed_writer, allow_physical=True
+        ).run_slab(
+            plan,
+            tmp_path / "fresh",
+            "after-cancel",
+            confirmed_context={"native_raster_groups": [list(range(8))]},
+        )
+        assert fresh.complete
+        assert len(pools) == 2 and all(pool.outstanding == 0 for pool in pools)
 
 
 @pytest.mark.parametrize("direction", [1, -1])
@@ -198,9 +314,9 @@ def test_native_memory_budget_rejected_before_creating_disk_or_session(
     plan = make_slab(multi=True)
     size = np.prod(plan.sweeps[0].view.shape) * 2
     options = CoordinatorOptions(
-        ring_capacity=8, pool_capacity=8, max_buffer_bytes=int(size * 20)
+        ring_capacity=8, pool_capacity=8, max_buffer_bytes=int(size * 15)
     )
-    with pytest.raises(ValueError, match="Combined native"):
+    with pytest.raises(ValueError, match="memory budget"):
         SweepCoordinator(
             backend, options, writer_factory=threaded_sweep_writer, allow_physical=True
         ).run_slab(plan, tmp_path / "slab", "memory")
@@ -308,8 +424,11 @@ def test_native_service_previews_batches_and_runs_the_threaded_disk_writer(
 @pytest.mark.parametrize(
     "slow_endpoints", [(0, 0.02), (1.58023824, 1.69596176), (-1.69596176, -1.58023824)]
 )
+@pytest.mark.parametrize(
+    "row_speed, actual_speed", [(100, 0.1), (99, 0.0991), (2000, 1.34)]
+)
 def test_native_preparation_arms_one_camera_and_restores_slow_axis(
-    physical_setup, monkeypatch, slow_endpoints
+    physical_setup, monkeypatch, slow_endpoints, row_speed, actual_speed
 ):
     import navigate.model.devices.stage.slab_asi as module
     from navigate.model.devices.APIs.asi.native_raster import NativeRasterProgram
@@ -319,11 +438,14 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     )
 
     env = physical_setup
+    env.backend.motion_adapter.motion["row_speed_um_s"] = row_speed
     settling = [0.03631]
     acknowledge = env.tiger._scan_ack.side_effect
     exchange = env.tiger._scan_exchange.side_effect
 
     def ack(command):
+        if command == "S Y=0.099000":
+            command = "S Y=0.099100"
         if command.startswith("1SCANV T="):
             value = float(command.split("=")[1])
             settling[0] = 0.03630 if value == 0.03631 else round(value, 5)
@@ -358,6 +480,7 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
 
     def stage(controller, fast, slow, raster, *, terminal_margin_mm):
         seen.append(raster)
+        assert number_assignment(controller._scan_exchange("S Y?"), "Y") == actual_speed
         assert number_assignment(controller._scan_exchange("1SCANV T?"), "T") == 0
         assert terminal_margin_mm == 0.0007
         env.scan.program = replace(

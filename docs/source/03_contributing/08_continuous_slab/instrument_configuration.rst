@@ -29,14 +29,22 @@ Configure an instrument
    :guilabel:`Apply field`. Set the camera identity, logical stage axes, NI device
    identities, signal routes and operating limits. The existing stage device's
    ``axes_mapping`` supplies the physical motor-axis names.
+   Mapping and list entries are also editable as YAML: select
+   ``timing / operating points`` to add a qualified timing point, or
+   ``motion / axis max span um`` to add an axis limit. Set ``native`` to ``null``
+   to disable native row timing, or replace it with a complete routing mapping
+   to enable it. Validate the complete draft after structural edits.
 4. Select :guilabel:`Validate and show wiring`. This validates configuration
    without touching hardware. Device detection cannot verify cable connections.
 5. Select :guilabel:`Use profile`, then save the microscope configuration and
    reopen Navigate with that configuration. Saving validates before writing and
-   replaces the file atomically.
+   replaces the file atomically, preserving an existing file's permissions.
 6. Import the matching slab calibration in
    :menuselection:`Window --> Continuous Slab`. Choose scope-only output and a
-   configured interval/exposure combination, then preview.
+   configured spacing/interval/exposure combination, then preview. Selection uses
+   the mechanical spacing after calibration and encoder-grid rounding; two
+   timing points can share a cadence when their spacings differ. Indistinguishable
+   timing points are rejected when the profile is loaded.
 7. Check :guilabel:`Readiness` for the resolved camera, axes, NI terminals,
    requested interval, achievable interval and any blockers. Changes to the
    instrument, microscope bindings or connected NI names require a new preview.

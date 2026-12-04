@@ -1,6 +1,8 @@
 """Counted startup ownership, alias conflicts and explicit failed-close recovery."""
 
 from concurrent.futures import ThreadPoolExecutor
+from queue import Queue
+from threading import RLock, get_ident
 from unittest.mock import Mock
 
 import pytest
@@ -64,6 +66,44 @@ def test_incompatible_producer_rejected_before_open(factory):
         factory.acquire_connection(spec("/other.cti"), builder)
     builder.assert_not_called()
     lease.close()
+
+
+def test_concurrent_close_releases_one_lease_once(
+    factory: type[SharedCameraConnectionFactory], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing one alias concurrently must leave the other alias usable."""
+    connection = Producer()
+    first = factory.acquire_connection(spec(), lambda *args: connection)
+    second = factory.acquire_connection(spec(), lambda *args: connection)
+    waiting: Queue[int] = Queue()
+    lock = RLock()
+    main_thread = get_ident()
+
+    class ObservedLock:
+        def __enter__(self) -> None:
+            if get_ident() != main_thread:
+                waiting.put(get_ident())
+            lock.acquire()
+
+        def __exit__(self, *exc_info: object) -> None:
+            lock.release()
+
+    monkeypatch.setattr(factory, "_lock", ObservedLock())
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        # Queue both close calls at the real reentrant lock. Before the fix,
+        # both have already read closed=False by the time they reach this lock.
+        with factory._lock:
+            closes = [executor.submit(first.close) for _ in range(2)]
+            assert len({waiting.get(timeout=30) for _ in range(2)}) == 2
+        for close in closes:
+            close.result(timeout=30)
+
+    assert first.closed and not second.closed
+    assert connection.closed == 0
+    assert second.connection is connection
+    assert factory._connections[spec().physical_key].owners == 1
+    second.close()
+    assert connection.closed == 1 and not factory._connections
 
 
 def test_close_failure_retains_connection_until_explicit_retry(factory):

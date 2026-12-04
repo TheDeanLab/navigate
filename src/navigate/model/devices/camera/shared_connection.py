@@ -140,10 +140,11 @@ class CameraConnectionLease:
         return self._record.connection
 
     def close(self) -> None:
-        """Release this reference, retaining it when final cleanup is uncertain."""
-        if not self.closed:
-            self._factory._release(self._record)
-            self.closed = True
+        """Release once atomically, retaining uncertain final cleanup for retry."""
+        with self._factory._lock:
+            if not self.closed:
+                self._factory._release(self._record)
+                self.closed = True
 
     def __del__(self) -> None:
         try:

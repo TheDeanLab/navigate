@@ -13,6 +13,7 @@ hardware observations below have different scopes and are not interchangeable.
    continuous_slab_acquisition
    gui_image_feedback
    instrument_configuration
+   merge_qualification
    continuous_slab_reconstruction
    continuous_slab_multiformat_qualification
    continuous_slab_return_cancel_qualification

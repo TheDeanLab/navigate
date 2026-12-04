@@ -167,7 +167,7 @@ now recognizes the camera/shared suffix while still refusing to clear writer
 failures. Failed attempts and the manual restoration record are retained;
 they are not counted as successful hardware qualification.
 
-Slow-axis endpoint commands are explicitly rounded to the discovered encoder
+At this checkpoint, slow-axis endpoint commands were rounded to the discovered encoder
 grid before staging. The tested Tiger Y resolution is 100,000 counts/mm;
 endpoint rounding therefore changes a requested coordinate by at most 0.005 µm.
 Interior rows interpolate those commanded endpoints. Hardware evidence keeps
@@ -175,6 +175,11 @@ requested and commanded positions plus their maximum difference; pixel records
 continue to label their coordinates as planned. This avoids rejecting valid
 non-grid geometry because of firmware readback rounding without relaxing
 verification of unrelated settings.
+
+The December 4 :doc:`merge_qualification` supersedes that endpoint-only
+calculation: eight-row hardware testing required rounding the uniform encoder
+increment as well. It records the updated geometry provenance, restoration
+checks and physical acceptance results.
 
 The installed Tiger Z reported an upper-limit condition (``RS Z-`` returned
 ``U``; ``INFO Z`` included ``CMD_LIMIT``). A requested +20 µm height change

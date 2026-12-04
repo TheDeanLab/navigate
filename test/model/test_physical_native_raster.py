@@ -467,12 +467,6 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     first = replace(
         env.session.spec, destination_bounds=(len(slow_endpoints), 1, 1, 10)
     )
-    second = replace(
-        first,
-        sweep=replace(first.sweep, sweep_id=1, row_index=1, slow_um=20),
-        stream=replace(first.stream, sweep_id="1"),
-        position_index=1,
-    )
     specs = tuple(
         replace(
             first,

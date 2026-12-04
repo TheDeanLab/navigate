@@ -12,10 +12,12 @@ Continuous Slab implementation history
    latest format qualification. The December 3
    :doc:`continuous_slab_return_cancel_qualification` records the later
    moving-return Cancel and same-session recovery retest at ``3a23bf405``.
+   The December 4 :doc:`merge_qualification` records integration with
+   ``develop``, eight-row geometry fixes and the subsequent hardware matrix.
 
 
 - Saved: 2026-11-27.
-- Last hardware/results update: 2026-12-03.
+- Last hardware/results update: 2026-12-04.
 - Repository baseline reviewed for this plan: ``40834ba2e``.
 - Status: phases 1–10 have the software implementation described below. Native
   pixel-saving execution now has an opt-in installed-profile backend with

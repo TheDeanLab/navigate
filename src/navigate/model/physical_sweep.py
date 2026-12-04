@@ -185,6 +185,12 @@ class PhysicalEncoderBackend:
             raise ValueError("The shared DAQ does not implement this capture mode")
         if self.native_raster and not self.motion_adapter.supports_native_raster:
             raise ValueError("Stage adapter does not support native row timing")
+        if not self.motion_adapter.supports_encoder_frame_events:
+            raise ValueError(
+                "Stage adapter supports motion-only commissioning; finite encoder "
+                "frame pulses, division and scan-window gating require implementation "
+                "and PXI qualification before camera/DAQ acquisition"
+            )
         self.daq.preflight_slab_program(self.program(2))
         self.motion_adapter.preflight(plan, native=self.native_raster)
         self.camera_adapter.preflight(

@@ -85,12 +85,14 @@ of settling beyond estimated travel time instead of five. Cancel, position,
 height and excursion checks remain active throughout that bounded allowance;
 servo tuning was not changed.
 
-A subsequent ten-frame row produced nine encoder pulses, nine triggers, nine
-exposures and nine received/saved images. The next SYNC row start correctly
+A subsequent ten-frame row had nine NI-counted encoder events, nine trigger
+and exposure events, and nine received/saved images. The next SYNC row start correctly
 rejected the batch; all eight rows remained incomplete. The nine saved pixels
 passed hash/metadata checks, and cleanup completed without restarting the GUI.
-This was an electrical-count shortfall, not a USB delivery mismatch. Its cause
-is unproven; longer successful rows do not establish that it is fixed.
+This was a feedback-count shortfall, not a USB delivery mismatch. The test did
+not capture an independent waveform to distinguish the stage output from the
+wiring/filter/monitor path. Its cause is unproven; longer successful rows do
+not establish that it is fixed.
 
 Acceptance results
 ------------------

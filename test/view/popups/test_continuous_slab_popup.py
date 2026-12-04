@@ -1,0 +1,103 @@
+"""The slab setup exposes calibration, explicit intent, and separate travel preview."""
+
+import pytest
+
+from navigate.controller.sub_controllers.continuous_slab import DEFAULT_VALUES
+from navigate.view.popups.continuous_slab_popup import ContinuousSlabPopup
+
+
+@pytest.fixture
+def popup(tk_root):
+    view = ContinuousSlabPopup(tk_root)
+    yield view
+    view.popup.destroy()
+
+
+def test_all_fields_and_calibration_choices_exist(popup):
+    assert set(popup.variables) == set(DEFAULT_VALUES)
+    assert popup.inputs["backend"].cget("values") == ("synthetic", "physical")
+    assert popup.inputs["timing_mode"].cget("values") == ("encoder", "cyclic")
+    assert popup.inputs["height_mode"].cget("values") == ("auto", "list", "range")
+    assert not popup.inputs["fast_axis"].cget("values")
+    assert "imaging" in popup.sweeps.cget("columns")
+    assert "travel" in popup.sweeps.cget("columns")
+
+
+def test_active_run_locks_entries_and_restores_readonly_choices(popup):
+    popup.set_busy(True)
+    assert str(popup.inputs["spacing_um"].cget("state")) == "disabled"
+    assert str(popup.inputs["timing_mode"].cget("state")) == "disabled"
+    popup.set_busy(False)
+    assert str(popup.inputs["spacing_um"].cget("state")) == "normal"
+    assert str(popup.inputs["timing_mode"].cget("state")) == "readonly"
+
+
+def test_native_controls_are_opt_in_and_do_not_overlap_help(popup):
+    assert popup.inputs["scan_execution"].cget("values") == (
+        "Independent rows",
+        "Native raster",
+    )
+    assert popup.variables["native_sync_confirmed"].get() == "no"
+    scheduling = popup.inputs["scan_execution"].master
+    help_labels = [
+        w
+        for w in scheduling.winfo_children()
+        if w.winfo_class() == "TLabel" and "Native raster uses" in str(w.cget("text"))
+    ]
+    assert len(help_labels) == 1
+    assert help_labels[0].grid_info()["row"] == 5
+    popup.set_busy(True)
+    assert str(popup.inputs["scan_execution"].cget("state")) == "disabled"
+    assert str(popup.inputs["native_sync_confirmed"].cget("state")) == "disabled"
+
+
+def test_preview_replaces_rows_without_leaking_old_sweep_items(popup):
+    popup.show_sweeps([(0, 0, "left", "channel_1", 5, "0 → 4", "-2 → 6")])
+    assert len(popup.sweeps.get_children()) == 1
+    popup.show_sweeps([])
+    assert popup.sweeps.get_children() == ()
+
+
+def test_slab_table_inherits_readable_theme_without_changing_other_tables(tk_root):
+    from tkinter import ttk
+    from navigate.view.theme import get_theme_color
+
+    style = ttk.Style(tk_root)
+    previous_theme = style.theme_use()
+    from uuid import uuid4
+
+    test_theme = "slab-style-test-" + uuid4().hex
+    style.theme_create(test_theme, parent=previous_theme)
+    style.theme_use(test_theme)
+    tree = style.configure("Treeview") or {}
+    tree_map = style.map("Treeview")
+    view = None
+    try:
+        style.configure("TFrame", background="#18212b")
+        style.configure("TLabel", foreground="#e5edf5")
+        view = ContinuousSlabPopup(tk_root)
+        assert view.sweeps.cget("style") == "Slab.Treeview"
+        assert style.lookup("Slab.Treeview", "background") == "#18212b"
+        assert style.lookup("Slab.Treeview", "fieldbackground") == "#18212b"
+        assert style.lookup("Slab.Treeview", "foreground") == "#e5edf5"
+        assert style.lookup("Slab.Treeview.Heading", "foreground") == "#e5edf5"
+        selected_bg = style.lookup("Slab.Treeview", "background", ("selected",))
+        selected_fg = style.lookup("Slab.Treeview", "foreground", ("selected",))
+        assert selected_bg == get_theme_color("accent")
+
+        def luminance(color):
+            values = [v / 65535 for v in tk_root.winfo_rgb(color)]
+            linear = [
+                v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+                for v in values
+            ]
+            return sum(v * w for v, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+        first, second = sorted((luminance(selected_bg), luminance(selected_fg)))
+        assert (second + 0.05) / (first + 0.05) >= 4.5
+        assert (style.configure("Treeview") or {}) == tree
+        assert style.map("Treeview") == tree_map
+    finally:
+        if view is not None:
+            view.popup.destroy()
+        style.theme_use(previous_theme)

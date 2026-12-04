@@ -1467,7 +1467,33 @@ def _ensure_class_name(category: str, model: str) -> str:
     return model + suffix
 
 
+def validate_slab_instruments(context: PreloadContext) -> None:
+    """Validate opt-in profiles offline, without fabricating wiring or devices."""
+    from navigate.config.slab_instrument import SlabInstrument
+
+    for name, microscope in context.configuration["configuration"][
+        "microscopes"
+    ].items():
+        if "continuous_slab" not in microscope:
+            continue
+        try:
+            SlabInstrument.from_dict(microscope["continuous_slab"])
+        except (KeyError, TypeError, ValueError) as error:
+            context.report.add_issue(
+                f"configuration.microscopes.{name}.continuous_slab",
+                "slab-instrument",
+                str(error),
+                fatal=True,
+            )
+
+
 CONFIGURATION_RULES = [
+    PreloadRule(
+        "configuration",
+        "slab_instrument",
+        validate_slab_instruments,
+        stop_on_fatal=True,
+    ),
     PreloadRule(
         "configuration",
         "legacy_device_names",

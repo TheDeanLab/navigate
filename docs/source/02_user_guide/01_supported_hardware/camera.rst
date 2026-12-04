@@ -20,6 +20,7 @@ Driver Installation
 
    Hamamatsu Drivers <dcam_api.rst>
    Photometrics Drivers <pvcam.rst>
+   Prodrive Yooka 21F <prodrive_yooka.rst>
 
 -------------------
 

@@ -7,27 +7,30 @@ Constants can be found at 'dcamsdk4/inc/dcamapi4.h' and 'dcamsdk4/inc/dcamprop.h
 Function definitions can be found at 'dcamsdk4/doc/api_reference/dcamapi4_en.html'
 """
 
+from __future__ import annotations
+
 # Standard Library Imports
 import ctypes
-from ctypes.util import find_library
-from ctypes import (
-    Structure,
-    c_int32,
-    c_void_p,
-    sizeof,
-    addressof,
-    POINTER,
-    byref,
-    create_string_buffer,
-    c_short,
-    c_char_p,
-    c_double,
-)
-from enum import IntEnum
 import logging
 import math
 import platform
-from typing import Optional, Union
+from ctypes import (
+    POINTER,
+    Structure,
+    addressof,
+    byref,
+    c_char_p,
+    c_double,
+    c_int32,
+    c_short,
+    c_uint32,
+    c_void_p,
+    create_string_buffer,
+    sizeof,
+)
+from ctypes.util import find_library
+from enum import IntEnum
+from typing import Optional, Union, cast
 
 # Third Party Imports
 import numpy as np
@@ -35,6 +38,12 @@ import numpy as np
 # Local Imports
 from navigate.model.devices.APIs.hamamatsu.frame_layout import DCAMFrameLayout
 from navigate.model.devices.camera.format import CameraImageFormat
+from navigate.model.devices.camera.frame_receipts import (
+    CameraReceiptState,
+    FrameReceiptCapabilities,
+)
+from navigate.model.devices.camera.quest_slab import QUEST_PROPERTIES, QuestReadbacks
+from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 
 # Logger Setup
 p = __name__.split(".")[1]
@@ -599,6 +608,39 @@ class DCAMPROP_ATTR(Structure):
         self.cbSize = sizeof(DCAMPROP_ATTR)
 
 
+class DCAM_TIMESTAMP(Structure):
+    """DCAM timestamp ABI; its physical timing meaning is device dependent."""
+
+    _pack_ = 8
+    _fields_ = [("sec", c_uint32), ("microsec", c_int32)]
+
+
+class DCAMBUF_FRAME(Structure):
+    """DCAM-API 4 copy descriptor (reserved fields remain zero)."""
+
+    _pack_ = 8
+    _fields_ = [
+        ("size", c_int32),
+        ("iKind", c_int32),
+        ("option", c_int32),
+        ("iFrame", c_int32),
+        ("buf", c_void_p),
+        ("rowbytes", c_int32),
+        ("type", c_int32),
+        ("width", c_int32),
+        ("height", c_int32),
+        ("left", c_int32),
+        ("top", c_int32),
+        ("timestamp", DCAM_TIMESTAMP),
+        ("framestamp", c_int32),
+        ("camerastamp", c_int32),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.size = sizeof(self)
+
+
 class DCAMBUF_ATTACH(Structure):
     _pack_ = 8
     _fields_ = [
@@ -764,6 +806,8 @@ dcamwait_abort = __dll.dcamwait_abort
 dcamcap_firetrigger = __dll.dcamcap_firetrigger
 # dcamdev_setdata = __dll.dcamdev_setdata
 dcamdev_getstring = __dll.dcamdev_getstring
+dcambuf_alloc = getattr(__dll, "dcambuf_alloc", None)
+dcambuf_copyframe = getattr(__dll, "dcambuf_copyframe", None)
 
 # DCAM uses signed 32-bit status codes and pointer-sized device/wait handles.
 # Explicit prototypes also prevent structures being passed by value on Linux.
@@ -793,6 +837,13 @@ _function_signatures = [
 for _function, _argtypes in _function_signatures:
     _function.argtypes = _argtypes
     _function.restype = c_int32
+for _function, _argtypes in (
+    (dcambuf_alloc, [c_void_p, c_int32]),
+    (dcambuf_copyframe, [c_void_p, POINTER(DCAMBUF_FRAME)]),
+):
+    if _function is not None:
+        _function.argtypes = _argtypes
+        _function.restype = c_int32
 
 
 class camReg(object):
@@ -836,6 +887,15 @@ class DCAM:
     def __init__(self, index=0):
         self.__hdcam = 0
         self.__hdcamwait = 0
+        self._frame_receipts = CameraReceiptState()
+        self._receipt_final_observation: tuple[int, int] = (0, -1)
+        self.number_of_frames: int = 0
+        self._slab_copy_enabled: bool = False
+        self._slab_allocated: bool = False
+        self._slab_shape: tuple[int, int] = (0, 0)
+        self._slab_stamp_base: int | None = None
+        self._slab_next_copy: int = 0
+        self._slab_last_transfer: int = 0
 
         # open camera
         self.dev_open(index)
@@ -958,6 +1018,10 @@ class DCAM:
             True:
         """
         if self.__hdcam:
+            if getattr(self, "_slab_allocated", False):
+                with self._receipt_state().lock:
+                    self._stop_slab_capture()
+                    self._release_slab_buffers()
             self.__close_hdcamwait()
             dcamdev_close(self.__hdcam)
             self.__hdcam = 0
@@ -1506,7 +1570,418 @@ class DCAM:
             if self._copy_native_frames:
                 np.copyto(self.data_buffer[index], source, casting="unsafe")
 
-    def start_acquisition(self, data_buffer, number_of_frames=100):
+    def _receipt_state(self) -> CameraReceiptState:
+        """Return state shared by all wrappers of this physical DCAM connection."""
+        if "_frame_receipts" not in self.__dict__:
+            self._frame_receipts = CameraReceiptState()
+        return self._frame_receipts
+
+    def get_frame_receipt_capabilities(self) -> FrameReceiptCapabilities:
+        """Report metadata support without claiming DMA-safe ownership."""
+        stable = bool(getattr(self, "_slab_copy_enabled", False))
+        return FrameReceiptCapabilities(
+            True,
+            stable,
+            "dcam_transfer_count",
+            "receipt_poll",
+            (
+                "SDK-owned checked copy is enabled; physical acceptance is pending."
+                if stable
+                else "Enable SDK-owned copy while idle; legacy attached buffers "
+                "have no stable-copy guarantee."
+            ),
+        )
+
+    def arm_frame_receipts(self, stream: FrameStream) -> None:
+        """Bind the next capture while the shared camera controller is idle."""
+        state = self._receipt_state()
+        with state.lock:
+            if getattr(self, "_slab_allocated", False):
+                raise RuntimeError(
+                    "Release the previous SDK receipt buffers before arming."
+                )
+            state.arm(stream)
+
+    def disarm_frame_receipts(self) -> None:
+        """Explicitly restore legacy slot polling after receipt capture stops."""
+        state = self._receipt_state()
+        with state.lock:
+            self._release_slab_buffers()
+            state.disarm()
+            self._slab_copy_enabled = False
+
+    def read_slab_readbacks(self) -> QuestReadbacks:
+        """Read installed identity/settings without opening or configuring hardware."""
+        state = self._receipt_state()
+        errors = []
+        identity = {}
+        with state.lock:
+            for name, identifier in (
+                ("transport", 0x04000101),
+                ("camera_id", 0x04000102),
+                ("camera_model", 0x04000104),
+                ("camera_version", 0x04000105),
+                ("driver_version", 0x04000106),
+                ("api_version", 0x04000108),
+            ):
+                try:
+                    buffer = create_string_buffer(256)
+                    descriptor = DCAMDEV_STRING()
+                    descriptor.iString = identifier
+                    descriptor.text = ctypes.cast(buffer, c_char_p)
+                    descriptor.textbytes = len(buffer)
+                    result = dcamdev_getstring(self.__hdcam, byref(descriptor))
+                    if result <= 0:
+                        raise RuntimeError(f"DCAM status {result}")
+                    value = buffer.value.decode("utf-8").strip()
+                    if not value:
+                        raise ValueError("empty device string")
+                    identity[name] = value
+                except Exception as error:  # noqa: BLE001
+                    identity[name] = None
+                    errors.append(f"{name}: {type(error).__name__}: {error}")
+            properties = []
+            for name in QUEST_PROPERTIES:
+                try:
+                    value = self._slab_property(name)
+                    properties.append((name, value))
+                except Exception as error:  # noqa: BLE001
+                    properties.append((name, None))
+                    errors.append(f"{name}: {type(error).__name__}: {error}")
+            # The connection lock serializes receipt operations. Other legacy
+            # owners may write properties; detect changes during this snapshot.
+            for name, value in properties:
+                if value is None:
+                    continue
+                try:
+                    if self._slab_property(name) != value:
+                        errors.append(f"{name} changed during the readback snapshot.")
+                except Exception as error:  # noqa: BLE001
+                    errors.append(
+                        f"{name} verification: {type(error).__name__}: {error}"
+                    )
+            if state.running or state.blocked_reason:
+                errors.append("Camera is active or previous cleanup is unconfirmed.")
+            if getattr(self, "_slab_allocated", False):
+                errors.append(
+                    "SDK capture buffers remain owned; "
+                    "drain and disarm before rearming."
+                )
+            stable = self.get_frame_receipt_capabilities().stable_copy
+        return QuestReadbacks(
+            **identity,
+            properties=tuple(properties),
+            errors=tuple(errors),
+            stable_copy=stable,
+            copy_method="dcambuf_copyframe" if stable else None,
+        )
+
+    def _slab_property(self, name: str) -> float:
+        value = c_double()
+        result = dcamprop_getvalue(self.__hdcam, property_dict[name], byref(value))
+        if result <= 0 or not math.isfinite(value.value):
+            raise RuntimeError(f"Invalid DCAM property readback (status {result}).")
+        return value.value
+
+    def enable_slab_frame_copy(self) -> None:
+        """Select SDK-owned receipt buffers while idle; perform no device writes.
+
+        This software capability is not a physical performance certificate.
+        ``disarm_frame_receipts`` releases stopped buffers and restores legacy
+        attached-buffer behavior. A new opt-in is required for another capture.
+        """
+        state = self._receipt_state()
+        with state.lock:
+            if (
+                state.running
+                or state.blocked_reason
+                or getattr(self, "_slab_allocated", False)
+            ):
+                raise RuntimeError(
+                    "Stop and release camera buffers before selecting slab copy."
+                )
+            if not callable(dcambuf_alloc) or not callable(dcambuf_copyframe):
+                raise NotImplementedError(
+                    "Installed DCAM lacks alloc/copyframe support."
+                )
+            self._slab_copy_enabled = True
+
+    def _start_slab_capture(self, number_of_frames: int) -> bool:
+        state = self._receipt_state()
+        if not state.enabled:
+            raise RuntimeError(
+                "SDK-owned capture requires an explicitly armed receipt stream."
+            )
+        if getattr(self, "_slab_allocated", False):
+            raise RuntimeError(
+                "Release the previous SDK capture buffers before starting."
+            )
+        if number_of_frames < 2:
+            raise ValueError("SDK receipt capture needs at least two ring buffers.")
+        allocate = dcambuf_alloc
+        if not callable(allocate):
+            raise NotImplementedError("Installed DCAM lacks buffer allocation support.")
+        width, height, pixel = (
+            self._slab_property(name)
+            for name in ("image_width", "image_height", "buffer_pixel_type")
+        )
+        if (
+            width < 1
+            or height < 1
+            or width != int(width)
+            or height != int(height)
+            or pixel != 2
+        ):
+            raise ValueError(
+                "SDK receipt copying requires positive MONO16 image dimensions."
+            )
+        self._slab_shape = (int(height), int(width))
+        self._slab_stamp_base = None
+        self._slab_next_copy = 0
+        self._slab_last_transfer = 0
+        self._receipt_final_observation = (0, -1)
+        self.number_of_frames = number_of_frames
+        # Retain uncertain ownership if an SDK call raises after side effects.
+        self._slab_allocated = True
+        try:
+            if cast(int, allocate(self.__hdcam, number_of_frames)) <= 0:
+                raise RuntimeError("DCAM SDK buffer allocation failed.")
+            state.running = True
+            if dcamcap_start(self.__hdcam, DCAMCAP_START_SEQUENCE) <= 0:
+                raise RuntimeError("DCAM SDK capture start failed.")
+        except BaseException:
+            state.blocked_reason = (
+                "SDK capture preparation failed; stop and release required."
+            )
+            raise
+        return True
+
+    def _slab_transfer(self) -> tuple[int, int]:
+        info = DCAMCAP_TRANSFERINFO()
+        result = dcamcap_transferinfo(self.__hdcam, byref(info))
+        if result <= 0:
+            raise RuntimeError(f"DCAM transfer query failed with status {result}.")
+        total, newest = info.nFrameCount, info.nNewestFrameIndex
+        if (
+            total < max(self._slab_last_transfer, self._receipt_state().latest_total)
+            or total < 0
+        ):
+            raise RuntimeError("DCAM transfer counter reset or rolled over.")
+        self._slab_last_transfer = total
+        return total, newest
+
+    def _stop_slab_capture(self) -> bool:
+        """Stop capture but retain SDK buffers for a bounded final receipt drain."""
+        state = self._receipt_state()
+        if not getattr(self, "_slab_allocated", False):
+            return True
+        if state.running:
+            try:
+                result = dcamcap_stop(self.__hdcam)
+                if result <= 0:
+                    raise RuntimeError(f"DCAM stop failed with status {result}.")
+            except BaseException:
+                state.blocked_reason = "DCAM SDK capture stop failed."
+                state.fail("sdk_stop_error", state.blocked_reason)
+                raise
+            state.running = False
+        try:
+            self._receipt_final_observation = self._slab_transfer()
+        except Exception as error:  # noqa: BLE001
+            state.fail("sdk_transfer_error", f"Final DCAM transfer query: {error}")
+        state.blocked_reason = None
+        return True
+
+    def _release_slab_buffers(self) -> None:
+        state = self._receipt_state()
+        if state.running:
+            raise RuntimeError("Stop SDK capture before releasing buffers.")
+        if getattr(self, "_slab_allocated", False):
+            try:
+                if dcambuf_release(self.__hdcam, DCAMBUF_ATTACHKIND_FRAME) <= 0:
+                    raise RuntimeError("DCAM SDK buffer release failed.")
+            except BaseException:
+                state.blocked_reason = "DCAM SDK buffer release failed."
+                raise
+            self._slab_allocated = False
+            state.blocked_reason = None
+
+    def copy_frame(self, receipt: FrameReceipt, target: np.ndarray) -> None:
+        """Copy one SDK image into owned storage, rejecting reuse around the copy.
+
+        Live transfers leave one additional ring slot unused to cover an inflight
+        DMA frame. Frame stamps are anchored to the observed first copied image,
+        not guessed from the DCAM transfer counter or assumed to start at zero.
+        Copies must be ordered from sequence zero. Returned SDK timestamps are
+        deliberately not promoted to exposure timestamps.
+        """
+        state = self._receipt_state()
+        with state.lock:
+            if not getattr(self, "_slab_copy_enabled", False):
+                raise NotImplementedError(
+                    "DCAM legacy buffers lack DMA-safe ownership; "
+                    "enable the SDK-owned path."
+                )
+            try:
+                if not getattr(self, "_slab_allocated", False) or state.issue:
+                    raise RuntimeError(
+                        "SDK receipt buffers are unavailable or capture failed."
+                    )
+                if (
+                    not isinstance(receipt, FrameReceipt)
+                    or receipt.stream != state.require_stream()
+                ):
+                    raise ValueError(
+                        "Frame receipt belongs to a different camera capture."
+                    )
+                sequence = receipt.camera_sequence
+                if sequence != self._slab_next_copy:
+                    raise ValueError(
+                        "SDK copies must preserve consecutive capture sequence order."
+                    )
+                if (
+                    not isinstance(target, np.ndarray)
+                    or target.shape != self._slab_shape
+                    or target.dtype != np.dtype("uint16")
+                    or not target.flags.c_contiguous
+                    or not target.flags.writeable
+                ):
+                    raise ValueError(
+                        "SDK copy target must be a writable contiguous MONO16 image."
+                    )
+                self._validate_slab_copy(receipt, self._slab_transfer())
+                descriptor = DCAMBUF_FRAME()
+                descriptor.iFrame = receipt.buffer_slot
+                descriptor.buf = target.ctypes.data
+                descriptor.rowbytes = target.strides[0]
+                descriptor.width = target.shape[1]
+                descriptor.height = target.shape[0]
+                copy = dcambuf_copyframe
+                if not callable(copy):
+                    raise NotImplementedError("Installed DCAM lacks copyframe support.")
+                result = cast(int, copy(self.__hdcam, byref(descriptor)))
+                if result <= 0:
+                    raise RuntimeError(f"DCAM copyframe failed with status {result}.")
+                self._validate_slab_copy(receipt, self._slab_transfer())
+                stamp = cast(int, descriptor.framestamp)
+                if stamp < 0:
+                    raise RuntimeError(
+                        "DCAM frame stamp is unavailable or rolled over."
+                    )
+                if self._slab_stamp_base is None:
+                    self._slab_stamp_base = stamp
+                if stamp != self._slab_stamp_base + sequence:
+                    raise RuntimeError(
+                        "DCAM frame stamp disagrees with capture sequence."
+                    )
+                self._slab_next_copy += 1
+            except Exception as error:
+                state.fail("sdk_copy_error", f"{type(error).__name__}: {error}")
+                raise
+
+    def _validate_slab_copy(
+        self, receipt: FrameReceipt, observation: tuple[int, int]
+    ) -> None:
+        state = self._receipt_state()
+        total, newest = observation
+        sequence = receipt.camera_sequence
+        if total <= sequence or total > sequence + state.capacity - int(state.running):
+            raise RuntimeError(
+                "Frame is unavailable or within the inflight overwrite guard."
+            )
+        if not 0 <= newest < state.capacity:
+            raise RuntimeError("DCAM newest slot is invalid.")
+        origin = (newest - total + 1) % state.capacity
+        if (
+            state.origin is None
+            or origin != state.origin
+            or receipt.buffer_slot != (origin + sequence) % state.capacity
+            or receipt.buffer_generation != sequence // state.capacity
+        ):
+            raise RuntimeError("Frame receipt and current DCAM ring identity disagree.")
+
+    def get_frame_receipts(
+        self, timeout_ms: int = 0, *, max_frames: int | None = None
+    ) -> FrameBatch:
+        """Poll checked transfer counts; timestamps describe host observation only."""
+        if (
+            isinstance(timeout_ms, bool)
+            or not isinstance(timeout_ms, int)
+            or not 0 <= timeout_ms <= 5000
+        ):
+            raise ValueError("Receipt timeout must be an integer from 0 to 5000 ms.")
+        if max_frames is not None and (
+            isinstance(max_frames, bool)
+            or not isinstance(max_frames, int)
+            or max_frames < 1
+        ):
+            raise ValueError("Receipt batch limit must be a positive integer.")
+        state = self._receipt_state()
+        with state.lock:
+            state.require_stream()
+            if state.issue is not None:
+                return state.fail(state.issue.code, state.issue.detail)
+            if not state.running:
+                total, newest = self._receipt_final_observation
+                return state.observe(
+                    total,
+                    newest,
+                    source="dcam_transfer_count",
+                    status="stopped",
+                    max_frames=max_frames,
+                )
+            wait = DCAMWAIT_START()
+            wait.eventmask = DCAMWAIT_CAPEVENT_FRAMEREADY | DCAMWAIT_CAPEVENT_STOPPED
+            wait.timeout = timeout_ms
+            try:
+                result = dcamwait_start(self.__hdcamwait, byref(wait))
+            except Exception as error:  # noqa: BLE001
+                return state.fail("sdk_wait_error", f"{type(error).__name__}: {error}")
+            if result <= 0 and result != DCAMERR.TIMEOUT:
+                return state.fail(
+                    "sdk_wait_error", f"DCAM frame wait failed with status {result}."
+                )
+            info = DCAMCAP_TRANSFERINFO()
+            try:
+                result_info = dcamcap_transferinfo(self.__hdcam, byref(info))
+            except Exception as error:  # noqa: BLE001
+                return state.fail(
+                    "sdk_transfer_error", f"{type(error).__name__}: {error}"
+                )
+            if result_info <= 0:
+                return state.fail(
+                    "sdk_transfer_error",
+                    f"DCAM transfer query failed with status {result_info}.",
+                )
+            status = "ready"
+            if wait.eventhappened & DCAMWAIT_CAPEVENT_STOPPED:
+                status = "stopped"
+            elif info.nFrameCount == state.observed_count:
+                status = "timeout"
+            return state.observe(
+                info.nFrameCount,
+                info.nNewestFrameIndex,
+                source="dcam_transfer_count",
+                status=status,
+                max_frames=max_frames,
+            )
+
+    def start_acquisition(self, data_buffer: list, number_of_frames: int = 100) -> bool:
+        """Start legacy or explicitly armed receipt capture on the shared controller."""
+        state = self._receipt_state()
+        with state.lock:
+            state.check_start(number_of_frames)
+            started = (
+                self._start_slab_capture(number_of_frames)
+                if getattr(self, "_slab_copy_enabled", False)
+                else self._start_acquisition(data_buffer, number_of_frames)
+            )
+            if started:
+                state.started(number_of_frames)
+                self._receipt_final_observation = (0, -1)
+            return started
+
+    def _start_acquisition(self, data_buffer, number_of_frames=100):
         """
         # this function will initialize parameters, attach buffer, start capture
         """
@@ -1532,25 +2007,106 @@ class DCAM:
         attach_param.iKind = DCAMBUF_ATTACHKIND_FRAME
         attach_param.buffer = self.data_ptr
         attach_param.buffercount = self.number_of_frames
-        if self.__result(dcambuf_attach(self.__hdcam, byref(attach_param))):
+        attach_result = dcambuf_attach(self.__hdcam, byref(attach_param))
+        receipt_mode = self._receipt_state().enabled
+        attached = attach_result > 0 if receipt_mode else self.__result(attach_result)
+        if attached:
+            if receipt_mode:
+                self._receipt_buffers_attached = True
             self.pre_frame_count = 0
             self.pre_index = 0
-            started = self.__result(dcamcap_start(self.__hdcam, DCAMCAP_START_SEQUENCE))
+            start_result = dcamcap_start(self.__hdcam, DCAMCAP_START_SEQUENCE)
+            started = start_result > 0 if receipt_mode else self.__result(start_result)
             if not started:
                 # Callers may skip cleanup when capture never became active.
                 self.stop_acquisition()
             return started
         return False
 
-    def stop_acquisition(self):
+    def stop_acquisition(self) -> bool:
         """
         # this function will stop capture and detach buffer
         """
-        # stop capture
-        dcamcap_stop(self.__hdcam)
-
-        # detach buffer
-        return self.__result(dcambuf_release(self.__hdcam, DCAMBUF_ATTACHKIND_FRAME))
+        state = self._receipt_state()
+        with state.lock:
+            if getattr(self, "_slab_copy_enabled", False):
+                return self._stop_slab_capture()
+            if (
+                state.enabled
+                and not state.running
+                and not getattr(self, "_receipt_buffers_attached", False)
+            ):
+                return True
+            if not state.enabled:
+                # Legacy callers may retry capture, but cannot switch to strict
+                # receipt ownership until both stop and release are confirmed.
+                state.legacy_cleanup_unconfirmed = True
+                state.blocked_reason = None
+                stopped = False
+                try:
+                    stopped = dcamcap_stop(self.__hdcam) > 0
+                    if stopped:
+                        state.running = False
+                finally:
+                    released = (
+                        dcambuf_release(self.__hdcam, DCAMBUF_ATTACHKIND_FRAME) > 0
+                    )
+                state.legacy_cleanup_unconfirmed = not (stopped and released)
+                return stopped and released
+            try:
+                result = dcamcap_stop(self.__hdcam)
+            except Exception:
+                state.blocked_reason = "DCAM capture stop failed."
+                state.fail("sdk_stop_error", state.blocked_reason)
+                raise
+            if state.running and result <= 0:
+                # Legacy acquisition shares this controller with receipt owners.
+                # A failed stop cannot establish idle or authorize a new stream.
+                state.blocked_reason = "DCAM capture stop failed."
+                state.fail(
+                    "sdk_stop_error",
+                    f"DCAM capture stop failed with status {result}.",
+                )
+                return False
+            was_running = state.running
+            state.running = False
+            if state.enabled and was_running:
+                info = DCAMCAP_TRANSFERINFO()
+                try:
+                    transfer_result = dcamcap_transferinfo(self.__hdcam, byref(info))
+                except Exception as error:  # noqa: BLE001
+                    # Capture is already stopped. A metadata failure must not
+                    # prevent release or require another successful stop on retry.
+                    state.fail(
+                        "sdk_transfer_error",
+                        "Final DCAM transfer query raised "
+                        f"{type(error).__name__}: {error}",
+                    )
+                else:
+                    if transfer_result <= 0:
+                        state.fail(
+                            "sdk_transfer_error",
+                            "Final DCAM transfer query failed with status "
+                            f"{transfer_result}.",
+                        )
+                    else:
+                        self._receipt_final_observation = (
+                            info.nFrameCount,
+                            info.nNewestFrameIndex,
+                        )
+            try:
+                release_result = dcambuf_release(self.__hdcam, DCAMBUF_ATTACHKIND_FRAME)
+            except Exception:
+                state.blocked_reason = "DCAM buffer release failed."
+                state.fail("sdk_release_error", state.blocked_reason)
+                raise
+            released = release_result > 0
+            if released:
+                self._receipt_buffers_attached = False
+            state.blocked_reason = None if released else "DCAM buffer release failed."
+            if not released:
+                state.fail("sdk_release_error", "DCAM buffer release failed.")
+            return released
 
     def get_frames(self):
         """
@@ -1567,6 +2123,8 @@ class DCAM:
         # of new frames, then calling these functions to check status and/or
         # transferred information.
         """
+        if self._receipt_state().enabled:
+            raise RuntimeError("Legacy frame polling cannot consume a receipt capture.")
         # current solution: wait for a new frame, then call dcamcap_transferinfo()
         frame_idx_list = []
         wait_param = DCAMWAIT_START()
@@ -1650,9 +2208,10 @@ if __name__ == "__main__":
     import sys
 
     sys.path.append("../../../concurrency")
-    from concurrency_tools import SharedNDArray
     import threading
     import time
+
+    from concurrency_tools import SharedNDArray
 
     number_of_frames = 200
     # TODO: Get the shape of the image from the configuration file (at least for the

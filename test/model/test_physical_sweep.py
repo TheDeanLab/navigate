@@ -1,0 +1,1143 @@
+"""No-device acceptance tests for the restricted physical adapter lifecycle."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import hashlib
+import threading
+import numpy as np
+import pytest
+
+import navigate.model.physical_sweep as module
+import navigate.model.devices.camera.slab_hamamatsu as camera_module
+from test.model.slab_instrument_helpers import instrument, inventory
+from navigate.model.devices.daq.ni_encoder import NIEncoderStatus
+from navigate.model.frame_pipeline import (
+    FrameBatch,
+    FrameIssue,
+    FrameReceipt,
+    FrameStream,
+)
+from navigate.model.physical_sweep import PhysicalEncoderBackend, scope_encoder_program
+from navigate.model.sweep_contract import SweepSpec
+from navigate.tools.slab_calibration import AxisCalibration, AxisRoles
+from test.model.test_synthetic_slab_acquisition import make_slab
+
+
+@pytest.fixture
+def setup(monkeypatch):
+    source = make_slab()
+    calibration = replace(
+        source.calibration,
+        axes=(
+            AxisCalibration("z", (1, 0, 0), (-10000, 10000)),
+            AxisCalibration("x", (0, 1, 0), (-10000, 10000)),
+            AxisCalibration("y", (0, 0, 1), (-10000, 10000)),
+        ),
+        roles=AxisRoles("z", "x", "y"),
+        encoder_step_um=0.01,
+    )
+    sweep = replace(
+        source.sweeps[0],
+        view=replace(source.sweeps[0].view, shape=(2304, 4096)),
+        frame_count=10,
+        signed_step_um=1.4,
+        speed_um_s=13.75,
+        focus_um=None,
+        slow_um=0,
+        height_um=0,
+        fast_start_um=0,
+        fast_end_um=12.6,
+        valid_frame_stop=10,
+    )
+    plan = replace(source, calibration=calibration, sweeps=(sweep,))
+    positions = {"X": 0.0, "Y": 0.0, "Z": 0.0}
+    tiger = MagicMock()
+    tiger.default_axes_sequence = ["X", "Y", "Z"]
+    tiger._scan_sessions = {}
+    tiger._physical_sweep_owner = None
+    tiger.get_axis_position_um.side_effect = lambda axis: positions[axis]
+    tiger.move_axis.side_effect = lambda axis, value: positions.__setitem__(
+        axis, value / 10
+    )
+    speeds = {axis: 1.34 for axis in "XYZ"}
+    corrections = {
+        (command, axis): 0.0 for command in ("BACKLASH", "OS") for axis in "XYZ"
+    }
+
+    def acknowledge(command):
+        if command.startswith("S "):
+            speeds[command[2]] = float(command.split("=")[1])
+        elif command.startswith(("BACKLASH ", "OS ")):
+            name, assignment = command.split()
+            corrections[name, assignment[0]] = float(assignment.split("=")[1])
+
+    tiger._scan_ack.side_effect = acknowledge
+
+    def exchange(command, **kwargs):
+        if command.startswith("S "):
+            axis = command[2]
+            return f":A {axis}={speeds[axis]}"
+        if command.startswith(("BACKLASH ", "OS ")):
+            name, assignment = command.split()
+            axis = assignment[0]
+            return f":A {axis}={corrections[name, axis]}"
+        if command.startswith("J "):
+            return f":A {command[2]}=0"
+        if command.startswith("RS "):
+            return ":A N"
+        if command.startswith("INFO "):
+            return "enc_backlash: 0\nenc_overshoot: 0"
+        if command == "1SCANV T?":
+            return ":A T=0"
+        return ":A X=0"
+
+    tiger._scan_exchange.side_effect = exchange
+    caps = SimpleNamespace(card_address="1", encoder_counts_per_mm=100000)
+    tiger.discover_scan_capabilities.return_value = caps
+    scan = MagicMock(closed=False, capabilities=caps, travel_envelope_mm=(-0.1, 0.1))
+    scan.restore.side_effect = lambda: setattr(scan, "closed", True)
+    tiger.prepare_scan.return_value = scan
+    tiger.scan_state.return_value = "I"
+    stage = SimpleNamespace(
+        asi_controller=tiger,
+        axes_mapping={"z": "X", "x": "Y", "y": "Z"},
+        z_min=-10000,
+        z_max=10000,
+    )
+    properties = {
+        "sensor_mode": 1,
+        "image_width": 4096,
+        "image_height": 2304,
+        "bits_per_channel": 16,
+        "image_pixel_type": 2,
+        "image_row_bytes": 8192,
+        "readout_time": 0.056,
+        "exposure_time": 0.01,
+        "trigger_source": 3,
+        "trigger_active": 1,
+        "trigger_mode": 1,
+        "trigger_polarity": 2,
+    }
+    dcam = MagicMock(_serial_number="000473")
+    dcam.get_property_value.side_effect = lambda name: properties[name]
+    dcam.set_property_value.side_effect = (
+        lambda name, value, **kw: properties.__setitem__(name, value) or True
+    )
+    dcam.start_acquisition.return_value = True
+    dcam.stop_acquisition.return_value = True
+    camera = MagicMock(camera_controller=dcam, is_acquiring=False)
+    camera.get_frame_receipt_capabilities.return_value = SimpleNamespace(
+        supported=True, stable_copy=True
+    )
+    camera.get_frame_receipts.return_value = FrameBatch(camera_count=0)
+    ni = MagicMock()
+    ni.state = "new"
+    ni.prepare.side_effect = lambda: setattr(ni, "state", "prepared")
+    ni.arm.side_effect = lambda: setattr(ni, "state", "armed")
+    ni.enable_outputs.side_effect = lambda: setattr(ni, "state", "running")
+    ni.poll.side_effect = lambda: NIEncoderStatus(
+        ni.state, 10, 10, 10, 1000, 1000, True
+    )
+    ni.finish.side_effect = lambda: NIEncoderStatus(
+        "finished", 10, 10, 10, 1000, 1000, True
+    )
+    ni.close.return_value = True
+    daq = MagicMock()
+    daq.create_encoder_sweep.return_value = ni
+    outputs = MagicMock()
+    monkeypatch.setattr(camera_module, "HamamatsuOutputTriggers", lambda dcam: outputs)
+    tick = iter(i / 10 for i in range(10000))
+    monkeypatch.setattr(module.time, "monotonic", lambda: next(tick))
+    monkeypatch.setattr(module.time, "sleep", lambda value: None)
+    profile = instrument().to_dict()
+    profile["stage"]["axes"] = {"fast": "z", "slow": "x", "height": "y"}
+    daq.get_slab_device_inventory.return_value = inventory()
+    backend = PhysicalEncoderBackend(
+        instrument=profile,
+        operating_point=profile["timing"]["operating_points"][0],
+        camera=camera,
+        stage=stage,
+        daq=daq,
+        scope_only=True,
+        controller_exclusive=True,
+    )
+    backend.preflight(plan)
+    spec = SweepSpec(
+        sweep,
+        FrameStream("acq", "0", 0, "000473"),
+        "encoder",
+        101818182,
+        0,
+        0,
+        (1, 1, 1, 10),
+    )
+    session = backend.create_session(spec, 8)
+    return SimpleNamespace(
+        backend=backend,
+        session=session,
+        plan=plan,
+        tiger=tiger,
+        scan=scan,
+        camera=camera,
+        dcam=dcam,
+        ni=ni,
+        positions=positions,
+        exchange=exchange,
+        properties=properties,
+    )
+
+
+def armed(env):
+    session = env.session
+    session.prepare()
+    session.arm_camera()
+    session.arm_daq()
+    session.arm_receiver()
+    assert session.is_ready()
+    session.start_scan()
+    env.camera.get_frame_receipts.return_value = FrameBatch(camera_count=10)
+    session.collect_status(8)
+    return session
+
+
+def cleanup(session):
+    for method in (
+        "inhibit_outputs",
+        "stop_stage",
+        "stop_camera",
+        "restore_camera",
+        "restore_daq",
+        "restore_stage",
+        "restore_polling",
+    ):
+        getattr(session, method)()
+
+
+def test_installed_waveform_is_finite_and_has_three_independent_counters():
+    program = scope_encoder_program(600)
+    assert program.expected_frames == 600
+    assert program.samples_per_frame == 100
+    assert {counter.role for counter in program.counters} == {
+        "position",
+        "frame_launch",
+        "camera_exposure",
+    }
+    assert all(value == 0 for value in program.ao_channels[0].samples)
+
+
+def test_preflight_does_not_change_hardware_or_claim_devices(setup):
+    setup.tiger._scan_ack.assert_not_called()
+    setup.tiger.move_axis.assert_not_called()
+    setup.dcam.set_property_value.assert_not_called()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()
+    assert setup.backend.describe(setup.plan.sweeps[0]).exposure_feedback_required
+
+
+@pytest.mark.parametrize(
+    "field,value", [("scope_only", False), ("controller_exclusive", False)]
+)
+def test_unconfirmed_profile_is_rejected(setup, field, value):
+    setattr(setup.backend, field, value)
+    with pytest.raises(ValueError):
+        setup.backend.preflight(setup.plan)
+
+
+@pytest.mark.parametrize("reply", [":A B", ":A", "", "noise"])
+def test_busy_or_malformed_motor_state_prevents_motion(setup, reply):
+    setup.tiger._scan_exchange.side_effect = lambda command, **kw: (
+        reply if command == "RS Y?" else setup.exchange(command, **kw)
+    )
+    with pytest.raises(RuntimeError):
+        setup.session.prepare()
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_natural_completion_waits_quiet_tail_and_cleanup_does_not_stop(setup):
+    session = armed(setup)
+    statuses = [session.collect_status(8) for _ in range(12)]
+    assert not statuses[0].motion_done
+    assert statuses[-1].motion_done and statuses[-1].exposure_events == 10
+    setup.ni.finish.assert_called_once()
+    cleanup(session)
+    setup.scan.stop.assert_not_called()
+    assert session.restored and session.evidence["host_stop_issued"] is False
+    assert setup.properties["trigger_source"] == 3
+    assert setup.backend.confirmed_context()["sessions"][0]["natural_completion"]
+
+
+def test_abort_stops_outputs_before_motor_and_never_returns(setup):
+    session = armed(setup)
+    calls = []
+    setup.ni.close.side_effect = lambda: calls.append("outputs") or True
+    setup.scan.stop.side_effect = lambda **kw: calls.append("motor")
+    setup.positions["X"] = 5
+    cleanup(session)
+    assert calls == ["outputs", "motor"]
+    setup.scan.stop.assert_called_once_with(allow_controller_halt=True)
+    setup.tiger.move_axis.assert_not_called()
+    assert session.restored
+
+
+def test_unconfirmed_stop_prevents_restoration_and_retains_owner(setup):
+    session = armed(setup)
+    session.inhibit_outputs()
+    setup.scan.stop.side_effect = TimeoutError("still moving")
+    with pytest.raises(TimeoutError):
+        session.stop_stage()
+    session.stop_camera()
+    session.restore_camera()
+    with pytest.raises(RuntimeError, match="Confirm stage"):
+        session.restore_stage()
+    with pytest.raises(RuntimeError):
+        session.restore_polling()
+    setup.scan.restore.assert_not_called()
+    assert setup.tiger._physical_sweep_owner is session.motion
+    setup.scan.stop.side_effect = None
+    assert setup.backend.recover()
+    assert session.restored
+
+
+def test_failed_camera_stop_keeps_capture_owned(setup):
+    session = armed(setup)
+    setup.dcam.stop_acquisition.return_value = False
+    with pytest.raises(RuntimeError):
+        session.stop_camera()
+    with pytest.raises(RuntimeError):
+        session.restore_camera()
+    assert setup.camera.is_acquiring and not session.restored
+
+
+def test_return_excursion_is_measured_from_precommand_position(setup):
+    with pytest.raises(RuntimeError, match="exceeded"):
+        setup.positions["X"] = 4
+        setup.session.motion._wait_position(3, start=0)
+
+
+def test_recovery_can_stop_after_scan_handle_was_already_closed(setup):
+    session = armed(setup)
+    setup.scan.closed = True
+    setup.positions["X"] = 2
+    assert setup.backend.recover()
+    setup.scan.stop.assert_not_called()
+    setup.scan.wait_until_stopped.assert_not_called()
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_partial_prepare_adopts_only_its_own_retained_scan(setup):
+    def failed_prepare(caps, program):
+        setup.scan.program = program
+        setup.tiger._scan_sessions["1"] = setup.scan
+        raise RuntimeError("configuration failed and restore pending")
+
+    setup.tiger.prepare_scan.side_effect = failed_prepare
+    with pytest.raises(RuntimeError):
+        setup.session.prepare()
+    assert setup.session.motion.scan is setup.scan
+    assert setup.backend.recover()
+    setup.scan.restore.assert_called_once()
+
+
+def test_camera_activity_before_scan_fails_without_starting_motion(setup):
+    session = setup.session
+    session.prepare()
+    session.arm_camera()
+    session.arm_daq()
+    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=1)
+    with pytest.raises(RuntimeError):
+        session.arm_receiver()
+    setup.scan.start.assert_not_called()
+
+
+def drained_natural_session(env):
+    session = armed(env)
+    for _ in range(12):
+        session.collect_status(8)
+    for method in (
+        "inhibit_outputs",
+        "stop_stage",
+        "stop_camera",
+        "restore_camera",
+        "restore_daq",
+        "restore_stage",
+    ):
+        getattr(session, method)()
+    return session
+
+
+def test_failed_writer_outcome_never_returns_even_after_natural_completion(setup):
+    session = drained_natural_session(setup)
+    setup.positions["X"] = 3
+    session.finalize_position(success=False)
+    session.restore_polling()
+    setup.tiger.move_axis.assert_not_called()
+    assert session.restored
+
+
+def test_successful_writer_outcome_allows_bounded_return_before_release(setup):
+    session = drained_natural_session(setup)
+    setup.positions["X"] = 3
+    assert setup.tiger._physical_sweep_owner is session.motion
+    session.finalize_position(success=True)
+    assert session.evidence["return_start_um"] == 3
+    assert session.evidence["return_final_error_um"] == 0
+    assert session.evidence["return_outside_segment_um"] == 0
+    assert session.evidence["return_samples"]
+    assert session.evidence["position_moves"][-1]["speed_mm_s"] == 0.1
+    assert session.motion._position_speed_saved is None
+    setup.tiger._scan_ack.assert_any_call("S X=1.340000")
+    session.restore_polling()
+    assert session.restored
+
+
+def test_failed_return_retains_owner_and_recovery_does_not_retry_move(setup):
+    session = drained_natural_session(setup)
+    setup.positions["X"] = 3
+    setup.tiger.move_axis.side_effect = lambda axis, value: setup.positions.__setitem__(
+        axis, 100
+    )
+    with pytest.raises(RuntimeError, match="exceeded"):
+        session.finalize_position(success=True)
+    with pytest.raises(RuntimeError):
+        session.restore_polling()
+    assert setup.tiger._physical_sweep_owner is session.motion
+    assert setup.scan.closed
+    assert session.motion._position_speed_saved == 1.34
+    assert setup.backend.recover()
+    assert session.motion._position_speed_saved is None
+    assert setup.tiger.move_axis.call_count == 1
+    assert setup.positions["X"] == 100
+
+
+def test_approach_move_precedes_prepared_scan_reservation(setup):
+    session = setup.session
+    session.spec = replace(
+        session.spec, sweep=replace(session.spec.sweep, fast_start_um=5)
+    )
+    session.motion.spec = session.spec
+    original = setup.tiger.prepare_scan.return_value
+
+    def prepare(caps, program):
+        assert setup.positions["X"] == 5
+        return original
+
+    setup.tiger.prepare_scan.side_effect = prepare
+    session.prepare()
+    assert session.motion.origin_um == 0
+    setup.tiger.move_axis.assert_called_once_with("X", 50)
+
+
+def test_invalid_camera_snapshot_never_restores_unread_values(setup):
+    session = setup.session
+    session.prepare()
+    setup.properties["trigger_source"] = False
+    with pytest.raises(RuntimeError, match="snapshot"):
+        session.arm_camera()
+    setup.dcam.set_property_value.assert_not_called()
+    assert not session.capture.camera_saved
+
+
+def test_copy_checksums_follow_successful_copy_and_are_sequence_bounded(setup):
+    pixels = np.arange(12, dtype=np.uint16).reshape(3, 4)
+    target = np.empty_like(pixels)
+    setup.camera.copy_frame.side_effect = lambda receipt, destination: np.copyto(
+        destination, pixels
+    )
+    setup.session.copy_frame(SimpleNamespace(camera_sequence=0), target)
+    assert setup.session.evidence["frame_sha256"] == [
+        {
+            "camera_sequence": 0,
+            "sha256": hashlib.sha256(pixels.tobytes()).hexdigest(),
+        }
+    ]
+    with pytest.raises(RuntimeError, match="sequence"):
+        setup.session.copy_frame(SimpleNamespace(camera_sequence=0), target)
+    setup.camera.copy_frame.side_effect = RuntimeError("SDK copy failed")
+    with pytest.raises(RuntimeError, match="SDK copy"):
+        setup.session.copy_frame(SimpleNamespace(camera_sequence=1), target)
+    assert len(setup.session.evidence["frame_sha256"]) == 1
+    setup.session.evidence["frame_sha256"] = [{}] * setup.session.spec.sweep.frame_count
+    with pytest.raises(RuntimeError, match="budget"):
+        setup.session.copy_frame(SimpleNamespace(camera_sequence=10), target)
+
+
+def test_foreign_prepared_owner_rejects_claim_and_cleanup_without_mutation(setup):
+    foreign = object()
+    setup.tiger._scan_sessions["1"] = foreign
+    with pytest.raises(RuntimeError, match="another prepared scan owner"):
+        setup.session.prepare()
+    assert not setup.session.motion._claimed
+    assert setup.tiger._physical_sweep_owner is None
+    cleanup(setup.session)
+    setup.tiger._scan_ack.assert_not_called()
+    setup.tiger.move_axis.assert_not_called()
+    setup.tiger.resynchronize_scan_replies.assert_not_called()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()
+    assert setup.tiger._scan_sessions == {"1": foreign}
+
+
+@pytest.mark.parametrize("closed_scan", [False, True])
+def test_no_scan_halt_cannot_interfere_with_a_new_foreign_owner(setup, closed_scan):
+    session = setup.session
+    session.prepare()
+    if closed_scan:
+        session.motion.scan.closed = True
+    else:
+        session.motion.scan = None
+    foreign = object()
+    setup.tiger._scan_sessions["2"] = foreign
+    setup.tiger._scan_ack.reset_mock()
+    setup.tiger._scan_exchange.side_effect = lambda command, **kwargs: (
+        ":A B" if command == "RS X?" else setup.exchange(command, **kwargs)
+    )
+    with pytest.raises(RuntimeError, match="another prepared scan owner"):
+        session.stop_stage()
+    setup.tiger._scan_ack.assert_not_called()
+    setup.tiger.resynchronize_scan_replies.assert_not_called()
+    assert not session._stage_stopped
+    assert setup.tiger._physical_sweep_owner is session.motion
+    assert setup.tiger._scan_sessions["2"] is foreign
+
+
+@pytest.mark.parametrize("natural", [False, True])
+@pytest.mark.parametrize("camera_count", [0, 3])
+def test_abort_drains_partial_camera_count_without_requiring_expected_total(
+    setup, monkeypatch, natural, camera_count
+):
+    session = armed(setup)
+    session._natural = natural
+    session.inhibit_outputs()
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=camera_count)
+    assert not session.collect_status(8).camera_done
+    clock[0] = 0.49
+    assert not session.collect_status(8).camera_done
+    clock[0] = 0.5
+    observation = session.collect_status(8)
+    assert observation.camera_done
+    assert observation.camera_frames == camera_count
+    assert observation.camera_frames != session.spec.sweep.frame_count
+    assert not session._camera_stopped
+    setup.dcam.stop_acquisition.assert_not_called()
+
+
+def test_late_abort_frames_and_pending_receipts_restart_camera_quiet_tail(
+    setup, monkeypatch
+):
+    session = armed(setup)
+    session.inhibit_outputs()
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=3)
+    session.collect_status(8)
+    clock[0] = 0.49
+    receipt = FrameReceipt(session.spec.stream, 3, 3, 0)
+    setup.camera.get_frame_receipts.return_value = FrameBatch(
+        (receipt,), camera_count=4
+    )
+    assert not session.collect_status(8).camera_done
+    clock[0] = 0.6
+    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=4)
+    assert not session.collect_status(8).camera_done
+    clock[0] = 1.0
+    assert not session.collect_status(8).camera_done
+    clock[0] = 1.11
+    assert session.collect_status(8).camera_done
+
+
+def test_unconfirmed_output_closure_never_establishes_abort_camera_completion(
+    setup, monkeypatch
+):
+    session = armed(setup)
+    session._inhibited = True
+    clock = [0.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=3)
+    assert not session.collect_status(8).camera_done
+    clock[0] = 10.0
+    assert not session.collect_status(8).camera_done
+
+
+def test_quest_repeat_reinitializes_before_configuring_and_arming_receipts(setup):
+    first = armed(setup)
+    cleanup(first)
+    assert setup.camera._capture_started_before is True
+    setup.camera.camera_parameters = {"reinitialize_on_restart": True}
+    setup.dcam.reinitialize.return_value = True
+    sequence = []
+    setup.dcam.reinitialize.side_effect = lambda: sequence.append("restart") or True
+    setup.camera.enable_slab_frame_copy.side_effect = lambda: sequence.append("copy")
+    setup.camera.arm_frame_receipts.side_effect = lambda stream: sequence.append("arm")
+    spec = replace(first.spec, stream=FrameStream("second", "0", 0, "000473"))
+    session = setup.backend.create_session(spec, 8)
+    session.prepare()
+    session.arm_camera()
+    assert sequence == ["restart", "copy", "arm"]
+    assert session.evidence["camera_reinitialized_before_arming"]
+    assert session.evidence["camera_confirmed"]["trigger_source"] == 2
+
+
+def test_failed_quest_restart_retains_recovery_and_never_arms_receipts(setup):
+    setup.camera.camera_parameters = {"reinitialize_on_restart": True}
+    setup.camera._capture_started_before = True
+    setup.dcam.reinitialize.return_value = False
+    session = setup.session
+    session.prepare()
+    with pytest.raises(RuntimeError, match="restart"):
+        session.arm_camera()
+    setup.camera.arm_frame_receipts.assert_not_called()
+    session.stop_camera()
+    with pytest.raises(RuntimeError, match="reconnection required"):
+        session.restore_camera()
+    assert not session._camera_restored
+    assert setup.tiger._physical_sweep_owner is session.motion
+
+
+@pytest.mark.parametrize("kind", ["query_failure", "late_count", "late_receipt"])
+def test_final_camera_stop_validation_failure_retains_confirmed_stop(setup, kind):
+    session = armed(setup)
+    final = FrameBatch(camera_count=10)
+    if kind == "query_failure":
+        final = FrameBatch(
+            issues=(FrameIssue("sdk_transfer_error", "final query failed"),),
+            camera_count=10,
+            status="error",
+        )
+    elif kind == "late_count":
+        final = FrameBatch(camera_count=11, status="stopped")
+    else:
+        final = FrameBatch(
+            (FrameReceipt(session.spec.stream, 9, 9, 0),),
+            camera_count=10,
+            status="stopped",
+        )
+    setup.camera.get_frame_receipts.return_value = final
+    with pytest.raises(RuntimeError, match="Final camera stop observation"):
+        session.stop_camera()
+    assert session._camera_stopped
+    assert not setup.camera.is_acquiring
+    # Already confirmed stop must not be reissued during cleanup/recovery.
+    session.stop_camera()
+    setup.dcam.stop_acquisition.assert_called_once()
+    session.restore_camera()
+    assert session._camera_restored
+
+
+def test_final_camera_stop_accepts_a_drained_cancelled_partial_capture(setup):
+    session = armed(setup)
+    session.inhibit_outputs()
+    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=3)
+    session.collect_status(8)
+    session.stop_camera()
+    assert session._camera_stopped
+    assert session.evidence["camera_final_stop_count"] == 3
+    assert session._camera_count == 3
+
+
+@pytest.mark.parametrize("blocked_call", ["stop", "final_receipts"])
+def test_pending_camera_stop_is_bounded_retained_and_reused_by_recovery(
+    setup, blocked_call
+):
+    session = armed(setup)
+    session._CAMERA_STOP_TIMEOUT_S = 0.01
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked():
+        entered.set()
+        assert release.wait(2), "test must release the retained SDK operation"
+
+    if blocked_call == "stop":
+        setup.dcam.stop_acquisition.side_effect = lambda: blocked() or True
+    else:
+        setup.camera.get_frame_receipts.side_effect = (
+            lambda **kwargs: blocked() or FrameBatch(camera_count=10)
+        )
+    setup.dcam.set_property_value.reset_mock()
+    setup.camera.disarm_frame_receipts.reset_mock()
+    setup.camera.get_frame_receipts.reset_mock()
+    try:
+        with pytest.raises(TimeoutError, match="same operation"):
+            session.stop_camera()
+        assert entered.is_set()
+        operation = session._camera_stop_operation
+        assert operation.thread.daemon and not operation.done.is_set()
+        assert not session._camera_stopped
+        assert setup.camera.is_acquiring
+        assert session.evidence["camera_stop_pending"]
+        assert session.evidence["camera_stop_wait_timed_out"]
+
+        for call in (
+            session.restore_camera,
+            session.arm_camera,
+            session.arm_receiver,
+            lambda: session.collect_status(8),
+            lambda: session.copy_frame(None, None),
+        ):
+            with pytest.raises(RuntimeError, match="pending"):
+                call()
+        with pytest.raises(RuntimeError, match="recovery"):
+            setup.backend.preflight(setup.plan)
+        with pytest.raises(RuntimeError, match="pending"):
+            setup.backend.recover()
+        assert session._camera_stop_operation is operation
+        setup.dcam.stop_acquisition.assert_called_once()
+        setup.camera.disarm_frame_receipts.assert_not_called()
+        setup.dcam.set_property_value.assert_not_called()
+        assert setup.camera.get_frame_receipts.call_count == (
+            1 if blocked_call == "final_receipts" else 0
+        )
+        assert not session.restored
+        assert setup.tiger._physical_sweep_owner is session.motion
+    finally:
+        release.set()
+        assert session._camera_stop_operation.done.wait(2)
+
+    # Native completion alone neither releases ownership nor resumes SDK use.
+    assert not session._camera_stopped
+    assert not session.restored
+    setup.camera.disarm_frame_receipts.assert_not_called()
+    with pytest.raises(RuntimeError, match="pending"):
+        session.restore_camera()
+    assert setup.backend.recover()
+    assert session.restored and session._camera_stopped
+    assert session._camera_stop_operation is operation
+    setup.dcam.stop_acquisition.assert_called_once()
+    setup.camera.disarm_frame_receipts.assert_called_once()
+    assert not session.evidence["camera_stop_pending"]
+    assert session.evidence["camera_stop_capture_confirmed"]
+    assert session.evidence["camera_stop_attempts"] == 1
+
+
+def test_failed_camera_stop_retries_only_during_explicit_recovery(setup):
+    session = armed(setup)
+    setup.dcam.stop_acquisition.return_value = False
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="stop unconfirmed"):
+            session.stop_camera()
+    first = session._camera_stop_operation
+    assert first.done.is_set() and first.applied
+    setup.dcam.stop_acquisition.assert_called_once()
+    assert not session._camera_stopped
+    with pytest.raises(RuntimeError, match="Stop camera"):
+        session.restore_camera()
+    setup.dcam.stop_acquisition.return_value = True
+    assert setup.backend.recover()
+    assert session._camera_stop_operation is not first
+    assert setup.dcam.stop_acquisition.call_count == 2
+    assert session.evidence["camera_stop_attempts"] == 2
+    assert session.restored
+
+
+def test_final_receipt_exception_retains_confirmed_stop_for_cleanup(setup):
+    session = armed(setup)
+    setup.camera.get_frame_receipts.side_effect = RuntimeError("final query failed")
+    with pytest.raises(RuntimeError, match="final query failed"):
+        session.stop_camera()
+    assert session._camera_stopped
+    assert not setup.camera.is_acquiring
+    session.stop_camera()
+    setup.dcam.stop_acquisition.assert_called_once()
+    session.restore_camera()
+    assert session._camera_restored
+
+
+def test_camera_stop_thread_start_failure_can_be_retried_by_recovery(
+    setup, monkeypatch
+):
+    session = armed(setup)
+    original_start = threading.Thread.start
+    attempts = []
+
+    def start(thread):
+        attempts.append(thread)
+        if len(attempts) == 1:
+            raise RuntimeError("could not start stop worker")
+        original_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with pytest.raises(RuntimeError, match="could not start stop worker"):
+        session.stop_camera()
+    operation = session._camera_stop_operation
+    assert operation.done.is_set() and operation.applied
+    assert not session._camera_stopped and not session.restored
+    assert setup.tiger._physical_sweep_owner is session.motion
+    setup.dcam.stop_acquisition.assert_not_called()
+    assert setup.backend.recover()
+    assert len(attempts) == 2
+    setup.dcam.stop_acquisition.assert_called_once()
+    assert session.restored
+
+
+def test_camera_delivery_watchdog_preserves_observed_counts(setup, monkeypatch):
+    session = armed(setup)
+    session._natural = True
+    setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=0)
+    now = [10.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    session.collect_status(8)
+    now[0] = 10.1
+    session.collect_status(8)
+    now[0] = 12.2
+    with pytest.raises(RuntimeError, match="image delivery stalled"):
+        session.collect_status(8)
+    assert session.evidence["camera_delivery_stall"]["camera_frames"] == 0
+    assert session.evidence["camera_delivery_stall"]["exposure_events"] == 10
+
+
+def test_camera_delivery_watchdog_resets_on_progress_and_abort(setup, monkeypatch):
+    session = armed(setup)
+    session._natural = True
+    now = [10.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    for count in (0, 1, 2, 3):
+        setup.camera.get_frame_receipts.return_value = FrameBatch(camera_count=count)
+        session.collect_status(8)
+        now[0] += 3
+    session._inhibited = True
+    session.collect_status(8)
+    assert "camera_delivery_stall" not in session.evidence
+
+
+@pytest.mark.parametrize("offset,moved", [(0.3, False), (-0.3, False), (0.31, True)])
+def test_row_position_deadband_accepts_decimal_boundary(setup, offset, moved):
+    setup.positions["Y"] = offset
+    setup.session.prepare()
+    assert (
+        any(call.args[0] == "Y" for call in setup.tiger.move_axis.call_args_list)
+        == moved
+    )
+
+
+def test_position_speed_mismatch_blocks_motion_and_retains_restore(setup):
+    session = drained_natural_session(setup)
+    setup.positions["X"] = 3
+    original = setup.tiger._scan_exchange.side_effect
+    setup.tiger._scan_exchange.side_effect = lambda command, **kw: (
+        ":A X=1.34" if command == "S X?" else original(command, **kw)
+    )
+    with pytest.raises(RuntimeError, match="Position speed readback mismatch"):
+        session.finalize_position(success=True)
+    setup.tiger.move_axis.assert_not_called()
+    assert session.motion._position_speed_saved == 1.34
+    assert setup.backend.recover()
+    assert session.motion._position_speed_saved is None
+
+
+def test_position_move_deadline_includes_slow_travel_time(setup, monkeypatch):
+    session = drained_natural_session(setup)
+    setup.positions["X"] = 840
+    wait = MagicMock()
+    monkeypatch.setattr(session.motion, "_wait_position", wait)
+    session.finalize_position(success=True)
+    wait.assert_called_once_with(0, start=840, timeout=pytest.approx(13.4))
+
+
+def multi_plan(env, **changes):
+    """Return two rows at two physical heights with distinct sweep identities."""
+    sweeps = tuple(
+        replace(
+            env.plan.sweeps[0],
+            sweep_id=i,
+            row_index=i % 2,
+            height_index=i // 2,
+            slow_um=(i % 2) * 20,
+            height_um=(i // 2) * 30,
+            **changes,
+        )
+        for i in range(4)
+    )
+    env.backend.sessions.clear()
+    return replace(env.plan, sweeps=sweeps)
+
+
+def test_all_sweeps_checked_before_motion(setup):
+    plan = multi_plan(setup)
+    plan = replace(
+        plan, sweeps=(*plan.sweeps[:-1], replace(plan.sweeps[-1], fast_start_um=9990))
+    )
+    with pytest.raises(ValueError, match="envelope"):
+        setup.backend.preflight(plan)
+    setup.tiger.move_axis.assert_not_called()
+    setup.tiger._scan_ack.assert_not_called()
+
+
+@pytest.mark.parametrize("height", [2000, -2000, float("nan")])
+def test_entire_height_span_rejected_before_motion(setup, height):
+    plan = multi_plan(setup)
+    plan = replace(
+        plan, sweeps=(*plan.sweeps[:-1], replace(plan.sweeps[-1], height_um=height))
+    )
+    with pytest.raises(ValueError):
+        setup.backend.preflight(plan)
+    setup.tiger.move_axis.assert_not_called()
+
+
+@pytest.mark.parametrize("directions", [(1, 1, 1, 1), (-1, -1, -1, -1), (1, -1, 1, -1)])
+@pytest.mark.parametrize("descending", [False, True])
+def test_physical_rows_heights_prepare_in_order_and_restore(
+    setup, directions, descending
+):
+    plan = multi_plan(setup)
+    plan = replace(
+        plan,
+        sweeps=tuple(
+            replace(
+                sweep,
+                signed_step_um=direction * 1.4,
+                fast_end_um=direction * 12.6,
+                height_um=30 - sweep.height_um if descending else sweep.height_um,
+            )
+            for sweep, direction in zip(plan.sweeps, directions)
+        ),
+    )
+    setup.backend.motion_adapter.height_window_um = None
+    setup.backend.motion_adapter.axis_windows_um = {}
+    setup.backend.preflight(plan)
+    for i, sweep in enumerate(plan.sweeps):
+        spec = replace(
+            setup.session.spec,
+            sweep=sweep,
+            position_index=i,
+            stream=replace(setup.session.spec.stream, sweep_id=str(i)),
+            destination_bounds=(4, 1, 1, 10),
+        )
+        session = setup.backend.create_session(spec, 8)
+        setup.scan.closed = False
+        session.prepare()
+        program = setup.tiger.prepare_scan.call_args.args[1]
+        assert program.expected_encoder_pulses == 10
+        assert program.stop_mm == pytest.approx(directions[i] * 0.0133)
+        assert setup.positions["Y"] == sweep.slow_um
+        assert setup.positions["Z"] == sweep.height_um
+        assert session.evidence["ni_program"]["expected_frames"] == 10
+        assert session.evidence["position_index"] == i
+        assert session.motion._transition_saved == {}
+        setup.dcam.start_acquisition.assert_not_called()
+        cleanup(session)
+    assert setup.backend.confirmed_context()["ni_program"]["expected_frames"] == 10
+    assert len(setup.backend.sessions) == 4
+
+
+@pytest.mark.parametrize("axis,index", [("Y", 1), ("Z", 2)])
+def test_cancel_during_transition_stops_and_restores_before_next_sweep(
+    setup, axis, index
+):
+    plan = multi_plan(setup)
+    setup.backend.motion_adapter.height_window_um = None
+    setup.backend.motion_adapter.axis_windows_um = {}
+    setup.backend.preflight(plan)
+    session = setup.backend.create_session(
+        replace(setup.session.spec, sweep=plan.sweeps[index]), 8
+    )
+    moving = [False]
+
+    def move(moved_axis, value):
+        assert moved_axis == axis
+        moving[0] = True
+
+    setup.tiger.move_axis.side_effect = move
+    original = setup.tiger._scan_ack.side_effect
+
+    def ack(command):
+        if command == "HALT":
+            moving[0] = False
+        else:
+            original(command)
+
+    setup.tiger._scan_ack.side_effect = ack
+    setup.tiger._scan_exchange.side_effect = lambda command, **kwargs: (
+        ":A B"
+        if command == f"RS {axis}?" and moving[0]
+        else setup.exchange(command, **kwargs)
+    )
+
+    def cancel():
+        if moving[0]:
+            raise RuntimeError("cancelled during height transition")
+
+    session.set_cancel_check(cancel)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        session.prepare()
+    assert axis in session.motion._transition_saved
+    setup.tiger.prepare_scan.assert_not_called()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()
+    with pytest.raises(RuntimeError, match="owns"):
+        setup.backend.create_session(
+            replace(setup.session.spec, sweep=plan.sweeps[3]), 8
+        )
+    assert setup.backend.recover()
+    assert not session.motion._transition_saved
+    setup.tiger._scan_ack.assert_any_call("HALT")
+    assert len(setup.tiger.move_axis.call_args_list) == 1
+
+
+def test_height_window_cannot_be_reset_by_second_preflight(setup):
+    setup.backend.sessions.clear()
+    setup.positions["Z"] = 1
+    with pytest.raises(ValueError, match="preflight height window"):
+        setup.backend.preflight(setup.plan)
+
+
+def test_unknown_axis_mapping_rejects_rows(setup):
+    setup.backend.sessions.clear()
+    setup.backend.stage.axes_mapping["x"] = "Z"
+    with pytest.raises(ValueError, match="Mapped"):
+        setup.backend.preflight(setup.plan)
+
+
+def test_xy_not_subject_to_height_cap(setup):
+    setup.backend.sessions.clear()
+    sweep = replace(
+        setup.plan.sweeps[0], fast_start_um=8000, fast_end_um=8012.6, slow_um=-8000
+    )
+    setup.backend.preflight(replace(setup.plan, sweeps=(sweep,)))
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_transition_restore_failure_retains_owner_and_settings(setup):
+    setup.positions["Y"] = 10
+    setup.session.prepare()
+    setup.session.motion._transition_saved = {"Z": {"BACKLASH": 0.01}}
+    setup.session._stage_stopped = False
+    setup.session.motion._stage_stopped = False
+    with pytest.raises(RuntimeError, match="motor stop"):
+        setup.session.motion._restore_transition_settings()
+    original = setup.tiger._scan_ack.side_effect
+
+    def fail_restore(command):
+        if command == "BACKLASH Z=0.010000":
+            raise RuntimeError("restore rejected")
+        original(command)
+
+    setup.tiger._scan_ack.side_effect = fail_restore
+    with pytest.raises(RuntimeError, match="restore rejected"):
+        setup.backend.recover()
+    assert setup.tiger._physical_sweep_owner is setup.session.motion
+    assert setup.session.motion._transition_saved
+    setup.tiger._scan_ack.side_effect = original
+    assert setup.backend.recover()
+    assert setup.session.motion._transition_saved == {}
+
+
+@pytest.mark.parametrize("phase", ["transition", "armed"])
+def test_nonfinite_row_readback_never_arms_hardware(setup, monkeypatch, phase):
+    # Inject a read failure after the initial all-axis stationary check.
+    monkeypatch.setattr(setup.session.motion, "_verify_stationary", lambda: None)
+    values = iter([float("nan")] if phase == "transition" else [0.0, float("nan")])
+    setup.tiger.get_axis_position_um.side_effect = lambda axis: (
+        next(values) if axis == "Y" else setup.positions[axis]
+    )
+    with pytest.raises(RuntimeError, match="Nonfinite|not confirmed"):
+        setup.session.prepare()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()
+    setup.tiger.prepare_scan.assert_not_called()
+
+
+@pytest.mark.parametrize("axis", list("XYZ"))
+@pytest.mark.parametrize("phase", ["preflight", "prepare", "arm_camera"])
+def test_manual_inputs_must_remain_disabled(setup, axis, phase):
+    if phase == "preflight":
+        setup.backend.sessions.clear()
+    elif phase == "arm_camera":
+        setup.session.prepare()
+    original = setup.tiger._scan_exchange.side_effect
+    setup.tiger._scan_exchange.side_effect = lambda command, **kw: (
+        f":A {axis}=2" if command == f"J {axis}?" else original(command, **kw)
+    )
+    with pytest.raises(RuntimeError, match="joystick"):
+        if phase == "preflight":
+            setup.backend.preflight(setup.plan)
+        else:
+            getattr(setup.session, phase)()
+    setup.dcam.start_acquisition.assert_not_called()
+    if phase != "arm_camera":
+        setup.tiger.move_axis.assert_not_called()
+
+
+def test_changed_height_blocks_even_the_first_row_move(setup):
+    setup.positions.update(Y=10, Z=1)
+    with pytest.raises(RuntimeError, match="travel window"):
+        setup.session.prepare()
+    setup.tiger.move_axis.assert_not_called()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()
+
+
+def test_cancel_before_fast_approach_does_not_start_motion(setup):
+    setup.session._stage_stopped = True
+    setup.session.motion._stage_stopped = True
+
+    def cancel():
+        raise RuntimeError("cancelled before approach")
+
+    setup.session.set_cancel_check(cancel)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        setup.session.motion._move_position(5, start=0)
+    setup.tiger.move_axis.assert_not_called()
+    assert setup.session.motion._position_speed_saved == 1.34
+    setup.session.motion._restore_position_speed()
+    assert setup.session.motion._position_speed_saved is None
+
+
+def test_cancel_before_ni_creation_drains_without_fabricating_counts(setup):
+    session = setup.session
+    assert session.ni is None and not session._capture_started
+    session.inhibit_outputs()
+    observations = [session.collect_status(8) for _ in range(10)]
+    assert observations[-1].camera_done
+    assert observations[-1].camera_frames == 0
+    assert observations[-1].position_events is None
+    assert observations[-1].frame_launches is None
+    assert observations[-1].exposure_events is None
+    setup.camera.get_frame_receipts.assert_not_called()
+    setup.backend.daq.create_encoder_sweep.assert_not_called()
+
+
+def test_cancel_during_successful_return_finishes_guarded_cleanup(setup):
+    session = drained_natural_session(setup)
+    setup.positions["X"] = 3
+    check = MagicMock(side_effect=RuntimeError("cancel requested"))
+    session.set_cancel_check(check)
+    session.finalize_position(success=True)
+    check.assert_not_called()
+    assert session._check_cancel is check
+    assert session.motion._position_speed_saved is None
+    assert session.evidence["return_final_error_um"] == 0
+    session.restore_polling()
+    assert session.restored
+
+
+def test_physical_z_limit_survives_remapping_z_to_fast_scan(setup):
+    """An operator motor limit follows Tiger Z, rather than the height role."""
+    setup.backend.stage.axes_mapping = {"z": "Z", "x": "Y", "y": "X"}
+    backend = PhysicalEncoderBackend(
+        camera=setup.camera,
+        stage=setup.backend.stage,
+        daq=setup.backend.daq,
+        instrument=setup.backend.requested_instrument.to_dict(),
+        operating_point=setup.backend.point,
+        scope_only=True,
+        controller_exclusive=True,
+    )
+    first = setup.plan.sweeps[0]
+    plan = replace(
+        setup.plan,
+        sweeps=(
+            first,
+            replace(first, sweep_id=1, fast_start_um=2500, fast_end_um=2512.6),
+        ),
+    )
+    with pytest.raises(ValueError, match="Physical Z travel"):
+        backend.preflight(plan)
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_transition_allows_finite_slow_axis_settling(setup, monkeypatch):
+    """Slow-axis servo settling gets a finite allowance beyond travel time."""
+    motion = setup.session.motion
+    waiter = MagicMock()
+    monkeypatch.setattr(motion, "_wait_position", waiter)
+    motion._move_transition("Y", 300, start=0)
+    waiter.assert_called_once_with(300, start=0, timeout=pytest.approx(13), axis="Y")
+    assert motion._transition_saved == {}

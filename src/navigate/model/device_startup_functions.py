@@ -53,6 +53,7 @@ from navigate.model.devices.device_types import (
     NIDevice,
     ASIDevice,
     SequenceDevice,
+    SharedCameraDevice,
 )
 from navigate.model.devices.daq.base import DAQBase
 
@@ -523,14 +524,26 @@ def start_device(
             _class = getattr(module, device_type + class_name_suffix)
         except (KeyError, AttributeError):
             logger.error(
-                f"There is no device class {device_type + class_name_suffix} in the file: {device_manufacturer}.py"
+                f"There is no device class {device_type + class_name_suffix} "
+                f"in the file: {device_manufacturer}.py"
             )
             return device_not_found(
                 microscope_name, device_category, device_type, device_id
             )
 
+        # Counted camera references must not enter legacy unleased factories.
+        shared_camera_lease = None
+        if issubclass(_class, SharedCameraDevice):
+            from navigate.model.devices.camera.shared_connection import (
+                SharedCameraConnectionFactory,
+            )
+
+            shared_camera_lease = SharedCameraConnectionFactory.acquire_connection(
+                _class.connection_spec(device_config), _class.connect
+            )
+            device_connection = shared_camera_lease
         # Load serial devices via the SerialDevice factory.
-        if issubclass(_class, SerialDevice):
+        elif issubclass(_class, SerialDevice):
             device_connection = SerialConnectionFactory.build_connection(
                 _class.connect,
                 (
@@ -603,7 +616,20 @@ def start_device(
                     "asi_connection": daq_connection,
                 }
 
-        device = _class(microscope_name, device_connection, configuration, device_id)
+        try:
+            device = _class(
+                microscope_name, device_connection, configuration, device_id
+            )
+        except BaseException as error:
+            if shared_camera_lease is not None:
+                try:
+                    shared_camera_lease.close()
+                except Exception as cleanup_error:
+                    raise RuntimeError(
+                        f"Camera construction failed: {error}; "
+                        f"shared connection cleanup failed: {cleanup_error}"
+                    ) from error
+            raise
         if device_category == "laser":
             from navigate.model.devices.laser.software import add_software_control
 
@@ -611,7 +637,7 @@ def start_device(
         return device
 
     elif device_category in plugin_devices:
-        # device_category in ["stage", "shutter", "filter_wheel", "remote_focus", "camera", "galvo", "zoom", "laser"]
+        # Plugin categories include motion, illumination, cameras and optics.
         if device_id == -1:
             hardware_configuration = configuration["configuration"]["microscopes"][
                 microscope_name

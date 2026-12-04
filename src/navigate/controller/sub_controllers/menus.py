@@ -301,7 +301,9 @@ class MenuController(GUIController):
                 "add_separator_3": [None, None, None, None, None],
                 "Quit": [
                     "standard",
-                    lambda *args: self.parent_controller.acquire_bar_controller.exit_program(),
+                    lambda *args: (
+                        self.parent_controller.acquire_bar_controller.exit_program()
+                    ),
                     "Control+q",
                     "<Control-q>",
                     "<Control_L-q>",
@@ -442,6 +444,13 @@ class MenuController(GUIController):
             self.view.menubar.menu_window: {
                 "Online Documentation": ["standard", self.popup_help, None, None, None],
                 "Setting": ["standard", self.popup_gui_settings, None, None, None],
+                "Continuous Slab…": [
+                    "standard",
+                    self.popup_continuous_slab,
+                    None,
+                    None,
+                    None,
+                ],
                 "add_separator_0": ["standard", None, None, None, None],
                 "Select Channel Settings": [
                     "standard",
@@ -1120,6 +1129,22 @@ class MenuController(GUIController):
             GuiSettingsPopupController(popup, self.parent_controller)
         )
 
+    def popup_continuous_slab(self) -> None:
+        """Open or raise the separate calibrated slab setup window."""
+        existing = getattr(self.parent_controller, "continuous_slab_controller", None)
+        if existing is not None:
+            existing.showup()
+            return
+        from navigate.controller.sub_controllers.continuous_slab import (
+            ContinuousSlabController,
+        )
+        from navigate.view.popups.continuous_slab_popup import ContinuousSlabPopup
+
+        popup = ContinuousSlabPopup(self.view)
+        self.parent_controller.continuous_slab_controller = ContinuousSlabController(
+            popup, self.parent_controller
+        )
+
     @log_function_call
     def toggle_stage_limits(self, *args) -> None:
         """Toggle stage limits."""
@@ -1265,37 +1290,37 @@ class MenuController(GUIController):
     @log_function_call
     def popout_camera_display(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Camera", window="right")
+        self._popout_tab(tab_name="Camera", window="right")
 
     @log_function_call
     def popout_mip_display(self) -> None:
         """Pop out MIP display."""
-        tab_index = self._popout_tab(tab_name="MIP", window="right")
+        self._popout_tab(tab_name="MIP", window="right")
 
     @log_function_call
     def popout_waveform_display(self) -> None:
         """Pop out waveform display."""
-        tab_index = self._popout_tab(tab_name="Waveforms", window="right")
+        self._popout_tab(tab_name="Waveforms", window="right")
 
     @log_function_call
     def popout_channel_settings(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Channels", window="left")
+        self._popout_tab(tab_name="Channels", window="left")
 
     @log_function_call
     def popout_camera_settings(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Camera Settings", window="left")
+        self._popout_tab(tab_name="Camera Settings", window="left")
 
     @log_function_call
     def popout_stage_settings(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Stage Control", window="left")
+        self._popout_tab(tab_name="Stage Control", window="left")
 
     @log_function_call
     def popout_multiposition_settings(self) -> None:
         """Pop out camera display."""
-        tab_index = self._popout_tab(tab_name="Multiposition", window="left")
+        self._popout_tab(tab_name="Multiposition", window="left")
 
     @log_function_call
     def popup_feature_list_setting(self) -> None:

@@ -20,7 +20,9 @@ jobs:
   test:
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.operating-system }}
-    timeout-minutes: 60
+    # The full suite can exceed 45 minutes on hosted runners. Reserve time
+    # beyond the test-step budget for dependency setup and cleanup.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -67,7 +69,7 @@ jobs:
           key: ${{ runner.os }}-bioformats-${{ hashFiles('test/model/metadata_sources/bioformats.py') }}
       - name: Test with pytest (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 45
+        timeout-minutes: 75
         shell: pwsh
         run: |
           if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ github.event.inputs.diagnostic_no_cov }}" -eq "true") {
@@ -82,7 +84,7 @@ jobs:
           }
       - name: Test with pytest (Linux)
         if: runner.os == 'Linux'
-        timeout-minutes: 45
+        timeout-minutes: 75
         shell: bash
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ github.event.inputs.diagnostic_no_cov }}" == "true" ]]; then
@@ -124,7 +126,7 @@ jobs:
       fail-fast: false
       matrix:
         operating-system: [windows-latest, ubuntu-24.04]
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       MPLBACKEND: Agg
       PYTHONPATH: src
@@ -156,11 +158,11 @@ jobs:
           key: ${{ runner.os }}-bioformats-${{ hashFiles('test/model/metadata_sources/bioformats.py') }}
       - name: Test with pytest (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 45
+        timeout-minutes: 75
         run: python -m pytest --durations=25
       - name: Test with pytest (Linux)
         if: runner.os == 'Linux'
-        timeout-minutes: 45
+        timeout-minutes: 75
         run: xvfb-run -a python -m pytest -p no:xvfb --durations=25
       - name: Dump Python processes (Windows)
         if: ${{ failure() && runner.os == 'Windows' }}
@@ -178,7 +180,7 @@ jobs:
     name: Latest dependencies (scheduled advisory)
     if: github.event_name == 'schedule'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       MPLBACKEND: Agg
       NAVIGATE_RUN_PLUGIN_INTEGRATION: "1"
@@ -200,5 +202,5 @@ jobs:
           path: .pytest_cache/d/bioformats
           key: ${{ runner.os }}-bioformats-${{ hashFiles('test/model/metadata_sources/bioformats.py') }}
       - name: Test with pytest
-        timeout-minutes: 45
+        timeout-minutes: 75
         run: python -m pytest --durations=25

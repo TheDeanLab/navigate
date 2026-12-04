@@ -150,8 +150,6 @@ class SerialDevice:
             The serial connection object if successful, otherwise None.
         """
         if port:
-            from serial import Serial
-
             self.serial = serial.Serial()
             self.serial.port = port
             self.serial.baudrate = baudrate
@@ -175,6 +173,14 @@ class IntegratedDevice:
     """IntegratedDevice - Parent integrated device class."""
 
 
+class SharedCameraDevice:
+    """Camera with counted transport references and exclusive capture ownership.
+
+    Implement ``connection_spec(hardware)`` and ``connect(*spec.args)``. Startup
+    shares compatible references; adapters release their lease on close.
+    """
+
+
 class NIDevice:
     """NIDevice - Parent National Instruments device class."""
 
@@ -184,7 +190,7 @@ class ASIDevice:
 
 
 class SequenceDevice:
-    """SequenceDevice - The device loaded according to its sequence id, not serial number.
+    """Device loaded by sequence index rather than serial number.
     Always need to check if the serial number is match.
     """
 

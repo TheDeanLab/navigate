@@ -36,8 +36,8 @@ import datetime
 from typing import Optional, Dict, Any
 
 # Third Party Imports
-import numpy as np
 import tkinter as tk
+from tkinter import messagebox
 
 import navigate
 
@@ -47,6 +47,8 @@ from navigate.controller.sub_controllers.channels_settings import (
     ChannelSettingController,
 )
 from navigate.controller.sub_controllers.tiling import TilingWizardController
+from navigate.tools.stack_geometry import StackAxis, StackGeometry, StackReference
+from navigate.tools.stack_progress import StackProgressSnapshot
 from navigate.view.main_window_content.channels_tab import ChannelsTab
 from navigate.view.popups.tiling_wizard_popup import TilingWizardPopup
 
@@ -57,6 +59,8 @@ logger = logging.getLogger(p)
 
 class ChannelsTabController(GUIController):
     """Controller for the channels tab in the main window."""
+
+    _stack_progress_token: "tuple[int, str] | None"
 
     def __init__(
         self,
@@ -79,6 +83,8 @@ class ChannelsTabController(GUIController):
 
         #: str: The current acquisition mode.
         self.mode = "stop"
+        #: str: Validation failure for the current relative stack preview.
+        self._relative_stack_error = ""
 
         #: bool: Whether the controller is in the initialization phase.
         self.in_initialization = True
@@ -106,6 +112,7 @@ class ChannelsTabController(GUIController):
         self.stack_acq_vals["start_position"].trace_add("write", self.update_z_steps)
         self.stack_acq_vals["end_position"].trace_add("write", self.update_z_steps)
         self.stack_acq_vals["start_focus"].trace_add("write", self.update_z_steps)
+        self.stack_acq_vals["end_focus"].trace_add("write", self.update_z_steps)
         self.stack_acq_vals["z_device"].trace_add(
             "write", self.update_additional_stacking_axes
         )
@@ -116,6 +123,10 @@ class ChannelsTabController(GUIController):
             command=self.update_start_position
         )
         self.stack_acq_buttons["set_end"].configure(command=self.update_end_position)
+        frame = self.view.stack_acq_frame
+        frame.position_mode.trace_add("write", self.change_stack_position_mode)
+        frame.relative_range.trace_add("write", self.update_z_steps)
+        frame.relative_focus_ramp.trace_add("write", self.update_z_steps)
 
         # stack acquisition_variables
         #: float: The z origin of the stack.
@@ -123,6 +134,14 @@ class ChannelsTabController(GUIController):
 
         #: float: The focus origin of the stack.
         self.focus_origin = 0
+
+        #: tuple or None: Coordinate context owning the capture-button assignments.
+        self._stack_endpoint_context: tuple[str, str, str, bool] | None = None
+        #: tuple: Capture buttons associated with the displayed start/end fields.
+        self._stack_endpoint_order: tuple[str, str] = ("start", "end")
+        #: Capture generation and frame count accepted by the progress schematic.
+        self._stack_progress_token = None
+        self._stack_progress_completed = 0
 
         #: float: The filter wheel delay.
         self.filter_wheel_delay = None
@@ -192,6 +211,8 @@ class ChannelsTabController(GUIController):
         for setting up the initial configuration and state of the channels tab in the
         main window.
         """
+        self.clear_stack_progress()
+        self._stack_endpoint_context = None
         config = self.parent_controller.configuration_controller
         self.channel_setting_controller.rebuild_view()
         self.stack_acq_widgets["cycling"].widget["values"] = ["Per Z", "Per Stack"]
@@ -236,6 +257,8 @@ class ChannelsTabController(GUIController):
         and updates the GUI accordingly.
 
         """
+        self.clear_stack_progress()
+        self._stack_endpoint_context = None
         self.in_initialization = True
         self.microscope_state_dict = self.parent_controller.configuration["experiment"][
             "MicroscopeState"
@@ -245,6 +268,21 @@ class ChannelsTabController(GUIController):
                 "step_size"
             ]
         self.set_info(self.stack_acq_vals, self.microscope_state_dict)
+        frame = self.view.stack_acq_frame
+        frame.position_mode.set(
+            self.microscope_state_dict.get("stack_position_mode", "absolute").title()
+        )
+        frame.relative_range.set(
+            self.microscope_state_dict.get("relative_stack_range", 500)
+        )
+        frame.relative_focus_ramp.set(
+            self.microscope_state_dict.get("relative_focus_ramp", False)
+        )
+        if self._relative_stack_mode():
+            for endpoint in ("start", "end"):
+                self.stack_acq_vals[f"{endpoint}_focus"].set(
+                    self.microscope_state_dict.get(f"relative_{endpoint}_focus", 0)
+                )
         self.set_info(self.timepoint_vals, self.microscope_state_dict)
 
         # set advanced stack acquistion settings
@@ -313,6 +351,8 @@ class ChannelsTabController(GUIController):
         ][primary_f_axis]
         self.update_stack_position_limits()
         self.update_z_steps()
+
+        self._configure_stack_position_mode()
 
         self.show_verbose_info("Channels tab has been set new values")
 
@@ -495,6 +535,8 @@ class ChannelsTabController(GUIController):
         # stack acquisition settings are disabled in "live" and "single" mode.
         image_mode = self.microscope_state_dict["image_mode"]
         self.mode = mode
+        if mode != "z-stack":
+            self.clear_stack_progress()
         self.channel_setting_controller.set_mode(mode)
 
         # state_readonly = "readonly" if mode == "stop" else "disabled"
@@ -544,6 +586,232 @@ class ChannelsTabController(GUIController):
             self.enable_multiposition_btn()
 
         self.show_verbose_info("acquisition mode has been changed to", mode)
+        self._configure_stack_position_mode()
+        if mode == "stop":
+            self.refresh_stack_reference_preview()
+
+    def _relative_stack_mode(self) -> bool:
+        """Return whether this experiment uses a live relative reference."""
+        return (
+            self.microscope_state_dict.get("stack_position_mode", "absolute")
+            == "relative"
+        )
+
+    def _configure_stack_position_mode(self) -> None:
+        frame = self.view.stack_acq_frame
+        editable = self.mode == "stop" and self.microscope_state_dict.get(
+            "image_mode"
+        ) not in ("live", "single")
+        frame.configure_position_mode(
+            self._relative_stack_mode(), bool(frame.relative_focus_ramp.get()), editable
+        )
+        stage = getattr(self.parent_controller, "stage_controller", None)
+        if stage is not None and getattr(stage, "view", None) is not None:
+            for button in (
+                stage.view.stack_shortcuts.set_start_button,
+                stage.view.stack_shortcuts.set_end_button,
+            ):
+                button.configure(
+                    state="disabled" if self._relative_stack_mode() else "normal"
+                )
+
+    def change_stack_position_mode(self, *_: tuple[str]) -> None:
+        """Switch modes without moving hardware or losing fixed endpoint settings."""
+        if self.in_initialization or self.mode != "stop":
+            return
+        frame = self.view.stack_acq_frame
+        new_mode = frame.position_mode.get().lower()
+        old_mode = self.microscope_state_dict.get("stack_position_mode", "absolute")
+        if new_mode == old_mode or new_mode not in ("absolute", "relative"):
+            return
+        state = self.microscope_state_dict
+        if old_mode == "absolute":
+            state["absolute_stack_settings"] = {
+                key: state[key]
+                for key in (
+                    "start_position",
+                    "end_position",
+                    "start_focus",
+                    "end_focus",
+                    "step_size",
+                    "stack_z_origin",
+                    "stack_focus_origin",
+                )
+            }
+            state["absolute_stack_context"] = (
+                self.parent_controller.configuration_controller.microscope_name,
+                self._get_stack_axis("z_device", "z"),
+                self._get_stack_axis("f_device", "f"),
+            )
+        state["stack_position_mode"] = new_mode
+        self._stack_endpoint_context = None
+        self.in_initialization = True
+        try:
+            if new_mode == "absolute":
+                saved = state.get("absolute_stack_settings", {})
+                self.z_origin = saved.get("stack_z_origin", self.z_origin)
+                self.focus_origin = saved.get("stack_focus_origin", self.focus_origin)
+                context = (
+                    self.parent_controller.configuration_controller.microscope_name,
+                    self._get_stack_axis("z_device", "z"),
+                    self._get_stack_axis("f_device", "f"),
+                )
+                if tuple(state.get("absolute_stack_context", context)) != context:
+                    positions = self.parent_controller.configuration["experiment"][
+                        "StageParameters"
+                    ]
+                    self.z_origin, self.focus_origin = (
+                        positions[context[1]],
+                        positions[context[2]],
+                    )
+                for key in (
+                    "start_position",
+                    "end_position",
+                    "start_focus",
+                    "end_focus",
+                    "step_size",
+                ):
+                    if key in saved:
+                        self.stack_acq_vals[key].set(
+                            abs(saved[key]) if key == "step_size" else saved[key]
+                        )
+            else:
+                for endpoint in ("start", "end"):
+                    self.stack_acq_vals[f"{endpoint}_focus"].set(
+                        state.get(f"relative_{endpoint}_focus", 0)
+                    )
+        finally:
+            self.in_initialization = False
+        self._configure_stack_position_mode()
+        self.update_stack_position_limits()
+        self.update_z_steps()
+
+    def refresh_stack_reference_preview(self) -> None:
+        """Follow confirmed GUI readbacks while idle; acquisition owns its reference."""
+        if (
+            not self.in_initialization
+            and self.mode == "stop"
+            and self._relative_stack_mode()
+        ):
+            self.update_z_steps()
+
+    def _update_relative_stack(self) -> None:
+        if self.mode != "stop":
+            return
+        frame = self.view.stack_acq_frame
+        state = self.microscope_state_dict
+        self._relative_stack_error = ""
+        try:
+            z_axis = self._get_stack_axis("z_device", "z")
+            f_axis = self._get_stack_axis("f_device", "f")
+            positions = self.parent_controller.configuration["experiment"][
+                "StageParameters"
+            ]
+            reference = StackReference(
+                float(positions[z_axis]), float(positions[f_axis])
+            )
+            ramp = bool(frame.relative_focus_ramp.get())
+            step = float(self.stack_acq_vals["step_size"].get())
+            if step < float(self.stack_acq_widgets["step_size"].widget.cget("from")):
+                raise ValueError("Step size is below the configured minimum")
+            geometry = StackGeometry.relative(
+                float(frame.relative_range.get()),
+                step,
+                flipped=self.parent_controller.configuration_controller.stage_flip_flags[
+                    z_axis
+                ],
+                start_focus=(
+                    float(self.stack_acq_vals["start_focus"].get()) if ramp else 0
+                ),
+                end_focus=float(self.stack_acq_vals["end_focus"].get()) if ramp else 0,
+            )
+        except (tk.TclError, ValueError, TypeError, KeyError, OverflowError) as error:
+            self._relative_stack_error = f"Invalid relative stack settings: {error}"
+            self.stack_acq_vals["number_z_steps"].set(0)
+            state["number_z_steps"] = 0
+            return
+        self.z_origin, self.focus_origin = reference.z, reference.focus
+        state.update(geometry.legacy_fields(reference))
+        state["relative_stack_range"] = float(frame.relative_range.get())
+        state["relative_focus_ramp"] = ramp
+        if ramp:
+            state["relative_start_focus"] = geometry.focus.start
+            state["relative_end_focus"] = geometry.focus.end
+        self.in_initialization = True
+        try:
+            self.stack_acq_vals["start_position"].set(geometry.z.start)
+            self.stack_acq_vals["end_position"].set(geometry.z.end)
+            self.stack_acq_vals["number_z_steps"].set(geometry.z.count)
+            multi = bool(state["is_multiposition"])
+            self.stack_acq_vals["bottom"].set(
+                -state["relative_stack_range"] / 2 if multi else state["abs_z_start"]
+            )
+            self.stack_acq_vals["top"].set(
+                state["relative_stack_range"] / 2 if multi else state["abs_z_end"]
+            )
+        finally:
+            self.in_initialization = False
+        self._configure_stack_position_mode()
+        frame.draw_relative_stack(
+            state["relative_stack_range"],
+            reference.z,
+            geometry.position(reference, geometry.z.count - 1)[0],
+            multiposition=multi,
+        )
+        self.update_timepoint_setting()
+
+    def set_stack_reference(self, reference: dict[str, Any]) -> None:
+        """Display the model's frozen reference after successful acquisition preflight."""
+        if (
+            self.mode == "stop"
+            or self._stack_progress_completed > 0
+            or not self._relative_stack_mode()
+            or reference["microscope_name"]
+            != self.parent_controller.configuration_controller.microscope_name
+        ):
+            return
+        state = self.microscope_state_dict
+        geometry = StackGeometry.from_legacy_state(state)
+        origin = StackReference(reference["z"], reference["focus"])
+        if not reference["multiposition"]:
+            self.stack_acq_vals["bottom"].set(state["abs_z_start"])
+            self.stack_acq_vals["top"].set(state["abs_z_end"])
+        self.view.stack_acq_frame.draw_relative_stack(
+            state["relative_stack_range"],
+            origin.z,
+            geometry.position(origin, geometry.z.count - 1)[0],
+            multiposition=reference["multiposition"],
+            frozen=True,
+        )
+
+    def clear_stack_progress(self) -> None:
+        """Discard the capture token on stop, failure, reload or scope change."""
+        self._stack_progress_token = None
+        self._stack_progress_completed = 0
+        self.view.stack_acq_frame.clear_stack_progress()
+
+    def begin_stack_progress(self, token: tuple[int, str]) -> None:
+        """Accept only snapshots belonging to the prepared standard Z acquisition."""
+        self.clear_stack_progress()
+        if self.microscope_state_dict.get("image_mode") == "z-stack":
+            self._stack_progress_token = token
+
+    def update_stack_progress(self, snapshot: StackProgressSnapshot) -> None:
+        """Animate a received plane without editing settings or querying hardware."""
+        if (
+            not isinstance(snapshot, StackProgressSnapshot)
+            or self.mode != "z-stack"
+            or snapshot.capture_token != self._stack_progress_token
+            or snapshot.capture_token[1]
+            != self.parent_controller.configuration_controller.microscope_name
+            or snapshot.completed <= self._stack_progress_completed
+            or snapshot.relative != self._relative_stack_mode()
+            or snapshot.z_axis != self._get_stack_axis("z_device", "z")
+            or snapshot.f_axis != self._get_stack_axis("f_device", "f")
+        ):
+            return
+        self.view.stack_acq_frame.draw_stack_progress(snapshot)
+        self._stack_progress_completed = snapshot.completed
 
     def update_z_steps(self, *_: tuple[str]) -> None:
         """Recalculates the number of slices that will be acquired in a z-stack.
@@ -560,6 +828,10 @@ class ChannelsTabController(GUIController):
 
         # won't do any calculation when initialization
         if self.in_initialization:
+            return
+
+        if self._relative_stack_mode():
+            self._update_relative_stack()
             return
 
         # Calculate the number of slices and set GUI
@@ -589,37 +861,39 @@ class ChannelsTabController(GUIController):
             logger.error("Error caught: updating z_steps")
             return
 
-        number_z_steps = int(
-            np.ceil(np.abs((end_position - start_position) / step_size))
-        )
-        self.stack_acq_vals["number_z_steps"].set(number_z_steps)
-
         # get the primary z-stack and focus axis
         primary_z_stage = self.stack_acq_vals["z_device"].get()
         primary_z_axis = primary_z_stage.split(" - ")[1]
 
         # Shift the start/stop positions by the relative position
         flip_flags = self.parent_controller.configuration_controller.stage_flip_flags
+        geometry = StackAxis.from_bounds(
+            start_position, end_position, step_size, flipped=flip_flags[primary_z_axis]
+        )
+        self.stack_acq_vals["number_z_steps"].set(geometry.count)
         if flip_flags[primary_z_axis]:
-            self.microscope_state_dict["abs_z_start"] = self.z_origin + end_position
-            self.microscope_state_dict["abs_z_end"] = self.z_origin + start_position
+            self.microscope_state_dict["abs_z_start"] = self.z_origin + geometry.end
+            self.microscope_state_dict["abs_z_end"] = self.z_origin + geometry.start
             # self.stack_acq_vals["abs_z_start"].set(self.z_origin + end_position)
             # self.stack_acq_vals["abs_z_end"].set(self.z_origin + start_position)
         else:
-            self.microscope_state_dict["abs_z_start"] = self.z_origin + start_position
-            self.microscope_state_dict["abs_z_end"] = self.z_origin + end_position
+            self.microscope_state_dict["abs_z_start"] = self.z_origin + geometry.start
+            self.microscope_state_dict["abs_z_end"] = self.z_origin + geometry.end
             # self.stack_acq_vals["abs_z_start"].set(self.z_origin + start_position)
             # self.stack_acq_vals["abs_z_end"].set(self.z_origin + end_position)
 
         # update experiment MicroscopeState dict
-        self.microscope_state_dict["start_position"] = start_position
-        self.microscope_state_dict["end_position"] = end_position
-        self.microscope_state_dict["step_size"] = step_size * (
-            -1 if flip_flags[primary_z_axis] else 1
-        )
-        self.microscope_state_dict["number_z_steps"] = number_z_steps
+        self.microscope_state_dict["start_position"] = geometry.start
+        self.microscope_state_dict["end_position"] = geometry.end
+        self.microscope_state_dict["step_size"] = geometry.step
+        self.microscope_state_dict["number_z_steps"] = geometry.count
         self.stack_acq_vals["bottom"].set(self.microscope_state_dict["abs_z_start"])
         self.stack_acq_vals["top"].set(self.microscope_state_dict["abs_z_end"])
+        self.view.stack_acq_frame.draw_absolute_stack(
+            self.microscope_state_dict["abs_z_start"],
+            self.microscope_state_dict["abs_z_end"],
+            primary_z_axis,
+        )
 
         try:
             self.microscope_state_dict["start_focus"] = self.stack_acq_vals[
@@ -650,79 +924,95 @@ class ChannelsTabController(GUIController):
         _ : tuple[str]
             Values is a tuple of strings. e.g., ('PY_VAR0', '', 'write')
         """
-        # get the primary z-stack and focus axis
-        primary_z_stage = self.stack_acq_vals["z_device"].get()
-        primary_z_axis = primary_z_stage.split(" - ")[1]
-        primary_f_stage = self.stack_acq_vals["f_device"].get()
-        primary_f_axis = primary_f_stage.split(" - ")[1]
-        # We have a new origin
-        self.z_origin = self.parent_controller.configuration["experiment"][
-            "StageParameters"
-        ][primary_z_axis]
-        self.focus_origin = self.parent_controller.configuration["experiment"][
-            "StageParameters"
-        ][primary_f_axis]
-        self.update_stack_position_limits()
-
-        flip_flags = self.parent_controller.configuration_controller.stage_flip_flags
-        if flip_flags[primary_z_axis]:
-            self.stack_acq_vals["end_position"].set(0)
-            self.stack_acq_vals["end_focus"].set(0)
-        else:
-            self.stack_acq_vals["start_position"].set(0)
-            self.stack_acq_vals["start_focus"].set(0)
-
-        # Propagate parameter changes to the GUI
-        self.update_z_steps()
+        self._capture_stack_endpoint("start")
 
     def update_end_position(self, *_: tuple[str]) -> None:
-        """Get new z ending position from current stage parameters
+        """Capture the end Z/focus pair without changing the other endpoint.
 
         Parameters
         ----------
         _ : tuple[str]
-            Values is a tuple of strings. e.g., ('PY_VAR0', '', 'write')
-
+            Unused Tk callback arguments.
         """
-        # get the primary z-stack and focus axis
-        primary_z_stage = self.stack_acq_vals["z_device"].get()
-        primary_z_axis = primary_z_stage.split(" - ")[1]
-        primary_f_stage = self.stack_acq_vals["f_device"].get()
-        primary_f_axis = primary_f_stage.split(" - ")[1]
-        # Grab current values
-        z_end = self.parent_controller.configuration["experiment"]["StageParameters"][
-            primary_z_axis
-        ]
-        focus_end = self.parent_controller.configuration["experiment"][
+        self._capture_stack_endpoint("end")
+
+    def _capture_stack_endpoint(self, endpoint: str) -> None:
+        """Replace one physical endpoint and publish the legacy midpoint offsets.
+
+        The fields are sorted for acquisition, but button assignments follow the
+        captured endpoints even when their order crosses. Read coordinates from
+        the fields on every capture so manual edits remain authoritative. Button
+        assignments are reset when loading an experiment or changing devices.
+        The first capture in a new context anchors the other endpoint's offset
+        at the current position, rather than at the experiment's load position.
+        Incomplete input leaves the stack and capture context unchanged.
+
+        Parameters
+        ----------
+        endpoint : str
+            Capture button, either ``"start"`` or ``"end"``.
+        """
+        if self._relative_stack_mode():
+            return
+        z_device = self.stack_acq_vals["z_device"].get()
+        f_device = self.stack_acq_vals["f_device"].get()
+        z_axis = z_device.split(" - ")[1]
+        f_axis = f_device.split(" - ")[1]
+        config = self.parent_controller.configuration_controller
+        flipped = config.stage_flip_flags[z_axis]
+        context = (config.microscope_name, z_device, f_device, flipped)
+        order = self._stack_endpoint_order
+        fresh_context = context != self._stack_endpoint_context
+        if fresh_context:
+            order = ("end", "start") if flipped else ("start", "end")
+
+        positions = self.parent_controller.configuration["experiment"][
             "StageParameters"
-        ][primary_f_axis]
+        ]
+        captured = (float(positions[z_axis]), float(positions[f_axis]))
+        # Preserve the legacy first-Start anchoring and apply it symmetrically
+        # to first-End. Later captures preserve the other physical endpoint.
+        z_reference, f_reference = (
+            captured if fresh_context else (self.z_origin, self.focus_origin)
+        )
+        pairs: list[tuple[float, float, str]] = []
+        for field, button in zip(("start", "end"), order):
+            if button == endpoint:
+                z, f = captured
+            else:
+                try:
+                    z = z_reference + float(
+                        self.stack_acq_vals[f"{field}_position"].get()
+                    )
+                    f = f_reference + float(self.stack_acq_vals[f"{field}_focus"].get())
+                except (tk.TclError, ValueError):
+                    messagebox.showwarning(
+                        title="Incomplete stack endpoint",
+                        message=(
+                            f"Enter valid position and focus values for the {field.title()} "
+                            f"endpoint before setting {endpoint.title()} Pos/Foc."
+                        ),
+                        parent=self.view,
+                    )
+                    return
+            pairs.append((z, f, button))
+        pairs.sort(key=lambda pair: pair[0], reverse=flipped)
 
-        z_start = self.z_origin
-        focus_start = self.focus_origin
-
-        if z_end < z_start:
-            # Sort so we are always going low to high
-            z_start, z_end = z_end, z_start
-            focus_start, focus_end = focus_end, focus_start
-
-        # set origin to be in the middle of start and end
-        self.z_origin = (z_start + z_end) / 2
-        self.focus_origin = (focus_start + focus_end) / 2
-        self.update_stack_position_limits()
-
-        # Propagate parameter changes to the GUI
-        flip_flags = self.parent_controller.configuration_controller.stage_flip_flags
-        start_pos = z_start - self.z_origin
-        end_pos = z_end - self.z_origin
-        start_focus = focus_start - self.focus_origin
-        end_focus = focus_end - self.focus_origin
-        if flip_flags[primary_z_axis]:
-            start_pos, end_pos = end_pos, start_pos
-            start_focus, end_focus = end_focus, start_focus
-        self.stack_acq_vals["start_position"].set(start_pos)
-        self.stack_acq_vals["start_focus"].set(start_focus)
-        self.stack_acq_vals["end_position"].set(end_pos)
-        self.stack_acq_vals["end_focus"].set(end_focus)
+        # Suppress our variable traces until all four offsets and both origins
+        # agree. No model updates or hardware commands are made mid-capture.
+        initializing = self.in_initialization
+        self.in_initialization = True
+        try:
+            self.z_origin = (pairs[0][0] + pairs[1][0]) / 2
+            self.focus_origin = (pairs[0][1] + pairs[1][1]) / 2
+            self.update_stack_position_limits()
+            for field, (z, f, _) in zip(("start", "end"), pairs):
+                self.stack_acq_vals[f"{field}_position"].set(z - self.z_origin)
+                self.stack_acq_vals[f"{field}_focus"].set(f - self.focus_origin)
+            self._stack_endpoint_order = (pairs[0][2], pairs[1][2])
+            self._stack_endpoint_context = context
+        finally:
+            self.in_initialization = initializing
         self.update_z_steps()
 
     def update_cycling_setting(self, *_: tuple[str]) -> None:
@@ -917,6 +1207,7 @@ class ChannelsTabController(GUIController):
         self.microscope_state_dict["is_multiposition"] = self.is_multiposition
         self.update_timepoint_setting()
         self.show_verbose_info("Multi-position:", self.is_multiposition)
+        self.refresh_stack_reference_preview()
 
     def disable_multiposition_btn(self) -> None:
         """Disable multi-position button"""
@@ -1038,6 +1329,15 @@ class ChannelsTabController(GUIController):
         warning = self.channel_setting_controller.verify_experiment_values()
         if warning:
             return warning
+        if self._relative_stack_mode():
+            if self.microscope_state_dict["image_mode"] not in (
+                "z-stack",
+                "live",
+                "single",
+            ):
+                return "Relative mode is available for Z-stack acquisition. Select Absolute for a custom acquisition."
+            if getattr(self, "_relative_stack_error", ""):
+                return self._relative_stack_error
         if self.microscope_state_dict["image_mode"] not in ["live", "single"]:
             if (
                 self.microscope_state_dict["number_z_steps"]
@@ -1061,7 +1361,9 @@ class ChannelsTabController(GUIController):
     def _verify_stack_position_limits(self) -> str:
         """Return warning text if stack positions exceed relative stage limits."""
 
-        if not self._stage_limits_enabled():
+        # Relative coordinates are validated against a fresh model read and all
+        # position-table references before any camera is prepared.
+        if self._relative_stack_mode() or not self._stage_limits_enabled():
             return ""
 
         stack_positions = [
@@ -1141,6 +1443,12 @@ class ChannelsTabController(GUIController):
             ] = channel_label
 
     def update_additional_stacking_axes(self, *args, **kwargs):
+        context = self._stack_endpoint_context
+        if context is not None and context[1:3] != (
+            self.stack_acq_vals["z_device"].get(),
+            self.stack_acq_vals["f_device"].get(),
+        ):
+            self._stack_endpoint_context = None
         if self.stack_acq_vals["z_device"].get():
             z_axis = self.stack_acq_vals["z_device"].get().split(" - ")[1]
         else:
@@ -1168,6 +1476,7 @@ class ChannelsTabController(GUIController):
                 variable_dict[f"stack_{f_axis}"].set(False)
                 self.view.stack_acq_frame.update_setting_widgets(f_axis)()
         self.update_stack_position_limits()
+        self.refresh_stack_reference_preview()
 
     @property
     def custom_events(self) -> dict[str, callable]:
@@ -1177,6 +1486,7 @@ class ChannelsTabController(GUIController):
             "channel_defocus": self.set_channel_defocus,
             "defocus_reference": self.set_defocus_reference,
             "laser_power": self.set_laser_power_metadata,
+            "stack_reference": self.set_stack_reference,
         }
 
     def set_laser_power_metadata(self, record: dict) -> None:

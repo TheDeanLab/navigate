@@ -37,7 +37,7 @@ import logging
 import shutil
 import time
 import json
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from datetime import datetime
 from urllib.parse import quote
 
@@ -50,6 +50,10 @@ import navigate
 from navigate.model import data_sources
 from navigate.model.concurrency.concurrency_tools import SharedNDArray
 
+if TYPE_CHECKING:
+    from navigate.model.frame_pipeline import FrameStream
+    from navigate.model.features.indexed_frame_writer import IndexedFrameWriter
+
 # Logger Setup
 p = __name__.split(".")[1]
 logger = logging.getLogger(p)
@@ -57,6 +61,39 @@ logger = logging.getLogger(p)
 
 class ImageWriter:
     """Class for saving acquired data to disk."""
+
+    @staticmethod
+    def create_indexed_writer(
+        path: str,
+        stream: "FrameStream",
+        bounds: tuple[int, int, int, int],
+        image_shape: tuple[int, int],
+        dtype: str,
+    ) -> "IndexedFrameWriter":
+        """Create opt-in raw Zarr storage for explicitly identified owned frames.
+
+        Parameters
+        ----------
+        path : str
+            New local directory for one stream attempt; existing paths fail.
+        stream : FrameStream
+            Acquisition, sweep, attempt, and camera identity.
+        bounds : tuple of int
+            Destination bounds in position, channel, timepoint, z order.
+        image_shape : tuple of int
+            Confirmed camera image shape in row, column order.
+        dtype : str
+            Confirmed native pixel dtype.
+
+        Returns
+        -------
+        IndexedFrameWriter
+            Owned-frame sink with explicit destinations and a checkpoint ledger
+            contract. This raw format does not claim OME-Zarr/BDV compatibility.
+        """
+        from navigate.model.features.indexed_frame_writer import IndexedFrameWriter
+
+        return IndexedFrameWriter(path, stream, bounds, image_shape, dtype)
 
     def __init__(
         self,

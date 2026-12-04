@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "calibration_id": "SYNTHETIC-DEMO-NOT-INSTRUMENT-CALIBRATION",
+  "axes": [
+    {"name": "travel", "direction": [1, 0, 0], "limits_um": [-1000, 1000]},
+    {"name": "across", "direction": [0, 1, 0], "limits_um": [-1000, 1000]},
+    {"name": "vertical", "direction": [0, 0, 1], "limits_um": [-1000, 1000]}
+  ],
+  "roles": {"fast": "travel", "slow": "across", "height": "vertical"},
+  "views": [
+    {
+      "view_id": "demo",
+      "column_vector_um": [0, 1, 0],
+      "row_vector_um": [0, 0, 1],
+      "shape": [64, 64]
+    }
+  ],
+  "encoder_step_um": 0.1
+}

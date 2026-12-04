@@ -173,3 +173,69 @@ def test_legacy_camera_keeps_requested_timing_without_probe(microscope):
     m.prepare_acquisition()
     assert not m.camera.confirmed
     assert m.exposure_times["channel_1"] == 0.002
+
+
+def test_idle_only_camera_sets_common_exposure_before_start_and_waveform(microscope):
+    m = microscope
+    m.camera.requires_idle_exposure = True
+    m.configuration["experiment"]["MicroscopeState"]["channels"]["channel_2"][
+        "camera_exposure_time"
+    ] = 1.0
+    calls = []
+    original = m.camera.set_exposure_time
+
+    def write(value):
+        calls.append(("exposure", m.camera.is_acquiring))
+        return original(value)
+
+    m.camera.set_exposure_time = write
+    start = m.camera.initialize_image_series
+
+    def initialize(*args):
+        calls.append(("start", m.camera.camera_exposure_time))
+        start(*args)
+
+    m.camera.initialize_image_series = initialize
+    m.prepare_acquisition()
+    assert calls[0] == ("exposure", False)
+    assert calls[1][0] == "start"
+    assert calls[1][1] == pytest.approx(0.0010184727272727272)
+    assert m.camera.is_acquiring
+
+
+def test_idle_only_camera_rejects_different_channel_exposures_before_start(microscope):
+    m = microscope
+    m.camera.requires_idle_exposure = True
+    with pytest.raises(ValueError, match="same exposure"):
+        m.prepare_acquisition()
+    assert not m.camera.is_acquiring
+    assert not m.camera.writes
+    m.shutter.open_shutter.assert_not_called()
+
+
+def test_idle_only_camera_requires_timing_confirmation_support(microscope):
+    m = microscope
+    m.camera.requires_idle_exposure = True
+    m.camera.requires_exposure_confirmation = False
+    with pytest.raises(RuntimeError, match="idle-confirmed"):
+        m.prepare_acquisition()
+    assert not m.camera.is_acquiring
+
+
+@pytest.mark.parametrize("failure", [False, RuntimeError("failed exposure")])
+def test_idle_exposure_failure_does_not_start_capture_or_open_shutter(
+    microscope, failure
+):
+    m = microscope
+    m.camera.requires_idle_exposure = True
+    m.configuration["experiment"]["MicroscopeState"]["channels"]["channel_2"][
+        "camera_exposure_time"
+    ] = 1.0
+    m.camera.set_exposure_time = Mock(
+        return_value=failure if failure is False else None,
+        side_effect=failure if isinstance(failure, Exception) else None,
+    )
+    with pytest.raises(RuntimeError):
+        m.prepare_acquisition()
+    assert not m.camera.is_acquiring
+    m.shutter.open_shutter.assert_not_called()

@@ -1,0 +1,209 @@
+# Explicit commissioning example. Replace identities and verify wiring for your instrument.
+schema_version: 1
+profile_id: quest-tiger-ni-scope-v2
+illumination_mode: scope_only
+stage:
+  adapter: asi
+  axes:
+    fast: z
+    slow: y
+    height: z2
+  encoder_output: ENC_INT_2
+  encoder_counts_per_mm: 100000
+camera:
+  adapter: hamamatsu
+  serial_number: '000473'
+  transport: dcam
+  shape:
+  - 2304
+  - 4096
+  dtype: uint16
+  trigger_polarity: positive
+  exposure_output:
+    version: 1
+    connectors:
+      '1':
+        kind: any_row_exposure
+        polarity: positive
+  adapter_settings:
+    sensor_mode: 1
+    bits_per_channel: 16
+    image_pixel_type: 2
+daq:
+  devices:
+    waveform:
+      name: PXI1Slot4
+      product_type: PXIe-6738
+      serial_number: 45541015
+    counter:
+      name: PXI1Slot3
+      product_type: PXIe-6612
+      serial_number: 45258693
+    sync:
+      name: PXI1Slot2
+      product_type: PXIe-6363
+      serial_number: 44261768
+  program:
+    schema_version: 1
+    input_filter_ns: 5120
+    ao_channels:
+    - channel: waveform/ao0
+      samples:
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      - 0.0
+      safe_voltage: 0.0
+      min_voltage: -10.0
+      max_voltage: 10.0
+    pulses:
+    - line: waveform/port0/line0
+      role: camera
+      start_sample: 1
+      stop_sample: 11
+    - line: waveform/port0/line1
+      role: illumination
+      start_sample: 20
+      stop_sample: 70
+    encoder_terminal: /waveform/PFI0
+    inhibit_line: waveform/port1/line7
+    inhibit_level: true
+    counters:
+    - role: position
+      counter: counter/ctr0
+      terminal: /counter/PFI39
+    - role: frame_launch
+      counter: counter/ctr1
+      terminal: /counter/PFI35
+    - role: camera_exposure
+      counter: counter/ctr2
+      terminal: /counter/PFI31
+    sample_rate_hz: 100000.0
+    expected_frames: 2
+    minimum_trigger_interval_ns: 100000000
+    rearm_margin_ns: 1000000
+    camera_min_interval_ns: 100000000
+motion:
+  acceleration_ms: 22
+  extra_margin_um: 50
+  return_speed_um_s: 100
+  row_speed_um_s: 100
+  height_speed_um_s: 99
+  max_height_span_um: 2000
+  max_frames: 600
+  max_native_rows: 8
+  axis_max_span_um:
+    Z: 2000
+timing:
+  operating_points:
+  - spacing_um: 1.4
+    nominal_interval_ms: 100
+    speed_um_s: 13.75
+    exposure_ms: 10
+native:
+  sync_input: sync/port0/line0
+  export_terminal: sync/PXI_Trig0
+  sample_clock: counter/PXI_Trig0
+  latched_counters:
+  - counter/ctr3
+  - counter/ctr4
+  - counter/ctr5
+  - counter/ctr6
+  timestamp_terminal: counter/100kHzTimebase
+  timestamp_hz: 100000

@@ -591,7 +591,10 @@ class ASISlabMotion(SlabMotionSession):
         self._wait_position(
             target,
             start=start,
-            timeout=abs(target - start) / (actual * 1000) + 5,
+            # A finely tuned slow axis can spend several seconds settling
+            # after reaching its target. Keep checking Cancel, busy, position
+            # and excursion bounds throughout this finite settling allowance.
+            timeout=abs(target - start) / (actual * 1000) + 10,
             axis=axis,
         )
         self._stage_stopped = True
@@ -713,20 +716,24 @@ class ASISlabMotion(SlabMotionSession):
         if resolution is None or not math.isfinite(resolution) or resolution <= 0:
             raise RuntimeError("Native slow-axis encoder resolution is unavailable")
         requested_slow = program.slow_positions_mm
-        # SCANV endpoints are stored on the slow-axis encoder grid. Round the
-        # two endpoint commands explicitly, then interpolate the uniform row
-        # series the firmware receives. Preserve planned coordinates separately.
-        first, last = (
-            round(value * resolution) / resolution
-            for value in (requested_slow[0], requested_slow[-1])
+        # Tiger stores an integer encoder increment between rows. Rounding
+        # only the endpoints leaves fractional increments for >2 rows, and
+        # SCANV then reports a different final endpoint. Quantize the origin
+        # and increment explicitly; preserve the requested geometry separately.
+        first_count = round(requested_slow[0] * resolution)
+        step_count = round(
+            (requested_slow[-1] - requested_slow[0])
+            * resolution
+            / (len(requested_slow) - 1)
         )
         commanded_slow = tuple(
-            first + (last - first) * i / (len(requested_slow) - 1)
+            (first_count + step_count * i) / resolution
             for i in range(len(requested_slow))
         )
         program = replace(program, slow_positions_mm=commanded_slow)
         self.evidence["slow_axis_command_quantization"] = {
             "encoder_counts_per_mm": resolution,
+            "step_encoder_counts": step_count,
             "requested_positions_um": [v * 1000 for v in requested_slow],
             "commanded_positions_um": [v * 1000 for v in commanded_slow],
             "max_error_um": max(

@@ -349,3 +349,74 @@ def test_native_compiler_rejects_unrepresentable_period_without_clamping():
     assert all("not representable" in str(item.reason) for item in candidates)
     with pytest.raises(ValueError, match="not representable"):
         compile_native_raster(plan, plan_sweep_groups(plan)[:2])
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_native_endpoint_retry_still_requires_exact_readback(tiger, persistent):
+    """A one-increment-per-row round-trip error is retried, never accepted."""
+    respond = tiger.serial.respond
+    writes = []
+
+    def rounded_scanv(command):
+        reply = respond(command)
+        if command.startswith("1SCANV X=-0.1 Y=0.1 Z=2"):
+            writes.append(command)
+            if persistent or len(writes) == 1:
+                tiger.serial.settings["1", "SCANV"]["Y"] -= 0.00001
+        return reply
+
+    tiger.serial.respond = rounded_scanv
+    fast, slow = axes(tiger)
+    if persistent:
+        with pytest.raises(ScanError, match="readback mismatch"):
+            stage_native_raster(tiger, fast, slow, program())
+        assert not tiger._scan_sessions
+    else:
+        staged = stage_native_raster(tiger, fast, slow, program())
+        assert tiger.serial.settings["1", "SCANV"]["Y"] == 0.1
+        staged.restore()
+    assert len(writes) == 2
+    assert "1SCAN X=83" not in tiger.serial.commands
+
+
+@pytest.mark.parametrize("field,error", [("Y", 0.00002), ("Z", 1), ("F", 1)])
+def test_native_endpoint_retry_rejects_other_or_large_errors(tiger, field, error):
+    respond = tiger.serial.respond
+    writes = []
+
+    def changed_scanv(command):
+        reply = respond(command)
+        if command.startswith("1SCANV X=-0.1 Y=0.1 Z=2"):
+            writes.append(command)
+            tiger.serial.settings["1", "SCANV"][field] -= error
+        return reply
+
+    tiger.serial.respond = changed_scanv
+    fast, slow = axes(tiger)
+    with pytest.raises(ScanError, match="readback mismatch"):
+        stage_native_raster(tiger, fast, slow, program())
+    assert len(writes) == 1
+    assert "1SCAN X=83" not in tiger.serial.commands
+    assert not tiger._scan_sessions
+
+
+def test_native_restoration_retries_line_increment_rounding(tiger):
+    before = deepcopy(tiger.serial.settings)
+    fast, slow = axes(tiger)
+    staged = stage_native_raster(tiger, fast, slow, program())
+    respond = tiger.serial.respond
+    writes = []
+
+    def rounded_restore(command):
+        reply = respond(command)
+        if command.startswith("1SCANV X=0 Y=1 Z=3"):
+            writes.append(command)
+            if len(writes) == 1:
+                tiger.serial.settings["1", "SCANV"]["Y"] -= 0.00002
+        return reply
+
+    tiger.serial.respond = rounded_restore
+    staged.restore()
+    assert len(writes) == 2
+    assert tiger.serial.settings == before
+    assert staged.closed and not tiger._scan_sessions

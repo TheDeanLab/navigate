@@ -389,6 +389,52 @@ class StagedNativeRaster(PreparedScan):
         self.raster_program = raster
         self._expected = prepared._expected
 
+    def _write_values(
+        self, command: str, values: dict[str, float], *, addressed: bool = True
+    ) -> None:
+        """Retry a small SCANV endpoint round-trip error without relaxing checks.
+
+        Tiger 3.60 can report one encoder increment per line short immediately
+        after changing the line count. An identical second write can restore
+        the exact saved geometry. Only endpoint mismatches within that bound
+        qualify; every final readback must still pass the strict original check.
+        """
+        try:
+            super()._write_values(command, values, addressed=addressed)
+        except ScanError as error:
+            resolution = self.slow_capabilities.encoder_counts_per_mm
+            lines = values.get("Z", 0)
+            if (
+                not str(error).startswith("ASI readback mismatch")
+                or command != "SCANV"
+                or not addressed
+                or not {"X", "Y", "Z"}.issubset(values)
+                or resolution is None
+                or not isfinite(resolution)
+                or resolution <= 0
+                or lines < 2
+                or not float(lines).is_integer()
+            ):
+                raise
+            actual = dict(
+                self.controller._scan_values(
+                    self.capabilities, command, "".join(values)
+                )
+            )
+            self.controller._check_values(
+                {k: v for k, v in actual.items() if k not in ("X", "Y")},
+                {k: v for k, v in values.items() if k not in ("X", "Y")},
+            )
+            tolerance = (lines - 1) / resolution + 1e-9
+            if any(
+                key not in actual
+                or not isfinite(actual[key])
+                or abs(actual[key] - values[key]) > tolerance
+                for key in ("X", "Y")
+            ):
+                raise
+            super()._write_values(command, values, addressed=addressed)
+
     def start(self, *, receivers_ready: bool = False) -> None:
         """Start only after the physical adapter confirms every armed receiver."""
         self._require_owner()
@@ -533,7 +579,7 @@ def stage_native_raster(
                 staged.restore()
             except Exception as cleanup:  # noqa: BLE001 - retain cleanup evidence
                 raise ScanError(
-                    f"Native staging failed; restoration failed: {cleanup}"
+                    f"Native staging failed: {error}; restoration failed: {cleanup}"
                 ) from error
             raise
         return staged

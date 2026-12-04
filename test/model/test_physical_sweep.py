@@ -1131,3 +1131,13 @@ def test_physical_z_limit_survives_remapping_z_to_fast_scan(setup):
     with pytest.raises(ValueError, match="Physical Z travel"):
         backend.preflight(plan)
     setup.tiger.move_axis.assert_not_called()
+
+
+def test_transition_allows_finite_slow_axis_settling(setup, monkeypatch):
+    """Slow-axis servo settling gets a finite allowance beyond travel time."""
+    motion = setup.session.motion
+    waiter = MagicMock()
+    monkeypatch.setattr(motion, "_wait_position", waiter)
+    motion._move_transition("Y", 300, start=0)
+    waiter.assert_called_once_with(300, start=0, timeout=pytest.approx(13), axis="Y")
+    assert motion._transition_saved == {}

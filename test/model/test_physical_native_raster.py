@@ -422,7 +422,13 @@ def test_native_service_previews_batches_and_runs_the_threaded_disk_writer(
 
 
 @pytest.mark.parametrize(
-    "slow_endpoints", [(0, 0.02), (1.58023824, 1.69596176), (-1.69596176, -1.58023824)]
+    "slow_endpoints",
+    [
+        (0, 0.02),
+        (1.58023824, 1.69596176),
+        (-1.69596176, -1.58023824),
+        tuple(-4.08267056 + 0.59434112 * i / 7 for i in range(8)),
+    ],
 )
 @pytest.mark.parametrize(
     "row_speed, actual_speed", [(100, 0.1), (99, 0.0991), (2000, 1.34)]
@@ -458,20 +464,36 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
 
     env.tiger._scan_ack.side_effect = ack
     env.tiger._scan_exchange.side_effect = read
-    first = replace(env.session.spec, destination_bounds=(2, 1, 1, 10))
+    first = replace(
+        env.session.spec, destination_bounds=(len(slow_endpoints), 1, 1, 10)
+    )
     second = replace(
         first,
         sweep=replace(first.sweep, sweep_id=1, row_index=1, slow_um=20),
         stream=replace(first.stream, sweep_id="1"),
         position_index=1,
     )
-    env.backend.plan = replace(env.plan, sweeps=(first.sweep, second.sweep))
+    specs = tuple(
+        replace(
+            first,
+            sweep=replace(
+                first.sweep,
+                sweep_id=i,
+                row_index=i,
+                slow_um=(value - slow_endpoints[0]) * 1000,
+            ),
+            stream=replace(first.stream, sweep_id=str(i)),
+            position_index=i,
+        )
+        for i, value in enumerate(slow_endpoints)
+    )
+    env.backend.plan = replace(env.plan, sweeps=tuple(s.sweep for s in specs))
     env.backend.stage.z_min, env.backend.stage.z_max = -5000, 5000
     program = NativeRasterProgram(
         ScanProgram(0, 0.0126, 0.01375, (-10, 10), encoder_divider=140),
         slow_endpoints,
         (-10, 10),
-        (("0",), ("1",)),
+        tuple((str(i),) for i in range(len(specs))),
         10,
         101818182,
     )
@@ -493,26 +515,42 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     env.backend.motion_adapter.plan = env.backend.plan
     env.backend.motion_adapter.native = True
     env.backend.native_raster = True
-    session = PhysicalNativeRasterSession(env.backend, (first, second), 8)
+    session = PhysicalNativeRasterSession(env.backend, specs, 8)
     session.prepare()
     assert seen[0].fast.travel_limits_mm == (-5, 5)
     assert seen[0].slow_positions_mm == pytest.approx(
-        tuple(round(v * 100000) / 100000 for v in slow_endpoints), abs=1e-12
+        tuple(
+            (
+                round(slow_endpoints[0] * 100000)
+                + i
+                * round(
+                    (slow_endpoints[-1] - slow_endpoints[0]) * 100000 / (len(specs) - 1)
+                )
+            )
+            / 100000
+            for i in range(len(specs))
+        ),
+        abs=1e-12,
     )
     quantization = session.evidence["slow_axis_command_quantization"]
-    assert quantization["max_error_um"] <= 0.005
+    assert quantization["max_error_um"] <= len(specs) * 0.005
+    assert all(
+        abs((b - a) * 100000 - round((b - a) * 100000)) < 1e-7
+        for a, b in zip(seen[0].slow_positions_mm, seen[0].slow_positions_mm[1:])
+    )
     assert quantization["requested_positions_um"] == [v * 1000 for v in slow_endpoints]
     assert (
         env.backend.daq.create_native_encoder_sweep.call_args.args[0].expected_frames
-        == 20
+        == len(specs) * 10
     )
-    env.ni.configure_rows.assert_called_once_with(2, 10)
-    for spec in (first, second):
+    env.ni.configure_rows.assert_called_once_with(len(specs), 10)
+    for spec in specs:
         session.arm_camera(spec.stream)
     session.arm_daq()
-    session.arm_receiver(first.stream)
+    for spec in specs[:-1]:
+        session.arm_receiver(spec.stream)
     assert not session.is_ready()
-    session.arm_receiver(second.stream)
+    session.arm_receiver(specs[-1].stream)
     assert session.is_ready()
     session.start_scan()
     env.scan.start.assert_called_once_with(receivers_ready=True)

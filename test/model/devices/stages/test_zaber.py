@@ -36,8 +36,17 @@ def sdk(monkeypatch):
     factory = MagicMock()
     factory.open_serial_port.return_value = connection
     library = MagicMock()
+    db_error = type("DeviceDbFailedException", (Exception,), {})
+    monkeypatch.delenv("NAVIGATE_ZABER_DEVICE_DB", raising=False)
     monkeypatch.setitem(
-        sys.modules, "zaber_motion", SimpleNamespace(Units=units, Library=library)
+        sys.modules,
+        "zaber_motion",
+        SimpleNamespace(
+            Units=units,
+            Library=library,
+            DeviceDbFailedException=db_error,
+            DeviceDbSourceType=SimpleNamespace(FILE="file"),
+        ),
     )
     monkeypatch.setitem(
         sys.modules,
@@ -47,8 +56,56 @@ def sdk(monkeypatch):
     monkeypatch.setattr(SerialConnectionFactory, "_connections", {})
     monkeypatch.setattr(SerialConnectionFactory, "_shared_connections", {})
     return SimpleNamespace(
-        axes=axes, device=device, connection=connection, factory=factory
+        axes=axes,
+        device=device,
+        connection=connection,
+        factory=factory,
+        library=library,
+        db_error=db_error,
     )
+
+
+@pytest.mark.parametrize(
+    "timeout,expected_ms", [(0.25, 1000), (1.0, 1000), (2.5, 2500)]
+)
+def test_request_timeout_keeps_vendor_minimum(sdk, timeout, expected_ms):
+    controller = ZaberController("COM4", timeout=timeout)
+    try:
+        assert sdk.connection.default_request_timeout == expected_ms
+    finally:
+        controller.close()
+
+
+def test_offline_database_is_selected_before_identification(sdk, monkeypatch, tmp_path):
+    database = tmp_path / "devices-public-v2.sqlite"
+    database.write_bytes(b"fixture database")
+    monkeypatch.setenv("NAVIGATE_ZABER_DEVICE_DB", str(database))
+
+    def detect():
+        sdk.library.set_device_db_source.assert_called_once_with(
+            "file", str(database.resolve())
+        )
+        return [sdk.device]
+
+    sdk.connection.detect_devices.side_effect = detect
+    controller = ZaberController("COM4")
+    controller.close()
+
+
+def test_missing_offline_database_never_opens_the_port(sdk, monkeypatch, tmp_path):
+    monkeypatch.setenv("NAVIGATE_ZABER_DEVICE_DB", str(tmp_path / "missing.sqlite"))
+    with pytest.raises(FileNotFoundError):
+        ZaberController("COM4")
+    sdk.factory.open_serial_port.assert_not_called()
+
+
+def test_database_failure_closes_port_and_explains_offline_setup(sdk):
+    error = sdk.db_error("database unavailable")
+    sdk.connection.detect_devices.side_effect = error
+    with pytest.raises(RuntimeError, match="NAVIGATE_ZABER_DEVICE_DB") as failure:
+        ZaberController("COM4")
+    assert failure.value.__cause__ is error
+    sdk.connection.close.assert_called_once()
 
 
 def configuration(**hardware):
@@ -92,7 +149,7 @@ def stage(sdk):
 
 def test_startup_and_schema_without_motion(stage, sdk):
     sdk.factory.open_serial_port.assert_called_once_with("COM4", 115200, direct=True)
-    assert sdk.connection.default_request_timeout == 250
+    assert sdk.connection.default_request_timeout == 1000
     assert stage.axes_mapping == {"x": 1, "y": 2}
     for axis in sdk.axes:
         assert axis.mock_calls == []

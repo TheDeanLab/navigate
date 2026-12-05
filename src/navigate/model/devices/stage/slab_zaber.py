@@ -134,7 +134,7 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
         self.programs: list[tuple[_Move, _Move]] = []
         self.snapshot: dict[str, Any] | None = None
 
-    def _identity(self) -> None:
+    def _identity(self, *, require_homed: bool = True) -> None:
         """Verify the frozen motor binding and supported command dialect."""
         self.stage._check_open()
         if self.stage.axes_mapping != self.binding:
@@ -165,9 +165,8 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
                 raise ValueError(
                     f"Zaber {axis} peripheral identity differs from the slab profile"
                 )
-            if (
-                handle.axis_type != self.controller.axis_type.LINEAR
-                or not handle.is_homed()
+            if handle.axis_type != self.controller.axis_type.LINEAR or (
+                require_homed and not handle.is_homed()
             ):
                 raise RuntimeError(f"Zaber {axis} must be a referenced linear motor")
 
@@ -196,23 +195,28 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
             }
         return {"device": json.loads(self.device.get_state()), "tuning": tuning}
 
-    def _unchanged(self) -> None:
+    def _unchanged(self, *, require_homed: bool = True) -> None:
         """Retain ownership on settings drift; never attempt an automatic retune."""
-        self._identity()
+        self._identity(require_homed=require_homed)
         self._manual_inputs_disabled()
         if self._configuration_snapshot() != self.snapshot:
             raise RuntimeError(
                 "Zaber settings or tuning changed; recovery requires the saved configuration"
             )
 
-    def _read(self) -> dict[str, dict[str, Any]]:
-        """Read commanded and encoder positions separately under the shared lock."""
+    def _read(self, *, validate_motion: bool = True) -> dict[str, dict[str, Any]]:
+        """Read finite positions; optionally enforce acquisition validity.
+
+        Cleanup still requires live, finite readbacks, but records persistent
+        scan faults rather than confusing them with unconfirmed physical stop.
+        """
         readings = {}
         units = self.controller.units
         for axis, handle in self.stage._axes.items():
             warnings = sorted(handle.warnings.get_flags())
+            faults = []
             if warnings:
-                raise RuntimeError(f"Zaber {axis} warnings: {warnings}")
+                faults.append(f"Zaber {axis} warnings: {warnings}")
             command = float(handle.get_position(units.LENGTH_MICROMETRES))
             encoder = float(
                 handle.settings.get("encoder.pos", units.LENGTH_MICROMETRES)
@@ -220,17 +224,19 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
             if not all(math.isfinite(v) for v in (command, encoder)):
                 raise RuntimeError(f"Zaber {axis} returned non-finite positions")
             if abs(command - encoder) > self.settings["following_error_limit_um"]:
-                raise RuntimeError(f"Zaber {axis} exceeded the following-error limit")
+                faults.append(f"Zaber {axis} exceeded the following-error limit")
             if axis in self.windows:
                 low, high = self.windows[axis]
                 if not all(low <= v <= high for v in (command, encoder)):
-                    raise RuntimeError(
-                        f"Zaber {axis} exceeded its frozen travel window"
-                    )
+                    faults.append(f"Zaber {axis} exceeded its frozen travel window")
+            if validate_motion and faults:
+                raise RuntimeError("; ".join(faults))
             readings[axis] = {
                 "command_um": command,
                 "encoder_um": encoder,
                 "busy": bool(handle.is_busy()),
+                "warnings": warnings,
+                "motion_faults": faults,
             }
         return readings
 
@@ -426,9 +432,14 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
                 )
                 if windows[axis][0] > low or windows[axis][1] < high:
                     raise ValueError(f"Zaber {axis} starts outside its travel limits")
-                self._move(
-                    axis, initial[axis]["command_um"], self.motion["return_speed_um_s"]
-                )
+                # Only the fast motor returns to its initial position. Slow and
+                # height motors may start at a travel limit and move inward.
+                if axis == fast:
+                    self._move(
+                        axis,
+                        initial[axis]["command_um"],
+                        self.motion["return_speed_um_s"],
+                    )
             snapshot = self._configuration_snapshot()
             if self.snapshot is not None and snapshot != self.snapshot:
                 raise RuntimeError("Zaber settings changed since preflight")
@@ -491,6 +502,7 @@ class ZaberSlabMotion(SlabMotionSession):
             False
         )
         self.natural = self.returned = self.released = False
+        self._abort_cleanup = False
         self.origin: dict[str, float] = {}
         self.targets: dict[str, float] = {}
         self._stable_since: float | None = None
@@ -534,13 +546,15 @@ class ZaberSlabMotion(SlabMotionSession):
             self._anchor = {axis: r["encoder_um"] for axis, r in readings.items()}
         return now - self._stable_since >= settings["settle_time_s"]
 
-    def _wait(self, *, targets: bool, cancel: bool) -> None:
+    def _wait(
+        self, *, targets: bool, cancel: bool, validate_motion: bool = True
+    ) -> None:
         while True:
             if cancel:
                 self.check()
             with self.controller.lock:
                 self._owned()
-                readings = self.adapter._read()
+                readings = self.adapter._read(validate_motion=validate_motion)
                 if self._settled(readings, targets=targets):
                     self.evidence["last_positions"] = readings
                     return
@@ -673,9 +687,23 @@ class ZaberSlabMotion(SlabMotionSession):
             self._owned()
         if self.stopped:
             return
-        if natural:
-            self.wait_until_stopped()
+        if natural and not self._abort_cleanup:
+            # Cleanup cannot depend on the acquisition cancellation latch or a
+            # sweep deadline that may have expired while saving images.
+            self._reset_settling()
+            self._deadline = (
+                time.monotonic() + self.adapter.settings["settle_timeout_s"]
+            )
+            try:
+                self._wait(targets=True, cancel=False)
+            except Exception:
+                # Keep this failure visible to the acquisition coordinator, but
+                # let explicit recovery confirm an abort without reasserting the
+                # same endpoint, following-error, or warning fault forever.
+                self._abort_cleanup = True
+                raise
         else:
+            self._abort_cleanup = True
             errors = []
             with self.controller.lock:
                 self._owned()
@@ -693,8 +721,8 @@ class ZaberSlabMotion(SlabMotionSession):
             self._deadline = (
                 time.monotonic() + self.adapter.settings["settle_timeout_s"]
             )
-            self._wait(targets=False, cancel=False)
-        self.stopped, self.natural = True, natural
+            self._wait(targets=False, cancel=False, validate_motion=False)
+        self.stopped, self.natural = True, natural and not self._abort_cleanup
 
     def restore(self) -> None:
         """Verify preserved settings after stop; never set acceleration or tuning."""
@@ -707,7 +735,7 @@ class ZaberSlabMotion(SlabMotionSession):
             raise RuntimeError("Confirm Zaber stop before restoring the session")
         with self.controller.lock:
             self._owned()
-            self.adapter._unchanged()
+            self.adapter._unchanged(require_homed=self.natural)
         self.restored = True
         self.evidence["settings_unchanged"] = True
 
@@ -739,10 +767,15 @@ class ZaberSlabMotion(SlabMotionSession):
         with self.controller.lock:
             if self.claimed:
                 self._owned()
-                self.adapter._unchanged()
-                readings = self.adapter._read()
-                if any(r["busy"] for r in readings.values()):
-                    raise RuntimeError("Zaber controller is moving during release")
+                try:
+                    self.adapter._unchanged(require_homed=self.natural)
+                    readings = self.adapter._read(validate_motion=self.natural)
+                    if any(r["busy"] for r in readings.values()):
+                        raise RuntimeError("Zaber controller is moving during release")
+                except Exception:
+                    self._abort_cleanup = True
+                    self.stopped = self.restored = False
+                    raise
                 self.evidence["final_positions"] = readings
                 self.controller.slab_owner = None
             self.released = True

@@ -33,6 +33,11 @@ checks a configured following-error limit, and requires stable encoder readings
 within endpoint tolerance for the configured observation time. Controller IDLE
 alone does not complete a sweep.
 
+Initial slow/height positions may be at a travel limit when the planned move is
+inward. These axes do not return to their initial positions. Commanded
+destinations and the fast-axis return still require the configured endpoint
+clearance.
+
 No controller setting needs restoring after these commands. ``restore`` verifies
 the saved configuration and live tuning instead of writing them back. A changed
 setting, failed stop or failed confirmation keeps the motion owner retained for
@@ -40,6 +45,20 @@ recovery. A successful fast-axis return occurs only when the coordinator invokes
 ``finalize_position(success=True)`` after durable data close; an aborted sweep
 does not automatically return. Cancellation during an already-started success
 return allows that bounded return to finish.
+
+Stop cleanup uses a fresh settling deadline and ignores a cancellation already
+requested by the acquisition. If natural-completion validation fails, recovery
+switches to an explicit abort stop. Abort confirmation requires acknowledged
+stops, finite current positions, IDLE and stable encoder readings. Persistent
+warnings, following error or a position outside the scan window are recorded in
+the cleanup evidence rather than repeatedly blocking confirmation of a stopped
+motor. They still invalidate acquisition; warnings are not cleared and an aborted
+sweep never returns automatically. Communication failure, nonfinite readback,
+continuing motion, identity changes or changed settings retain ownership.
+
+Ordinary position reporting continues to raise on failed reads so acquisition
+cannot silently use stale coordinates. The microscope stop operation reports a
+failed position refresh in its error list after attempting every stage stop.
 
 Fixed height and a future third vendor
 ------------------------------------------

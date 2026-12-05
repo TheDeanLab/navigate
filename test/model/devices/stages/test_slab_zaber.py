@@ -13,7 +13,7 @@ from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.device_startup_functions import start_device
 from navigate.model.devices.stage import slab_zaber as module
 from navigate.model.frame_pipeline import FrameStream
-from navigate.model.physical_sweep import PhysicalEncoderBackend
+from navigate.model.physical_sweep import PhysicalEncoderBackend, PhysicalEncoderSession
 from navigate.model.slab_device_interfaces import (
     SlabStageAdapter,
     make_slab_adapters,
@@ -535,6 +535,174 @@ def test_guarded_success_return_finishes_with_pending_cancellation(bench):
     session.finalize_position(success=True)
     assert session.returned and bench.positions[0] == 100000
     session.release()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_natural_cleanup_ignores_late_cancel_and_expired_sweep_deadline(
+    bench, cancelled
+):
+    """Saving may outlive the motion deadline and receive Stop concurrently."""
+    _, session = prepared(bench)
+    session.start()
+    session.wait_until_stopped()
+    bench.clock.sleep(100)
+    bench.offsets[0] = 0.05  # Require a new stability interval after saving.
+    if cancelled:
+        session.set_cancel_check(
+            lambda: (_ for _ in ()).throw(InterruptedError("cancel"))
+        )
+    session.stop(natural=True)
+    session.restore()
+    session.finalize_position(success=False)
+    session.release()
+    assert bench.stage.controller.slab_owner is None
+    for axis in bench.sdk.axes:
+        axis.stop.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault", ["warning", "interrupted", "following_error", "window", "unhomed"]
+)
+def test_abort_releases_stable_hardware_with_persistent_acquisition_fault(bench, fault):
+    """A latched acquisition fault must not defeat confirmed physical stop."""
+    adapter, session = prepared(bench)
+    session.start()
+    if fault == "warning":
+        bench.sdk.axes[0].warnings.get_flags.return_value = {"FS"}
+    elif fault == "interrupted":
+        bench.sdk.axes[0].warnings.get_flags.return_value = {"NI"}
+    elif fault == "following_error":
+        bench.offsets[0] = 121
+    elif fault == "window":
+        bench.positions[0] = adapter.windows["x"][1] + 1
+    else:
+        bench.sdk.axes[0].is_homed.return_value = False
+        bench.sdk.axes[0].warnings.get_flags.return_value = {"WR"}
+    with pytest.raises(RuntimeError):
+        session.poll_idle()
+    session.stop(natural=False)
+    session.restore()
+    endpoint = list(bench.positions)
+    session.finalize_position(success=True)
+    session.release()
+    assert bench.positions == endpoint
+    assert bench.stage.controller.slab_owner is None
+    assert session.evidence["last_positions"]["x"]["motion_faults"]
+    with pytest.raises((RuntimeError, ValueError)):
+        adapter.preflight(plan_for(), native=False)
+    assert_no_settings_writes(bench)
+    bench.sdk.axes[0].is_homed.return_value = True
+
+
+def test_failed_natural_cleanup_can_recover_with_cancel_and_warning_still_set(bench):
+    """Recover retries the abort path after a late natural-completion fault."""
+    _, session = prepared(bench)
+    session.start()
+    session.wait_until_stopped()
+    bench.sdk.axes[0].warnings.get_flags.return_value = {"FS"}
+    session.set_cancel_check(lambda: (_ for _ in ()).throw(InterruptedError("cancel")))
+    with pytest.raises(RuntimeError, match="warnings"):
+        session.stop(natural=True)
+    session.stop(natural=True)
+    session.restore()
+    session.finalize_position(success=True)
+    session.release()
+    assert not session.natural and not session.returned
+    assert bench.stage.controller.slab_owner is None
+
+
+def test_physical_backend_recovery_keeps_cancel_set_and_releases_zaber(bench):
+    """Use PR #1278's actual recovery path with a retained Zaber session."""
+    adapter, plan = bench.adapter(), plan_for()
+    adapter.preflight(plan, native=False)
+    backend = SimpleNamespace(
+        clock=bench.clock,
+        program=MagicMock(),
+        motion_adapter=adapter,
+        camera_adapter=MagicMock(),
+        resume_polling=None,
+    )
+    physical = PhysicalEncoderSession(backend, spec_for(plan), 2)
+    backend.sessions = [physical]
+    physical.motion.prepare()
+    physical.motion.start()
+    physical.motion.wait_until_stopped()
+    physical._natural = physical._camera_stopped = True
+    physical.capture.receipts_armed = False
+    physical.set_cancel_check(lambda: (_ for _ in ()).throw(InterruptedError("cancel")))
+    bench.sdk.axes[0].warnings.get_flags.return_value = {"FS"}
+    with pytest.raises(RuntimeError, match="warnings"):
+        physical.stop_stage()
+    assert PhysicalEncoderBackend.recover(backend)
+    assert physical.restored and not physical.motion.returned
+    assert bench.stage.controller.slab_owner is None
+    with pytest.raises(InterruptedError):
+        physical._check_cancel()
+
+
+def test_motion_detected_at_release_requires_a_new_confirmed_stop(bench):
+    _, session = prepared(bench)
+    session.stop(natural=False)
+    session.restore()
+    bench.busy[0] = True
+    with pytest.raises(RuntimeError, match="moving during release"):
+        session.release()
+    assert bench.stage.controller.slab_owner is session
+    session.stop(natural=False)
+    session.restore()
+    session.release()
+    assert bench.sdk.axes[0].stop.call_count == 2
+
+
+@pytest.mark.parametrize("fault", ["busy", "drifting", "nonfinite", "disconnected"])
+def test_abort_retains_owner_without_finite_stationary_readback(bench, fault):
+    """Relaxing scan validity must never fabricate a stopped device."""
+    _, session = prepared(bench)
+    session.start()
+    axis = bench.sdk.axes[0]
+    stop = axis.stop.side_effect
+    get_position = axis.get_position.side_effect
+    if fault == "busy":
+        axis.stop.side_effect = None
+        bench.busy[0] = True
+    elif fault == "drifting":
+        bench.offsets[0] = lambda: bench.clock.now
+    elif fault == "nonfinite":
+        bench.offsets[0] = float("nan")
+    else:
+        axis.get_position.side_effect = TimeoutError("disconnected")
+    with pytest.raises((RuntimeError, TimeoutError)):
+        session.stop(natural=False)
+    assert bench.stage.controller.slab_owner is session
+    with pytest.raises(RuntimeError):
+        session.release()
+    axis.stop.side_effect = stop
+    axis.get_position.side_effect = get_position
+    bench.busy[0] = False
+    bench.offsets[0] = 0
+    session.stop(natural=False)
+    session.restore()
+    session.release()
+
+
+@pytest.mark.parametrize("fast", ["x", "y"])
+@pytest.mark.parametrize("position", [0.0, 0.1, 299999.9, 300000.0])
+def test_nonreturning_slow_axis_may_start_at_a_travel_limit(bench, fast, position):
+    data = profile_data()
+    slow = "y" if fast == "x" else "x"
+    data["stage"]["axes"].update(fast=fast, slow=slow)
+    bench.positions[1 if slow == "y" else 0] = position
+    adapter = bench.adapter(data)
+    plan = plan_for(fast=fast)
+    adapter.preflight(plan, native=False)
+    session = adapter.create_session((spec_for(plan),), {})
+    session.prepare()
+    session.start()
+    session.stop(natural=True)
+    session.restore()
+    session.finalize_position(success=True)
+    session.release()
+    assert bench.positions[1 if slow == "y" else 0] == plan.sweeps[0].slow_um
 
 
 def test_registry_fixed_plane_and_future_vendor_composition(bench, monkeypatch):

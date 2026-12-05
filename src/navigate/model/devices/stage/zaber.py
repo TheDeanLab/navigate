@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import logging
 import math
+import os
+from pathlib import Path
 import time
 from multiprocessing.managers import ListProxy
 from threading import RLock
@@ -27,9 +29,7 @@ class ZaberController:
     Virtual Devices mode do not require the optional dependency.
     """
 
-    def __init__(
-        self, port: str, baudrate: int = 115200, timeout: float = 0.25
-    ) -> None:
+    def __init__(self, port: str, baudrate: int = 115200, timeout: float = 1.0) -> None:
         """Connect and identify peripherals without changing controller settings.
 
         Parameters
@@ -39,12 +39,12 @@ class ZaberController:
         baudrate : int
             Configured controller baud rate.
         timeout : float
-            Positive response timeout in seconds.
+            Positive response timeout in seconds, with a one-second minimum.
         """
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Zaber timeout must be finite and positive.")
         try:
-            from zaber_motion import Library, Units
+            from zaber_motion import DeviceDbFailedException, Library, Units
             from zaber_motion.ascii import AxisType, Connection
         except ImportError as error:
             raise ImportError(
@@ -60,21 +60,41 @@ class ZaberController:
         self.units = Units
         self.axis_type = AxisType
         self._closed = False
+        # The vendor database source is process-wide, so configure it once via
+        # the process environment rather than per-microscope hardware settings.
+        database = os.environ.get("NAVIGATE_ZABER_DEVICE_DB")
+        if database:
+            from zaber_motion import DeviceDbSourceType
+
+            path = Path(database).expanduser().resolve(strict=True)
+            if not path.is_file():
+                raise ValueError("NAVIGATE_ZABER_DEVICE_DB must name a database file")
+            Library.set_device_db_source(DeviceDbSourceType.FILE, str(path))
         Library.enable_device_db_store()
         self.connection = Connection.open_serial_port(port, baudrate, direct=True)
         try:
-            self.connection.default_request_timeout = max(1, math.ceil(timeout * 1000))
+            # Navigate's legacy 250 ms serial default is too short for some SDK
+            # requests. Preserve at least the vendor's 1000 ms default.
+            self.connection.default_request_timeout = max(
+                1000, math.ceil(timeout * 1000)
+            )
             self.devices = {
                 device.device_address: device
                 for device in self.connection.detect_devices()
             }
             if not self.devices:
                 raise RuntimeError(f"No Zaber ASCII devices found on {port}.")
-        except Exception:
+        except Exception as error:
             try:
                 self.close()
             except Exception:
                 logger.exception("Failed to close Zaber connection after startup error")
+            if isinstance(error, DeviceDbFailedException):
+                raise RuntimeError(
+                    "Zaber device database unavailable. Connect once with internet "
+                    "access to populate the cache, or set NAVIGATE_ZABER_DEVICE_DB "
+                    "to an extracted devices-public-v2.sqlite file before launch."
+                ) from error
             raise
 
     def close(self) -> None:
@@ -247,7 +267,7 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback):
 
     @classmethod
     def connect(
-        cls, port: str, baudrate: int = 115200, timeout: float = 0.25
+        cls, port: str, baudrate: int = 115200, timeout: float = 1.0
     ) -> ZaberController:
         """Open a factory-managed connection.
 
@@ -258,7 +278,7 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback):
         baudrate : int
             Serial communication speed.
         timeout : float
-            Response timeout in seconds.
+            Response timeout in seconds, with a one-second minimum.
 
         Returns
         -------

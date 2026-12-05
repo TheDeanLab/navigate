@@ -823,7 +823,7 @@ a different controller. Merge this section into the appropriate microscope.
         - type: zaber.ZaberStage
           port: COM4
           baudrate: 115200
-          timeout: 0.25
+          timeout: 1.0
           device_number: 2
           serial_number: "157208"
           axes: [x, y]
@@ -847,9 +847,40 @@ Startup identifies devices without moving, homing, activating, or changing
 speed, acceleration, or tuning. An unreferenced axis rejects movement; reference
 it in Zaber Launcher before use. Existing controller travel limits remain in
 effect even if **navigate** software limits are disabled. ``timeout`` bounds
-individual responses; ``motion_timeout`` bounds blocking moves and stops the
+individual responses, with a one-second minimum matching the vendor SDK's
+default. Older configurations below one second use that minimum; larger values
+are respected. ``motion_timeout`` bounds blocking moves and stops the
 affected outputs if the deadline expires. Multi-axis moves start each output
 before waiting, but do not provide hardware-synchronized trajectories.
+
+Offline deployment
+~~~~~~~~~~~~~~~~~~
+
+The Motion Library needs its device database for identification and unit
+conversion. Normally, the first connection retrieves device information over the
+internet and caches it for subsequent connections. A new motor, firmware version,
+or SDK version may require updated database information.
+
+For a lab PC that must work offline from its first connection:
+
+1. On an internet-connected computer, download the database linked in the
+   `Zaber device database guide
+   <https://software.zaber.com/motion-library/docs/guides/advanced/device_db/>`_.
+2. Extract ``devices-public-v2.sqlite.lzma`` and copy the resulting
+   ``devices-public-v2.sqlite`` file to the lab PC.
+3. Set ``NAVIGATE_ZABER_DEVICE_DB`` to that file before starting **navigate**.
+   For example, in PowerShell:
+
+   .. code-block:: powershell
+
+       $env:NAVIGATE_ZABER_DEVICE_DB = "C:\Zaber\devices-public-v2.sqlite"
+       navigate
+
+The variable selects the SDK's local-file database source. It applies to every
+Zaber connection in that process; restart **navigate** after changing it. The
+file must exist before a serial port is opened. Keep it compatible with the
+installed SDK, firmware and devices. This does not bypass identity checks or
+replace physical units with uncalibrated native counts.
 
 Hardware qualification
 ~~~~~~~~~~~~~~~~~~~~~~

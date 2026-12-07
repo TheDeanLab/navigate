@@ -159,6 +159,9 @@ class FakeSDK:
         if self.overwrite_on_queue:
             frame.array.fill(0)
 
+    def requires_line_reorder(self):
+        return True
+
     def convert(self, source, target):
         self.check("convert")
         target.array[:] = source.array[::-1] if self.reorder else source.array

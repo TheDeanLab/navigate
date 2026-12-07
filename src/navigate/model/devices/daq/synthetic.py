@@ -129,7 +129,21 @@ class SyntheticDAQ(DAQBase):
         if self.trigger_mode == "self-trigger":
             for microscope_name in self.camera:
                 self.camera[microscope_name].generate_new_frame()
-        sweep_time = (self.sweep_times or {}).get(self.current_channel_key, 0.01)
+        active = [
+            camera
+            for camera in self.camera.values()
+            if getattr(camera, "is_acquiring", False)
+        ]
+        minimum_delay = max(
+            (
+                getattr(camera, "software_trigger_minimum_delay", 0.01)
+                for camera in active
+            ),
+            default=0.01,
+        )
+        sweep_time = (self.sweep_times or {}).get(
+            self.current_channel_key, minimum_delay
+        )
         # USB transport may need longer than a light-sheet sensor sweep. Keep
         # that dead time out of the illumination waveform itself. The margin
         # avoids firing exactly on a device's minimum-ready boundary.
@@ -141,7 +155,7 @@ class SyntheticDAQ(DAQBase):
             ),
             default=0.0,
         )
-        time.sleep(max(0.01, sweep_time, frame_period * 1.05))
+        time.sleep(max(minimum_delay, sweep_time, frame_period * 1.05))
 
     def stop_acquisition(self) -> None:
         """Stop Acquisition."""

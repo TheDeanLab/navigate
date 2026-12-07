@@ -114,13 +114,15 @@ class EmergentConnection:
                 )
             self.sdk.command("TriggerSoftware")
 
-    def read_into(self, owner: object, target: np.ndarray) -> int | None:
+    def read_into(
+        self, owner: object, target: np.ndarray, timeout_ms: int = 20
+    ) -> int | None:
         """Copy and requeue before publishing; no SDK view escapes this method."""
         with self.lock:
             self.require_owner(owner)
             if self.fault:
                 raise RuntimeError(self.fault)
-            frame = self.sdk.fetch(20)
+            frame = self.sdk.fetch(timeout_ms)
             if frame is None:
                 return None
             try:
@@ -129,20 +131,26 @@ class EmergentConnection:
                         "Emergent frame ROI offset differs from configured geometry"
                     )
                 raw = frame.pixels(target.shape, target.dtype)
-                if target.dtype == np.dtype("uint16") and np.any(raw > 1023):
+                if target.dtype == np.dtype("uint16") and raw.max() > 1023:
                     raise RuntimeError(
                         "Mono10 raw data is not right-aligned 10-bit output"
                     )
-                self.sdk.convert(frame, self.convert_buffer)
-                pixels = self.convert_buffer.pixels(target.shape, target.dtype)
-                if target.dtype == np.dtype("uint16"):
-                    # eSDK 4.06.01 converts Mono10 to left-aligned CONVERT_MONO16.
-                    # Preserve its row reordering, then restore quantitative 10 bits.
-                    if np.any(pixels & 63):
-                        raise RuntimeError("Mono10 converted data is not left-aligned")
-                    np.right_shift(pixels, 6, out=target)
+                if not self.sdk.requires_line_reorder():
+                    # Only unpacked GVSP Mono8/Mono10 reach this path. With no
+                    # reorder handle, vendor conversion merely rescales Mono10.
+                    # Preserve native quantitative values and avoid that round trip.
+                    np.copyto(target, raw, casting="no")
                 else:
-                    np.copyto(target, pixels, casting="no")
+                    self.sdk.convert(frame, self.convert_buffer)
+                    pixels = self.convert_buffer.pixels(target.shape, target.dtype)
+                    if target.dtype == np.dtype("uint16"):
+                        if np.any(pixels & 63):
+                            raise RuntimeError(
+                                "Mono10 converted data is not left-aligned"
+                            )
+                        np.right_shift(pixels, 6, out=target)
+                    else:
+                        np.copyto(target, pixels, casting="no")
             except Exception:
                 try:
                     self.sdk.queue(frame)

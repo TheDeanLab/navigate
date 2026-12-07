@@ -428,7 +428,8 @@ def test_initial_pacing_respects_a_slower_saved_frame_rate(camera):
     cam, sdk, *_ = camera
     sdk.values["FrameRate"] = 20
     arm(cam)
-    assert cam.minimum_frame_interval == pytest.approx(0.051)
+    assert cam.minimum_frame_interval == pytest.approx(0.05)
+    assert cam.calculate_readout_time() == pytest.approx(0.01)
 
 
 def test_observed_model_name_opens_through_factory(monkeypatch):
@@ -458,3 +459,68 @@ def test_mono10_converted_alignment_failure(camera):
     with pytest.raises(RuntimeError, match="left-aligned"):
         cam.get_new_frame()
     assert cam.delivered == 0
+
+
+@pytest.mark.parametrize("depth", [8, 10])
+def test_native_copy_preserves_pixels_before_requeue(camera, depth):
+    cam, sdk, *_ = camera
+    sdk.reorder = False
+    sdk.requires_line_reorder = lambda: False
+    sdk.fail["convert"] = AssertionError("Native frames must not be converted")
+    sdk.overwrite_on_queue = True
+    cam.set_bit_depth(depth)
+    buffers = arm(cam)
+    cam.generate_new_frame()
+    expected = sdk.frames[0].array.copy()
+    assert cam.get_new_frame() == [0]
+    np.testing.assert_array_equal(buffers[0], expected)
+    assert "convert" not in sdk.events
+
+
+def test_frame_period_probe_and_adaptive_rate_restore_settings(camera):
+    cam, sdk, *_ = camera
+    describe = sdk.describe
+
+    def dynamic_limits(name):
+        result = describe(name)
+        if name == "FrameRate":
+            result["maximum"] = min(100, 1000000 // sdk.values["Exposure"])
+        return result
+
+    sdk.describe = dynamic_limits
+    sdk.values.update(Exposure=50000, FrameRate=20)
+    with cam._idle():
+        cam._probe_frame_period()
+    assert cam.calculate_readout_time() == pytest.approx(0.01)
+    assert sdk.get("Exposure") == 50000 and sdk.get("FrameRate") == 20
+    cam._frame_rate_limit = 0
+    cam.set_exposure_time(0.001)
+    assert sdk.get("FrameRate") == 100
+    cam.set_exposure_time(0.05)
+    assert sdk.get("FrameRate") == 20
+    previous = cam.snapshot_advanced_settings()
+    cam.confirm_exposure_timing(0.001)
+    assert cam.snapshot_advanced_settings() == previous
+    with pytest.raises(ValueError):
+        cam.set_exposure_time(2)
+    assert cam.snapshot_advanced_settings() == previous
+    cam._frame_rate_limit = 12
+    cam.set_exposure_time(0.001)
+    assert sdk.get("FrameRate") == 12
+
+
+def test_idle_receive_does_not_block_software_command(camera):
+    cam, sdk, *_ = camera
+    arm(cam)
+    calls = []
+    fetch = sdk.fetch
+
+    def record_timeout(timeout):
+        calls.append(timeout)
+        return fetch(timeout)
+
+    sdk.fetch = record_timeout
+    assert cam._poll_frame() == []
+    cam.generate_new_frame()
+    assert cam._poll_frame() == [0]
+    assert calls == [0, 20]

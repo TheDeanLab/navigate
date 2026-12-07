@@ -214,3 +214,10 @@ def test_unavailable_features_are_not_mistaken_for_disconnects(sdk):
         sdk.lib.EVT_CameraGetParamAttr = lambda *args: code
         with pytest.raises(SDKError):
             sdk.describe("OptionalNode")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_line_reorder_requirement_comes_from_native_handle(sdk, enabled):
+    pointer = sdk.ffi.cast("void *", 1) if enabled else sdk.ffi.NULL
+    sdk.lib.EVT_GetLinesReorderHandle = lambda handle: pointer
+    assert sdk.requires_line_reorder() is enabled

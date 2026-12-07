@@ -320,6 +320,10 @@ class SDK:
             raise
         return NativeFrame(self, frame)
 
+    def requires_line_reorder(self) -> bool:
+        """Whether this open camera requests the vendor's row-reordering path."""
+        return self.lib.EVT_GetLinesReorderHandle(self.handle) != self.ffi.NULL
+
     def convert(self, source: NativeFrame, target: NativeFrame) -> None:
         self.call(
             "EVT_FrameConvert",

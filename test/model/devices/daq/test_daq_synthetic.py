@@ -219,3 +219,21 @@ def test_only_acquiring_cameras_extend_frame_wait(
     assert [camera.generate_calls for camera in cameras] == [
         int(active) for active, _ in camera_states
     ]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_low_latency_pacing_requires_explicit_camera_opt_in(monkeypatch, legacy):
+    daq = SyntheticDAQ(_build_configuration())
+    fast = _FakeCamera(minimum_frame_interval=0.002)
+    fast.software_trigger_minimum_delay = 0.0
+    daq.add_camera("fast", fast)
+    if legacy:
+        daq.add_camera("legacy", _FakeCamera())
+    daq.sweep_times = {"channel_1": 0.001}
+    daq.prepare_acquisition("channel_1")
+    sleeps = []
+    monkeypatch.setattr(
+        "navigate.model.devices.daq.synthetic.time.sleep", sleeps.append
+    )
+    daq.run_acquisition()
+    assert sleeps == pytest.approx([0.01 if legacy else 0.0021])

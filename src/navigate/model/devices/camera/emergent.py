@@ -36,6 +36,7 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
 
     requires_exposure_confirmation = True
     requires_idle_exposure = True
+    software_trigger_minimum_delay = 0.0
     configuration_schema = {
         "pixel_size_in_microns": SettingSpec(
             float,
@@ -49,6 +50,12 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             required=True,
             label="Emergent binding",
             help_text="Absolute path to the compiled _navigate_emergent extension.",
+        ),
+        "frame_rate_limit_hz": SettingSpec(
+            int,
+            minimum=0,
+            label="Frame rate limit (Hz)",
+            help_text="0 selects the highest rate legal for ROI, format and exposure; omit to preserve the camera rate.",
         ),
         "sdk_buffer_count": SettingSpec(
             int, default=4, minimum=2, maximum=64, label="SDK receive buffers"
@@ -135,6 +142,15 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
         )
         if supplied_pixel_size is None:
             self.camera_parameters["pixel_size_in_microns"] = 4.5
+        self._frame_rate_limit = self.camera_parameters.get("frame_rate_limit_hz")
+        if self._frame_rate_limit is not None and (
+            isinstance(self._frame_rate_limit, bool)
+            or not isinstance(self._frame_rate_limit, int)
+            or self._frame_rate_limit < 0
+        ):
+            raise ValueError(
+                "Emergent frame_rate_limit_hz must be a nonnegative integer"
+            )
         self._pool_count = self.camera_parameters.get("sdk_buffer_count", 4)
         self._margin = float(self.camera_parameters.get("capture_timeout_margin", 2.0))
         self._counter_bits = self.camera_parameters.get("frame_counter_bits", 64)
@@ -158,6 +174,9 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             )
             self.get_image_format()
             self.minimum_exposure_time = self._sdk.describe("Exposure")["minimum"] / 1e6
+            self._probe_frame_period()
+            if self._frame_rate_limit is not None:
+                self._apply_exposure(self.get_exposure_time())
 
     def __str__(self) -> str:
         return "Emergent HZ-21000-G"
@@ -256,11 +275,13 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                 "OffsetX",
                 "OffsetY",
                 "Exposure",
+                "FrameRate",
             )
         }
 
     def _restore(self, values: dict[str, Any]) -> None:
         try:
+            self._sdk.set("FrameRate", self._sdk.describe("FrameRate")["minimum"])
             for name in ("OffsetX", "OffsetY"):
                 self._sdk.set(name, 0)
             for name in (
@@ -270,11 +291,13 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                 "OffsetX",
                 "OffsetY",
                 "Exposure",
+                "FrameRate",
             ):
                 self._sdk.set(name, values[name])
             if self._snapshot() != values:
                 raise RuntimeError("Emergent settings restoration did not match")
             self._geometry()
+            self._probe_frame_period()
         except Exception as error:
             self._connection.fault = f"Settings restoration failed: {error}"
             raise
@@ -294,12 +317,19 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
         with self._idle():
             previous = self._snapshot()
             try:
+                if self._frame_rate_limit is not None:
+                    self._sdk.set(
+                        "FrameRate", self._sdk.describe("FrameRate")["minimum"]
+                    )
                 self._sdk.set("PixelFormat", f"Mono{bit_depth}")
                 if any(
                     self._sdk.get(n) != previous[n]
                     for n in ("Width", "Height", "OffsetX", "OffsetY", "Exposure")
                 ):
                     raise RuntimeError("Pixel format changed geometry or exposure")
+                self._probe_frame_period()
+                if self._frame_rate_limit is not None:
+                    self._apply_exposure(previous["Exposure"] / 1e6)
                 return self.get_bit_depth()
             except Exception as original:
                 try:
@@ -359,6 +389,10 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                     raise ValueError("ROI violates sensor limits or increments")
             previous = self._snapshot()
             try:
+                if self._frame_rate_limit is not None:
+                    self._sdk.set(
+                        "FrameRate", self._sdk.describe("FrameRate")["minimum"]
+                    )
                 for name in ("OffsetX", "OffsetY"):
                     self._sdk.set(name, 0)
                 for name, value in (
@@ -369,6 +403,9 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                 ):
                     self._sdk.set(name, value)
                 self._geometry()
+                self._probe_frame_period()
+                if self._frame_rate_limit is not None:
+                    self._apply_exposure(previous["Exposure"] / 1e6)
             except Exception as original:
                 try:
                     self._restore(previous)
@@ -406,16 +443,39 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             + math.floor((requested - info["minimum"]) / increment + 0.5) * increment,
         )
 
+    def _apply_exposure(self, seconds: float) -> None:
+        if self._frame_rate_limit is not None:
+            self._sdk.set("FrameRate", self._sdk.describe("FrameRate")["minimum"])
+        value = self._exposure_us(seconds)
+        self._sdk.set("Exposure", value)
+        if self._frame_rate_limit is not None:
+            limits = self._sdk.describe("FrameRate")
+            target = limits["maximum"]
+            if self._frame_rate_limit:
+                target = min(target, self._frame_rate_limit)
+            if target < limits["minimum"]:
+                raise ValueError("Configured frame rate is below camera minimum")
+            target = limits["minimum"] + (
+                (target - limits["minimum"]) // max(1, limits["increment"])
+            ) * max(1, limits["increment"])
+            self._sdk.set("FrameRate", target)
+            if self._sdk.get("Exposure") != value:
+                raise RuntimeError("Frame rate changed the confirmed exposure")
+
     def set_exposure_time(self, exposure_time: float) -> bool:
         with self._connection.lock:
-            value = self._exposure_us(exposure_time)
             if self.is_acquiring:
-                if value == self._sdk.get("Exposure"):
+                if self._exposure_us(exposure_time) == self._sdk.get("Exposure"):
                     return True
                 raise RuntimeError("Emergent exposure changes require idle acquisition")
             with self._idle():
-                self._check_mode()
-                self._sdk.set("Exposure", value)
+                previous = self._snapshot()
+                try:
+                    self._check_mode()
+                    self._apply_exposure(exposure_time)
+                except Exception:
+                    self._restore(previous)
+                    raise
         return True
 
     def get_exposure_time(self) -> float:
@@ -431,7 +491,7 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             previous = self._snapshot()
             try:
                 self._check_mode()
-                self._sdk.set("Exposure", self._exposure_us(exposure_time))
+                self._apply_exposure(exposure_time)
                 actual = self.get_exposure_time()
                 timing = CameraExposureTiming(actual, actual)
             except Exception as original:
@@ -443,19 +503,27 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             self._restore(previous)
             return timing
 
+    def _probe_frame_period(self) -> None:
+        """Estimate the minimum period at shortest exposure, only while idle."""
+        exposure, rate = self._sdk.get("Exposure"), self._sdk.get("FrameRate")
+        try:
+            self._sdk.set("FrameRate", self._sdk.describe("FrameRate")["minimum"])
+            self._sdk.set("Exposure", self._sdk.describe("Exposure")["minimum"])
+            maximum = self._sdk.describe("FrameRate")["maximum"]
+            if isinstance(maximum, bool) or not math.isfinite(maximum) or maximum <= 0:
+                raise RuntimeError("Emergent maximum FrameRate is unavailable")
+        finally:
+            self._sdk.set("Exposure", exposure)
+            self._sdk.set("FrameRate", rate)
+        self._minimum_sensor_period = 1.0 / maximum
+
     def calculate_readout_time(self) -> float:
-        # Add a full configured frame period to exposure for conservative initial
-        # pacing. The maximum rate alone can overrun a slower saved camera setting.
-        with self._connection.lock:
-            rate = self._sdk.get("FrameRate")
-            if (
-                isinstance(rate, bool)
-                or not isinstance(rate, (int, float))
-                or not math.isfinite(rate)
-                or rate <= 0
-            ):
-                raise RuntimeError("Emergent FrameRate readback is unavailable")
-            return 1.0 / rate
+        """Return a minimum-frame-period estimate, not a measured sensor readout.
+
+        This is probed at minimum exposure for the current ROI/format. The saved
+        FrameRate limiter belongs to acquisition pacing, not this estimate.
+        """
+        return self._minimum_sensor_period
 
     def set_trigger_mode(self, trigger_source: str = "Software") -> None:
         if trigger_source != "Software":
@@ -518,8 +586,11 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             self._pending, self._error = None, None
             self.requested = self.delivered = self.failed = 0
             self._timeout = self.get_exposure_time() + self._margin
-            self.minimum_frame_interval = (
-                self.get_exposure_time() + self.calculate_readout_time()
+            rate = self._sdk.get("FrameRate")
+            if isinstance(rate, bool) or not math.isfinite(rate) or rate <= 0:
+                raise RuntimeError("Emergent FrameRate readback is unavailable")
+            self.minimum_frame_interval = max(
+                1.0 / rate, self.get_exposure_time() + self.calculate_readout_time()
             )
             self._cancel.clear()
             try:
@@ -567,6 +638,7 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             self.requested += 1
             try:
                 self._connection.trigger(self._owner)
+                self._condition.notify_all()
             except Exception as error:
                 self._fail(error)
                 raise
@@ -584,8 +656,12 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             if frames or self._cancel.is_set() or not self.is_acquiring:
                 return frames
             with self._condition:
-                if self._pending is None and time.monotonic() >= idle_deadline:
-                    return []
+                if self._pending is None:
+                    remaining = idle_deadline - time.monotonic()
+                    if remaining <= 0:
+                        return []
+                    self._condition.wait(min(0.05, remaining))
+                    continue
             self._cancel.wait(0.001)
 
     def _poll_frame(self) -> list[int]:
@@ -596,7 +672,9 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                 return []
             try:
                 identifier = self._connection.read_into(
-                    self._owner, self._buffers[self._index]
+                    self._owner,
+                    self._buffers[self._index],
+                    timeout_ms=0 if self._pending is None else 20,
                 )
                 if identifier is None:
                     if self._pending is not None and time.monotonic() >= self._pending:

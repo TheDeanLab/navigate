@@ -1576,6 +1576,7 @@ class Model:
 
             if hasattr(self, "signal_container"):
                 self.signal_container.end_flag = True
+            Model._request_camera_stop(self)
             if self.signal_thread:
                 self.signal_thread.join()
             if self.is_data_thread_on and self.data_thread:
@@ -1847,6 +1848,56 @@ class Model:
         #: obj: Add on feature.
         self.addon_feature = None
 
+    def _request_camera_stop(self) -> None:
+        """Cancel backend waits before joining signal or receiver workers."""
+        scopes = [getattr(self, "active_microscope", None)]
+        scopes.extend(getattr(self, "virtual_microscopes", {}).values())
+        seen = set()
+        for scope in scopes:
+            camera = getattr(scope, "camera", None)
+            if camera is None or id(camera) in seen:
+                continue
+            seen.add(id(camera))
+            cancel = getattr(camera, "request_acquisition_stop", None)
+            if callable(cancel):
+                cancel()
+
+    def _abort_camera_acquisition(self, error: Exception) -> None:
+        """Stop submissions and report the original acquisition failure."""
+        self.stop_acquisition = True
+        self.stop_send_signal = True
+        self.signal_acquisition_complete = False
+        Model._request_camera_stop(self)
+        self.ask_to_pause_data_thread = False
+        pause_event = getattr(self, "pause_data_event", None)
+        if pause_event is not None:
+            pause_event.set()
+        self.logger.exception("Camera acquisition failed")
+        events = getattr(self, "event_queue", None)
+        if events is not None:
+            events.put(("warning", f"Camera acquisition failed: {error}"))
+
+    def _finish_camera_acquisition(
+        self, primary_error: Optional[Exception] = None
+    ) -> None:
+        """Finish cleanup before GUI notification, preserving the first failure."""
+        self.stop_acquisition = True
+        Model._request_camera_stop(self)
+        pause_lock = getattr(self, "pause_data_ready_lock", None)
+        if pause_lock is not None and pause_lock.locked():
+            pause_lock.release()
+        pause_event = getattr(self, "pause_data_event", None)
+        if pause_event is not None:
+            pause_event.set()
+        try:
+            self.end_acquisition()
+        except Exception:
+            if primary_error is None:
+                raise
+            self.logger.exception("Cleanup also failed after acquisition error")
+        finally:
+            self.show_img_pipe.send("stop")
+
     def run_data_process(
         self, num_of_frames: Optional[int] = 0, data_func: Optional[callable] = None
     ) -> None:
@@ -1885,123 +1936,115 @@ class Model:
         last_frame_rate_update_ns = time.perf_counter_ns()
         accumulated_durations_ns = []
 
-        # main data acquisition loop
-        while not self.stop_acquisition or self._should_drain_signal_completed_frames():
-            if self.ask_to_pause_data_thread:
-                self.pause_data_ready_lock.release()
-                self.pause_data_event.clear()
-                self.pause_data_event.wait()
-                wait_num = self.camera_wait_iterations
-            start_time = time.perf_counter_ns()
-            frame_ids = self.active_microscope.camera.get_new_frame()
-
-            # if there is at least one frame available, proceed. Else, wait and retry
-            if not frame_ids:
-                self.logger.debug(
-                    "Frame acquisition delayed. Attempt "
-                    f"{self.camera_wait_iterations - wait_num + 1}/"
-                    f"{self.camera_wait_iterations}. Remaining: {wait_num}. "
-                    f"Expected cause: External trigger not received."
-                )
-                wait_num -= 1
-
-                # poll_frame() can return immediately instead of blocking for
-                # timeout_ms if the camera backend reports "no acquisition active"
-                # rather than "still waiting for data" (e.g. PVCAM before an
-                # external trigger has arrived). Without a sleep here, the retry
-                # budget below can be exhausted in well under a millisecond,
-                # leaving no real time for the trigger to actually arrive.
-                time.sleep(0.1)
-
-                # If no frames received within the wait limit, abort acquisition
-                if wait_num <= 0:
-                    error_statement = (
-                        "CAMERA TIMEOUT ERROR: Acquisition aborted.\n\n"
-                        "The camera failed to deliver a frame within the expected "
-                        "time window. "
-                        "This typically indicates:\n"
-                        "  • Missing or misconfigured external trigger signal\n"
-                        "  • Data acquisition card (DAQ) not properly configured\n"
-                        "  • Camera trigger settings mismatch\n\n"
-                        "Please verify:\n"
-                        "  1. External trigger cable is connected\n"
-                        "  2. DAQ trigger output is configured and active\n"
-                        "  3. Camera trigger mode matches DAQ output settings"
-                    )
-                    self.event_queue.put(("warning", error_statement))
-                    self.logger.debug(error_statement)
-                    break
-                continue
-
-            # If more than one frame is received, adjust duration accordingly
-            duration = (time.perf_counter_ns() - start_time) / len(frame_ids)
-            self.logger.performance(
-                json.dumps(
-                    {
-                        "kind": "Acquire Image",
-                        "duration_ns": duration,
-                        "timestamp": time.time(),
-                    }
-                )
-            )
-
-            # Accumulate duration for frame rate calculation
-            accumulated_durations_ns.append(duration)
-
-            # Send frame rate to GUI at ~10 Hz max
-            current_time_ns = time.perf_counter_ns()
-            if (
-                current_time_ns - last_frame_rate_update_ns
-                >= frame_rate_update_interval_ns
-            ):
-                if accumulated_durations_ns:
-                    avg_duration_ns = sum(accumulated_durations_ns) / len(
-                        accumulated_durations_ns
-                    )
-                    if avg_duration_ns > 0:
-                        frame_rate = 1e9 / avg_duration_ns
-                        self.event_queue.put(("frame_rate", frame_rate))
-                    accumulated_durations_ns.clear()
-                last_frame_rate_update_ns = current_time_ns
-
-            acquired_frame_num += len(frame_ids)
-
-            # reset wait_num
-            wait_num = self.camera_wait_iterations
-
-            # ImageWriter to save images
-            if data_func:
-                data_func(frame_ids)
-
-            if hasattr(self, "data_container") and not self.data_container.end_flag:
-                if self.data_container.is_closed:
-                    self.logger.info("Data container is closed.")
-                    self.stop_acquisition = True
-                    break
-
-                self.data_container.run(frame_ids)
-
-            # show image
-            self.logger.info(f"Sending image to the controller: {frame_ids[-1]}")
-            self.show_img_pipe.send(frame_ids[-1])
-
-            if count_frame and acquired_frame_num >= num_of_frames:
-                self.logger.info("Loop stop condition met.")
-                self.stop_acquisition = True
-
-        self.logger.info("Data thread stopped.")
-        self.logger.info(f"Received frames in total: {acquired_frame_num}")
-
-        # release the lock when the data thread ends
-        if self.pause_data_ready_lock.locked():
-            self.pause_data_ready_lock.release()
-
-        # The GUI can query capabilities as soon as it sees stop. Finish camera
-        # cleanup first, but release the GUI even if cleanup itself fails.
+        primary_error = None
         try:
-            self.end_acquisition()
+            # main data acquisition loop
+            while (
+                not self.stop_acquisition
+                or self._should_drain_signal_completed_frames()
+            ):
+                if self.ask_to_pause_data_thread:
+                    self.pause_data_ready_lock.release()
+                    self.pause_data_event.clear()
+                    self.pause_data_event.wait()
+                    wait_num = self.camera_wait_iterations
+                start_time = time.perf_counter_ns()
+                frame_ids = self.active_microscope.camera.get_new_frame()
+
+                # if there is at least one frame available, proceed. Else, wait and retry
+                if not frame_ids:
+                    self.logger.debug(
+                        "Frame acquisition delayed. Attempt "
+                        f"{self.camera_wait_iterations - wait_num + 1}/"
+                        f"{self.camera_wait_iterations}. Remaining: {wait_num}. "
+                        f"Waiting for the selected trigger mode and camera transport."
+                    )
+                    wait_num -= 1
+
+                    # poll_frame() can return immediately instead of blocking for
+                    # timeout_ms if the camera backend reports "no acquisition active"
+                    # rather than "still waiting for data" (e.g. PVCAM before an
+                    # external trigger has arrived). Without a sleep here, the retry
+                    # budget below can be exhausted in well under a millisecond,
+                    # leaving no real time for the trigger to actually arrive.
+                    time.sleep(0.1)
+
+                    # If no frames received within the wait limit, abort acquisition
+                    if wait_num <= 0:
+                        error_statement = (
+                            "CAMERA TIMEOUT ERROR: Acquisition aborted. "
+                            "Check the selected trigger mode, exposure and transport. "
+                            "For External mode also check trigger wiring and DAQ output."
+                        )
+                        self.event_queue.put(("warning", error_statement))
+                        self.logger.debug(error_statement)
+                        break
+                    continue
+
+                # If more than one frame is received, adjust duration accordingly
+                duration = (time.perf_counter_ns() - start_time) / len(frame_ids)
+                self.logger.performance(
+                    json.dumps(
+                        {
+                            "kind": "Acquire Image",
+                            "duration_ns": duration,
+                            "timestamp": time.time(),
+                        }
+                    )
+                )
+
+                # Accumulate duration for frame rate calculation
+                accumulated_durations_ns.append(duration)
+
+                # Send frame rate to GUI at ~10 Hz max
+                current_time_ns = time.perf_counter_ns()
+                if (
+                    current_time_ns - last_frame_rate_update_ns
+                    >= frame_rate_update_interval_ns
+                ):
+                    if accumulated_durations_ns:
+                        avg_duration_ns = sum(accumulated_durations_ns) / len(
+                            accumulated_durations_ns
+                        )
+                        if avg_duration_ns > 0:
+                            frame_rate = 1e9 / avg_duration_ns
+                            self.event_queue.put(("frame_rate", frame_rate))
+                        accumulated_durations_ns.clear()
+                    last_frame_rate_update_ns = current_time_ns
+
+                acquired_frame_num += len(frame_ids)
+
+                # reset wait_num
+                wait_num = self.camera_wait_iterations
+
+                # ImageWriter to save images
+                if data_func:
+                    data_func(frame_ids)
+
+                if hasattr(self, "data_container") and not self.data_container.end_flag:
+                    if self.data_container.is_closed:
+                        self.logger.info("Data container is closed.")
+                        self.stop_acquisition = True
+                        break
+
+                    self.data_container.run(frame_ids)
+
+                # show image
+                self.logger.info(f"Sending image to the controller: {frame_ids[-1]}")
+                self.show_img_pipe.send(frame_ids[-1])
+
+                if count_frame and acquired_frame_num >= num_of_frames:
+                    self.logger.info("Loop stop condition met.")
+                    self.stop_acquisition = True
+
+        except Exception as error:
+            primary_error = error
+            Model._abort_camera_acquisition(self, error)
+            raise
         finally:
-            self.show_img_pipe.send("stop")
+            self.logger.info("Data thread stopped.")
+            self.logger.info(f"Received frames in total: {acquired_frame_num}")
+            Model._finish_camera_acquisition(self, primary_error)
 
     def _should_drain_signal_completed_frames(self) -> bool:
         """Return True when finite acquisition data should drain after signal stop."""
@@ -2071,36 +2114,45 @@ class Model:
             Terminates when acquisition stops.
         """
 
-        acquired_frame_num = 0
+        try:
+            acquired_frame_num = 0
 
-        while not self.stop_acquisition:
-            frame_ids = (
-                microscope.camera.get_new_frame()
-            )  # This is the 500 ms wait for Hamamatsu
-            self.logger.info(
-                f"Running data process, getting frames {frame_ids} from "
-                f"{microscope.microscope_name}"
-            )
-            # if there is at least one frame available
-            if not frame_ids:
-                continue
+            while not self.stop_acquisition:
+                frame_ids = (
+                    microscope.camera.get_new_frame()
+                )  # This is the 500 ms wait for Hamamatsu
+                self.logger.info(
+                    f"Running data process, getting frames {frame_ids} from "
+                    f"{microscope.microscope_name}"
+                )
+                # if there is at least one frame available
+                if not frame_ids:
+                    continue
 
-            # Leave it here for now to work with the current ImageWriter workflow
-            # Will move it feature container later
-            if data_func:
-                data_func(frame_ids)
+                # Leave it here for now to work with the current ImageWriter workflow
+                # Will move it feature container later
+                if data_func:
+                    data_func(frame_ids)
 
-            # show image
-            self.logger.info(
-                f"Navigate Model - Sent through pipe{frame_ids[0]} -- "
-                f"{microscope.microscope_name}"
-            )
-            show_img_pipe.send(frame_ids[-1])
-            acquired_frame_num += len(frame_ids)
+                # show image
+                self.logger.info(
+                    f"Navigate Model - Sent through pipe{frame_ids[0]} -- "
+                    f"{microscope.microscope_name}"
+                )
+                show_img_pipe.send(frame_ids[-1])
+                acquired_frame_num += len(frame_ids)
 
-        show_img_pipe.send("stop")
-        self.logger.info("Data thread stopped.")
-        self.logger.info(f"Received frames in total: {acquired_frame_num}")
+        except Exception as error:
+            Model._abort_camera_acquisition(self, error)
+            close_series = getattr(microscope.camera, "close_image_series", None)
+            if callable(close_series):
+                try:
+                    close_series()
+                except Exception:
+                    self.logger.exception("Secondary camera cleanup also failed")
+            raise
+        finally:
+            show_img_pipe.send("stop")
 
     @suspend_stage_polling
     def prepare_acquisition(self, turn_off_flags: bool = True) -> bool:
@@ -2234,14 +2286,16 @@ class Model:
                 if self.available_image_count > 0:
                     self.grab_image(getattr(self.image_writer, "save_image", None))
                 self.active_microscope.daq.wait_acquisition_done()
-        except:  # noqa
-            self.active_microscope.turn_off_lasers()
+        except Exception:
             self.stop_acquisition = True
+            self.stop_send_signal = True
+            self.signal_acquisition_complete = False
+            Model._request_camera_stop(self)
+            log_error = getattr(self.logger, "exception", None)
+            if callable(log_error):
+                log_error("DAQ trigger or synchronous camera read failed")
             self.event_queue.put(
-                (
-                    "warning",
-                    "An error happened. Please read the log files for details!",
-                )
+                ("warning", "An error happened. Please read the log files for details!")
             )
             return
         finally:
@@ -2287,9 +2341,8 @@ class Model:
                 wait_num -= 1
                 if wait_num <= 0:
                     error_statement = (
-                        "Acquisition aborted due to camera time out "
-                        "error. Please verify that the external "
-                        "trigger is connected and configured properly."
+                        "Camera timeout: check the selected trigger source, "
+                        "exposure duration and transport status."
                     )
 
                     self.logger.debug(error_statement)
@@ -2343,6 +2396,19 @@ class Model:
         self.get_stage_position()
 
     def run_acquisition(self) -> None:
+        """Run one feature pass and close synchronous capture on every exit."""
+        primary_error = None
+        try:
+            Model._run_acquisition(self)
+        except Exception as error:
+            primary_error = error
+            Model._abort_camera_acquisition(self, error)
+            raise
+        finally:
+            if not self.is_data_thread_on:
+                Model._finish_camera_acquisition(self, primary_error)
+
+    def _run_acquisition(self) -> None:
         """Run acquisition along with a feature list one time.
 
         Returns
@@ -2373,12 +2439,6 @@ class Model:
             if not self.stop_acquisition and not self.stop_send_signal:
                 self.signal_acquisition_complete = True
             self.stop_acquisition = True
-
-        if not self.is_data_thread_on:
-            try:
-                self.end_acquisition()
-            finally:
-                self.show_img_pipe.send("stop")
 
     def reset_feature_list(self) -> None:
         """Reset live mode feature list."""

@@ -195,6 +195,13 @@ class CameraBase(ABC):
         self._offset, self._variance = None, None
         self.get_offset_variance_maps()
 
+    def request_acquisition_stop(self) -> None:
+        """Cancel acquisition waits before worker joins, without freeing buffers.
+
+        Backends with pending software commands override this nonblocking hook.
+        Final device cleanup remains in close_image_series().
+        """
+
     def get_output_trigger_capabilities(self) -> dict:
         """Return an unavailable timing-output panel for unsupported adapters."""
         return {"supported": False, "connectors": {}, "shared": {}}

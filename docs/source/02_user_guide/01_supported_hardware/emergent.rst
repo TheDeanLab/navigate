@@ -7,7 +7,10 @@ Emergent HZ-21000-G
 4.06.01 and the Zeus NIC. The adapter uses the standard camera controls,
 shared-camera connection factory and SyntheticDAQ software-trigger hook.
 Software tests cover acquisition, settings, ownership, failures and saved images.
-Physical camera operation, row ordering and timing remain unqualified.
+Physical software-triggered Mono8/Mono10 capture, saved Single, bounded Live,
+Stop and reopen were exercised on 2026-12-07 with an HZ-21000GM reporting firmware
+3.49. Spatial row ordering, deterministic timing and maximum throughput remain
+subject to commissioning.
 
 Install the optional binding
 ----------------------------
@@ -35,6 +38,9 @@ Install the optional binding
    compiler's structure layouts and checks compiled/runtime versions before
    discovery. Building the extension performs no acquisition.
 
+   Rebuild the extension after binding-definition changes; commissioning added
+   the vendor missing-node and converted-monochrome format constants.
+
    Do not substitute the vendor's unmodified ``EVT_Py`` example: the downloaded
    example declares a 16-bit frame identifier while its current C header declares
    64 bits, shifting image pointers. **navigate** uses the C facade
@@ -47,7 +53,9 @@ Create a separate profile with ``NAVIGATE_HOME=/path/to/emergent-test-profile``.
 Use the configurator to create a microscope with virtual DAQ, stage, lasers,
 shutter, filter wheel, galvos, remote focus and zoom. Then select
 :guilabel:`Emergent HZ-21000-G` for its camera. Keep the serial as a quoted string
-and select the exact compiled extension. This fragment belongs under that
+and select the exact compiled extension. Use the serial returned by SDK discovery;
+the commissioned camera reports ``2017643`` although its invoice prints
+``02017643``. Its firmware model string is ``HZ-21000GM``. This fragment belongs under that
 microscope:
 
 .. code-block:: yaml
@@ -86,7 +94,9 @@ Supported behavior and limits
   delivered frame. Missing frames fail after exposure plus the configured margin;
   ambiguous commands are never retried automatically.
 * Mono8 becomes uint8; unpacked Mono10 becomes right-aligned uint16 with ten
-  meaningful bits. Packed formats, binning beyond 1x1, rolling-shutter modes and
+  meaningful bits. The vendor conversion returns left-aligned Mono16; the
+  adapter validates its six low bits and shifts back after row reordering.
+  Packed formats, binning beyond 1x1, rolling-shutter modes and
   external triggering are rejected. Frame receipts and continuous slab capture
   are not advertised.
 * ROI limits/increments are read from the camera. Exposure is seconds in
@@ -120,3 +130,18 @@ counts, memory and errors. These results are separate from fake-SDK software tes
 The implementation plan in
 ``docs/superpowers/plans/2026-12-07-emergent-camera-integration.rst`` records the
 reviewed vendor sources and hardware acceptance criteria.
+
+Initial hardware results (2026-12-07)
+-------------------------------------
+
+At 1 ms exposure and a configured 10 Hz frame rate, 100 software triggers each
+produced 100 consecutive frames at 640 x 480 in Mono8 and Mono10. Three full-frame
+5120 x 4096 test-pattern images in each format passed range checks. Mono10
+normalization produced values within 0--1023. These were paced CPU-memory tests,
+not a maximum-throughput benchmark.
+
+The headless acquisition model saved a Single image, delivered twelve Live
+frames across an eight-slot ring, stopped in approximately 0.36 seconds and
+released the camera for a subsequent open. All auxiliary devices were synthetic.
+The TIFF writer's shaped-axes metadata warning remains; pixel readback passed,
+but downstream multidimensional metadata compatibility was not established.

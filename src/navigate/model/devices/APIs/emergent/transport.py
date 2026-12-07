@@ -40,6 +40,7 @@ class EmergentConnection:
             }
             if connection.identity["model"] not in (
                 "HZ-21000-G",
+                "HZ-21000GM",
                 "HZ-21000-G-M",
                 "HZ-21000-G-M-E2",
             ):

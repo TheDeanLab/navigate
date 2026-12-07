@@ -32,8 +32,9 @@ class SDKError(RuntimeError):
 class NativeFrame:
     """A borrowed SDK buffer; the allocation owner is retained separately."""
 
-    def __init__(self, sdk: SDK, pointer: Any) -> None:
+    def __init__(self, sdk: SDK, pointer: Any, *, converted: bool = False) -> None:
         self.sdk, self.pointer = sdk, pointer
+        self.converted = converted
 
     @property
     def frame_id(self) -> int:
@@ -52,6 +53,12 @@ class NativeFrame:
             if dtype.itemsize == 1
             else self.sdk.lib.GVSP_PIX_MONO10
         )
+        if self.converted:
+            expected = (
+                self.sdk.lib.CONVERT_PIX_MONO8
+                if dtype.itemsize == 1
+                else self.sdk.lib.CONVERT_PIX_MONO16
+            )
         row_bytes = width * dtype.itemsize
         # Only infer tight packing when the full payload proves it. A missing
         # stride with padded rows must never silently become a different image.
@@ -60,6 +67,9 @@ class NativeFrame:
             if frame.padding_x or frame.bufferSize != height * row_bytes:
                 raise RuntimeError("Ambiguous Emergent row stride")
             stride = row_bytes
+        # Only expose image rows. Vertical padding describes a trailing region;
+        # it does not shift imagePtr or enlarge the borrowed NumPy view. HZ ROI
+        # frames can report nonzero padding_y with a tightly packed image buffer.
         required = (height - 1) * stride + row_bytes
         if (
             (frame.size_y, frame.size_x) != shape
@@ -68,7 +78,6 @@ class NativeFrame:
             or stride % dtype.itemsize
             or frame.bufferSize < required
             or frame.imagePtr == ffi.NULL
-            or frame.padding_y
             or frame.trailer_size_y
         ):
             raise RuntimeError(
@@ -160,7 +169,7 @@ class SDK:
         try:
             self.call("EVT_CameraGetParamAttr", self.handle, name.encode(), attr)
         except SDKError as error:
-            if error.code == self.lib.EVT_ERROR_GENICAM_NOT_MATCH:
+            if error.code == self.lib.EVT_ERROR_SRCH:
                 return {"available": False}
             raise
         info = {
@@ -287,7 +296,7 @@ class SDK:
                 else self.lib.EVT_FRAME_BUFFER_DEFAULT
             ),
         )
-        return NativeFrame(self, frame)
+        return NativeFrame(self, frame, converted=not receive)
 
     def free(self, frame: NativeFrame) -> None:
         self.call(

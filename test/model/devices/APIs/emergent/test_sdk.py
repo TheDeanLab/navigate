@@ -18,10 +18,13 @@ def sdk():
     sdk.handle = 1
     sdk.lib = SimpleNamespace(
         EVT_ERROR_AGAIN=11,
+        EVT_ERROR_SRCH=3,
         EVT_ERROR_DEVICE_LOST_CONNECTION=272,
         EVT_ERROR_GENICAM_NOT_MATCH=281,
         GVSP_PIX_MONO8=1,
         GVSP_PIX_MONO10=3,
+        CONVERT_PIX_MONO8=0x21084001,
+        CONVERT_PIX_MONO16=0x21104002,
     )
     return sdk
 
@@ -89,6 +92,16 @@ def test_padded_native_rows_are_borrowed_read_only(sdk, depth):
     pixels = frame.pixels((3, 3), dtype)
     np.testing.assert_array_equal(pixels, data[:, :3])
     assert not pixels.flags.writeable
+    pointer.padding_y = 3653
+    np.testing.assert_array_equal(frame.pixels((3, 3), dtype), data[:, :3])
+    pointer.pixel_type = (
+        sdk.lib.CONVERT_PIX_MONO8 if depth == 8 else sdk.lib.CONVERT_PIX_MONO16
+    )
+    with pytest.raises(RuntimeError, match="format"):
+        frame.pixels((3, 3), dtype)
+    converted = NativeFrame(sdk, pointer, converted=True)
+    np.testing.assert_array_equal(converted.pixels((3, 3), dtype), data[:, :3])
+    pointer.pixel_type = 1 if depth == 8 else 3
     pointer.bufferSize = 1
     with pytest.raises(RuntimeError, match="payload"):
         frame.pixels((3, 3), dtype)
@@ -195,8 +208,9 @@ def test_native_uint32_limits_write_and_readback(sdk):
 
 def test_unavailable_features_are_not_mistaken_for_disconnects(sdk):
     sdk.ffi.cdef("struct EvtParamAttribute { int dataType; int accessMode; };")
-    sdk.lib.EVT_CameraGetParamAttr = lambda *args: 281
+    sdk.lib.EVT_CameraGetParamAttr = lambda *args: 3
     assert sdk.describe("OptionalNode") == {"available": False}
-    sdk.lib.EVT_CameraGetParamAttr = lambda *args: 272
-    with pytest.raises(SDKError):
-        sdk.describe("OptionalNode")
+    for code in (272, 281, 22):
+        sdk.lib.EVT_CameraGetParamAttr = lambda *args: code
+        with pytest.raises(SDKError):
+            sdk.describe("OptionalNode")

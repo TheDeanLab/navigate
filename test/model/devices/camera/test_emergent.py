@@ -429,3 +429,21 @@ def test_initial_pacing_respects_a_slower_saved_frame_rate(camera):
     sdk.values["FrameRate"] = 20
     arm(cam)
     assert cam.minimum_frame_interval == pytest.approx(0.051)
+
+
+def test_observed_model_name_opens_through_factory(monkeypatch):
+    from navigate.model.devices.APIs.emergent import transport
+
+    sdk = FakeSDK()
+    original_get = sdk.get
+    sdk.get = lambda name: (
+        "HZ-21000GM" if name == "DeviceModelName" else original_get(name)
+    )
+    sdk.open = lambda: None
+    monkeypatch.setattr(transport, "SDK", lambda *args: sdk)
+    cam = start_device("scope", config(), "camera")
+    try:
+        assert cam._connection.identity["model"] == "HZ-21000GM"
+    finally:
+        cam.close_camera()
+    assert not Factory._connections

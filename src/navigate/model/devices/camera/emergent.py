@@ -120,6 +120,7 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             "serial_number"
         ] or identity.get("model") not in (
             "HZ-21000-G",
+            "HZ-21000GM",
             "HZ-21000-G-M",
             "HZ-21000-G-M-E2",
         ):

@@ -30,12 +30,15 @@ in the adapter. Keep SDK-specific nodes, error codes and frame lifetimes in the
 transport. Reuse the shared connection factory, format/capability objects,
 software-trigger hooks, image writers and controller event flow.
 
-Prefer classic eSDK's official Python route if the installed ``EVT_Py`` binding
-provides the required operations. Emergent recommends eSDK Pro for new
+Use classic eSDK through a small header-compiled binding to its C facade,
+``libEmergentCameraC.so``. Static inspection of the downloaded package found
+an incompatible frame declaration in its bundled ``EVT_Py`` example; the exact
+evidence is recorded below. Treat that example as reference material. Emergent
+recommends eSDK Pro for new
 applications, and Pro uses a C++ client/server and processing-pipeline runtime.
 The proposed choice follows **navigate**'s existing direct camera ownership and
-Python model process. Confirm the binding's distribution terms, API coverage,
-threading and maintenance status before finalizing it. Pro's reduced-resolution
+Python model process. Keep vendor headers/libraries external and confirm their
+distribution terms and supported threading contract. Pro's reduced-resolution
 RGBA preview API cannot supply the quantitative image arrays this integration
 requires. Sources are `Vendor Quick Start`_, `SDK examples`_, `Pro architecture`_
 and `Pro Camera API`_.
@@ -75,24 +78,82 @@ helpers while implementing Emergent's own SDK semantics.
 1. Establish the installed SDK contract
 ---------------------------------------
 
+Downloaded package review
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On 2026-12-07 the authenticated vendor download delivered
+``eSDK_4_06_01_eCap_2_14_02_Ubuntu_24_04_6_8_0_x64.zip`` (98,720,965 bytes),
+although the website labels the selection 4.06.02. The archive's SHA-256 is
+``ae0ae3299c67a0cdb73a24581ba52a67535e16337396f27881ff27924297eb95``.
+``Release_Notes.txt:1`` identifies installer 4.06.01.21402, and
+``eSDK/include/esdk.h:9`` identifies SDK 4.06.01. ZIP integrity validation passed;
+the DEB was extracted for inspection without installation or SDK execution.
+The original and extraction are under
+``/home/mindspan/Downloads/emergent-2026-12-07/``; the extracted vendor root is
+``extracted/opt/EVT/``. Paths below refer to that root.
+
+The current C header ``eSDK/include/EmergentCameraC.h:62`` declares a 64-bit
+``frame_id``. The bundled Python CFFI declaration in
+``eSDK/Examples/EVT_Py/EVT_Py/_eSDK_cffi/_eSDK_cffi_loader.py:96`` still uses
+``unsigned short``. Hardware-free compiler assertions established the native
+header layout; the Python declaration has a different layout on this x86-64 host:
+
+=============================== ========== ==============
+Layout item                     C header   Python example
+=============================== ========== ==============
+Frame size (bytes)               344        336
+``frame_id`` byte offset         40         36
+``imagePtr`` byte offset         48         40
+``privateData`` byte offset      88         80
+=============================== ========== ==============
+
+This undersizes the Python allocation and shifts pointer fields. Do not run the
+unmodified Python acquisition example. Build a minimal optional CFFI API-mode
+binding or compiled shim against ``EmergentCameraC.h`` so the compiler determines
+layouts. Verify all exposed structures, field offsets, handle types and loaded
+SDK identity before frame operations. An ABI mismatch must fail before opening
+a camera. Preserve vendor files unchanged.
+
+The Python example has no packaging metadata; its import is
+``from EVT_Py import EVT_Py``. Its README says tested with Python 3.10 and lists
+cffi/Pillow, with numba for GPU examples. Its CPU transport uses cffi and the
+standard library. Its loader resolves
+``EMERGENT_DIR/eSDK/lib/libEmergentCameraC.so``. It omits UInt32 increments,
+feature attributes, general string values and SDK version access, and reduces
+all nonzero results to string-only exceptions. The C facade supplies these
+functions and numerical statuses. The Navigate binding should expose them
+directly, with optional build dependencies and lazy connection-time loading.
+This avoids making the example's import tree or private members a dependency.
+
+Installation and hardware qualification
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The package's Zeus path is ``install_eSdk.sh -i EVT`` and module ``evt_nic``
+(driver source 3.1.1, PCI driver name ``evt_nic_driver``). Static inspection found
+two prerequisites for this host: its current ``/proc/cmdline`` includes
+``iommu=pt``, explicitly unsupported for EVT NICs by ``eSDK/doc/readme.txt:102``;
+and Secure Boot is enabled, while the EVT install path builds/loads an unsigned
+module without DKMS or signing. Resolve translated-IOMMU compatibility with the
+workstation's other devices and trusted module signing before driver loading.
+Installation remains a separate operator setup step. The package describes the
+Emergent NIC transport as GVSP; establish the actual path during commissioning.
+
 After the operator configures Emergent software, record the original installer
 path and SHA-256, eSDK version, kernel, NIC module/version/signer, firmware,
 actual camera serial/model, link speed and relevant camera XML identity. Verify
 the target camera by its string serial, preserving its leading zero.
 
-Inspect ``/opt/EVT/eSDK/Examples/EVT_Py`` and the installed headers/examples.
-The public Python example requires Python 3.10 or newer. This workstation's
-Navigate environment reports Python 3.12.3, while Navigate's project metadata
-still permits Python 3.9.7. Make SDK-specific requirements optional and give a
-clear connection-time error on incompatible environments. Establish the actual
-runtime dependencies from the binding's code before adding an optional extra.
+Compare the installed headers/libraries with the reviewed archive. This
+workstation's Navigate environment reports Python 3.12.3, while Navigate's project
+metadata still permits Python 3.9.7. Test the optional binding against the project's
+supported environments and give a clear connection-time error if unavailable.
 
 Resolve these concrete questions from the installed package and a small SDK
 probe before implementing the adapter:
 
-* Importable Python module, callable signatures, library search rules and
-  supported eSDK versions. Verify native handles and frame layouts against the
-  headers. Public C++ examples alone cannot establish a direct ctypes ABI.
+* Compile/link requirements, runtime library search and supported eSDK versions.
+  Compare the compiled binding's ABI with the installed headers and inspect
+  native dependency resolution before any camera call.
 * Camera enumeration/open and typed feature access, including enums, limits,
   increments and units. Determine the exact software-trigger node names.
 * Whether frame waits release the GIL and whether trigger/read/stop operations
@@ -100,10 +161,13 @@ probe before implementing the adapter:
 * SDK frame completeness, byte length, row stride, counter width, timestamp
   units, unpacked Mono10 alignment and any camera-ready indication.
 
-If EVT_Py lacks required capabilities, implement the smallest native bridge
-against the installed headers and document its optional build requirements.
-Choose that only after testing the vendor binding. Store vendor distributions
-outside Git and keep application code in the Navigate repository.
+CFFI permits native calls to run without the Python GIL; that does not establish
+SDK thread safety. Begin with finite receive polls serialized with control calls
+under one per-connection lock, releasing it between polls so triggers and Stop
+can proceed. Bound lock acquisition and test fairness under load. If that cannot
+meet the acquisition contract, use one SDK worker with explicit commands and
+bounded shutdown. Store vendor distributions outside Git and keep application
+code in the Navigate repository.
 
 Acceptance is a reproducible software-triggered SDK capture on serial
 ``02017643``, with exact settings and buffer-lifetime behavior recorded.
@@ -120,14 +184,21 @@ The connection owns the SDK camera, stream and a bounded receive pool. Use
 counted leases for multiple microscope references and an exclusive active-owner
 token for configuration/acquisition. Serialize shared parameter transactions.
 Cover partial open, constructor failure, duplicate close, last-owner release,
-failed cleanup and subsequent reopen. Retain ownership of any buffer whose
-return/free operation failed until cleanup is resolved.
+failed cleanup and subsequent reopen. Track allocated-buffer owners independently
+from temporary received-frame wrappers. Classify cleanup results by documented
+effect: ``EVT_CameraCloseStream`` stops the stream and ``EVT_ReleaseFrameBuffer``
+releases memory even when they return ``EVT_ERROR_DEVICE_LOST_CONNECTION``
+(``EmergentCameraAPIs.h:703,738``). Mark these resources released to avoid double
+free; retain ownership only where the result leaves cleanup genuinely uncertain.
 
 Wrap the installed equivalents of ``EVT_ListDevices``, ``EVT_CameraOpen``, typed
 parameter get/set/range functions, command execution, stream open/close,
-allocation/queue/get/release and camera close. Error messages should include
+allocation/queue/get/release, line conversion and camera close. Use the C facade's
+opaque ``Camera_Handle`` and typed feature metadata. Error messages should include
 operation, node where applicable, serial and SDK error code. Ordinary poll
 timeouts remain distinct from disconnects, corrupt frames and invalid settings.
+``EVT_CameraGetFrame`` uses milliseconds and returns ``EVT_ERROR_AGAIN`` for
+an ordinary finite empty poll. Never use ``EVT_INFINITE`` during acquisition.
 Sources are `Connection API`_, `Frame API`_ and `Error codes`_.
 
 3. Map settings to CameraBase
@@ -174,9 +245,13 @@ runtime discovery establishes the connected unit's capabilities. Source is the
 
 Configure the vendor's AS-B recipe with ``AcquisitionMode=MultiFrame``,
 ``TriggerMode=On``, ``TriggerSource=Software``, ``AcquisitionFrameCount=1`` and
-PTP disabled, using the installed enum values and readbacks. Queue receive
-buffers and arm with ``AcquisitionStart`` in the order established by the SDK
-examples. The vendor describes continued arming until ``AcquisitionStop``.
+PTP disabled, using the installed enum values and readbacks. Explicitly select
+and read back ``TriggerSelector=AcquisitionStart`` for this AS-B mode if exposed;
+reject incompatible firmware semantics. The bundled AcquisitionControl example
+also demonstrates a different ``FrameStart`` selection with per-frame rearming,
+so do not inherit a saved selector or copy its acquisition loop blindly. Open
+the host stream, allocate and queue ZERO_COPY receive buffers, then arm with
+``AcquisitionStart``. The vendor describes continued arming until ``AcquisitionStop``.
 Verify repeated triggers on this firmware. Sources are `Software trigger modes`_
 and `AcquisitionStart`_.
 
@@ -218,12 +293,32 @@ shared memory before requeueing the native buffer. Implement ``get_new_frame()``
 with completed ring-slot indices, bounded empty polls, and explicit fatal errors.
 Validate width, height, format, padding, stride, payload size and writable target
 dtype. Test native little-endian alignment and the entire Mono10 numerical range.
+``bufferSize`` is valid payload bytes, not allocated capacity; there is no generic
+completeness flag in this frame structure. Check the receive result and payload
+contract explicitly.
+
+Qualify HZ-21000 line ordering. The installed SDK documents model-specific line
+reordering and passes a camera reorder handle into ``EVT_FrameConvert``; the
+Python conversion example does this even for monochrome frames. Determine which
+reordering the Zeus/firmware path already performs, then apply vendor conversion
+exactly once as needed, preserving pixel depth. Allocate any conversion target
+as a separate DEFAULT buffer and include it in the memory budget. A structured
+test pattern or known spatial target must verify row ordering in addition to
+shape and dtype.
+
+Check requeue status before publishing a completed Navigate slot. The header
+documents ``EVT_ERROR_BADFD`` from ``EVT_CameraQueueFrame`` as a warning that
+new data overwrote the received frame. Discard the suspect destination and report
+lost integrity. Establish whether that warning also confirms requeue before
+attempting recovery, so the same native buffer is not returned twice.
 
 Track delivered frame identifiers using the actual installed SDK's counter
 width, including wraparound, duplicate frames and gaps. Label timestamp units
-and origin only when established. The public structure documents a 16-bit frame
-ID and multiple timestamp fields with different meanings. Source is
-`Frame structures`_.
+and origin only when established. The downloaded C header has a 64-bit frame ID;
+the public structure page and bundled Python declaration still describe 16 bits.
+Keep the ABI field width separate from the camera/wire counter's actual rollover
+semantics. Timestamp fields have different meanings. Sources are the downloaded
+headers and `Frame structures`_.
 
 Keep native pool capacity independent of Navigate's destination-ring capacity.
 A full Mono8 frame is 20 MiB, and a uint16 Mono10 image is 40 MiB. The existing
@@ -231,10 +326,17 @@ A full Mono8 frame is 20 MiB, and a uint16 Mono10 image is 40 MiB. The existing
 alone. Start commissioning with a supported small ROI and explicitly budget both
 rings. Proposed initial settings are four SDK buffers and sixteen Navigate
 slots, subject to vendor minimums and measured memory use.
+The packaged Linux IOMMU instructions specify up to 2 GB for the SDK ringbuffer;
+this is separate from Navigate's shared-memory destination ring.
 
 ``close_image_series()`` stops accepting commands, completes or cancels the
-bounded receive path according to the SDK, closes the stream and releases owned
-buffers. It is repeatable after normal capture and partial failure.
+bounded receive path according to the SDK. Follow the installed example's normal
+order: AcquisitionStop, bounded drain to ``EVT_ERROR_AGAIN``, release the original
+allocated buffers, then close the host stream. Drain must also terminate on a
+deadline or fatal error; the sample's unbounded loop is not suitable for failure
+handling. Implement explicit partial-start/disconnection paths according to the
+documented resource effects. Cleanup is repeatable after normal capture and
+partial failure.
 ``close_camera()`` releases its lease. SDK memory can only be freed after DMA and
 receiver access are resolved.
 
@@ -277,11 +379,12 @@ tests under ``test/model/devices/APIs/emergent/`` and
 ``test/model/devices/camera/test_emergent.py``, then extend existing startup,
 shared-camera, buffer-format, synthetic-DAQ and stop-notification tests.
 
-Required cases include missing SDK, incompatible binding, explicit serial/model
+Required cases include missing SDK, incompatible native layouts, explicit serial/model
 selection, owner conflicts, all software-mode readbacks, exposure units and
 rounding, ROI increments and rollback, unsupported saved settings, dtype changes,
 early/rejected/ambiguous triggers, finite receive timeouts, corrupt/short frames,
-padding, frame-counter wrap/gaps, ring wrap, requeue failure, partial start,
+padding, line reordering, frame-counter wrap/gaps, ring wrap, overwrite warnings,
+requeue failure, documented disconnect cleanup, partial start,
 stop while waiting and repeated reopen. A fake-SDK pipeline test must reach the
 camera through ``start_device()``, trigger through SyntheticDAQ, and save/read
 back exact image values through an existing writer.
@@ -298,8 +401,8 @@ restore affected camera settings where safely supported.
 4. Run Navigate Single and save/readback, then bounded Live start/stop cycles and
    a finite saved sequence through its normal controls.
 5. Repeat full-frame Mono8 and unpacked Mono10. Verify array/file dtype, geometry,
-   meaningful bit depth, counts and pixel equality. A camera test pattern, if
-   available, can strengthen alignment checks and must be identified in evidence.
+   meaningful bit depth, counts and pixel equality. Use an identified camera test
+   pattern or spatial target to verify row order and numerical alignment.
 6. Measure sustainable software-trigger rate and memory use with saving enabled.
    A failure is recorded with its settings and counts before changing one factor.
 
@@ -326,12 +429,31 @@ portable instructions, instrument snapshots and dated observations distinct.
 Completion requires correct Single/Live/finite recording on this camera, verified
 software triggering, working idle controls, responsive stop/restart, clear
 failures, passing relevant automated tests and reproducible installation notes.
-The remaining SDK-dependent decisions are the usable Python binding, exact
-firmware node capabilities, safe concurrency/cleanup, and measured timing.
+The remaining SDK-dependent decisions are the installed binary's ABI agreement,
+exact firmware node capabilities, line-order behavior, safe concurrency/cleanup,
+and measured timing. Stream close/reopen without closing the camera is an explicit
+regression case: this package's release notes describe a related RoCE fix.
 
 Sources reviewed on 2026-12-07
 ------------------------------
 
+Downloaded source: `Emergent eSDK download`_. The archive identity and extraction
+root are recorded in section 1. Specific local evidence under ``eSDK/``:
+
+* ``include/EmergentCameraC.h``: C facade, frame layout, version/feature access,
+  ``EVT_GetLinesReorderHandle`` and ``EVT_FrameConvert``.
+* ``include/EmergentCameraAPIs.h:86,703,738,753,763``: line ordering, cleanup
+  guarantees, overwrite warning and finite receive semantics.
+* ``include/EmergentCamera.h:239,269``: HZ-21000 reordering and NIC stream factors.
+* ``include/emergentframebase.h:38``: valid payload length.
+* ``Examples/EVT_Py/EVT_Py/_eSDK_cffi/``: example binding and library resolution.
+* ``Examples/EVT_Py/examples/EVT_Py_convert.py:68``: monochrome conversion.
+* ``Examples/EVT_BenchmarkHS/EVT_BenchmarkHS.cpp:124,251,451``: stream/buffer
+  preparation, repeated software commands and normal drain/free/close order.
+* ``Examples/EVT_AcquisitionControl/EVT_AcquisitionControl.cpp:115,132,231``:
+  exposure UInt32 limits/increments and alternative selector/rearm semantics.
+
+.. _Emergent eSDK download: https://emergentvisiontec.com/software/esdk/
 .. _Vendor Quick Start: https://docs.emergentvisiontec.com/software/quick-start-guide-overview
 .. _SDK examples: https://docs.emergentvisiontec.com/software/example-code
 .. _Pro architecture: https://docs.emergentvisiontec.com/software/esdk-pro-programmers-guide-overview

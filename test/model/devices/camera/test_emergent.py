@@ -544,3 +544,29 @@ def test_armed_exposure_confirmation_uses_readback_not_writable_limits(camera):
         cam.set_exposure_time(0.002)
     cam.generate_new_frame()
     assert cam.get_new_frame() == [0]
+
+
+def test_adaptive_rate_respects_reciprocal_exposure_limit(camera):
+    cam, sdk, *_ = camera
+    cam._frame_rate_limit = 0
+    describe = sdk.describe
+
+    def reciprocal_limits(name):
+        result = dict(describe(name))
+        if name == "FrameRate":
+            result.update(minimum=1, maximum=1000, increment=1)
+        elif name == "Exposure":
+            result.update(
+                minimum=1, maximum=1000000 // sdk.get("FrameRate") - 2, increment=1
+            )
+        return result
+
+    sdk.describe = reciprocal_limits
+    cam.set_exposure_time(0.001)
+    assert sdk.get("FrameRate") == 998
+    assert sdk.get("Exposure") == 1000
+    assert sdk.describe("Exposure")["maximum"] >= 1000
+    arm(cam)
+    assert cam.set_exposure_time(0.001)
+    cam.generate_new_frame()
+    assert cam.get_new_frame() == [0]

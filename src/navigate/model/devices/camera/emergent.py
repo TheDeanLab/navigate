@@ -459,7 +459,27 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                 (target - limits["minimum"]) // max(1, limits["increment"])
             ) * max(1, limits["increment"])
             self._sdk.set("FrameRate", target)
-            if self._sdk.get("Exposure") != value:
+            if self._sdk.describe("Exposure")["maximum"] < value:
+                # Firmware 3.49's advertised FrameRate maximum can make its
+                # Exposure maximum a few microseconds shorter than requested.
+                # Search legal rate increments; never silently shorten exposure.
+                minimum = limits["minimum"]
+                increment = max(1, limits["increment"])
+                low, high = 0, (target - minimum) // increment
+                while low < high:
+                    middle = (low + high + 1) // 2
+                    self._sdk.set("FrameRate", minimum + middle * increment)
+                    if self._sdk.describe("Exposure")["maximum"] >= value:
+                        low = middle
+                    else:
+                        high = middle - 1
+                self._sdk.set("FrameRate", minimum + low * increment)
+                # Setting a too-fast rate may have clamped Exposure already.
+                self._sdk.set("Exposure", value)
+            if (
+                self._sdk.describe("Exposure")["maximum"] < value
+                or self._sdk.get("Exposure") != value
+            ):
                 raise RuntimeError("Frame rate changed the confirmed exposure")
 
     def set_exposure_time(self, exposure_time: float) -> bool:

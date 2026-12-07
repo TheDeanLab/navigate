@@ -465,7 +465,18 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
     def set_exposure_time(self, exposure_time: float) -> bool:
         with self._connection.lock:
             if self.is_acquiring:
-                if self._exposure_us(exposure_time) == self._sdk.get("Exposure"):
+                # Firmware can narrow the writable range while armed. An exact
+                # repeat of the confirmed readback is a no-op, not a new write.
+                if (
+                    not isinstance(exposure_time, bool)
+                    and math.isfinite(exposure_time)
+                    and math.isclose(
+                        exposure_time,
+                        self.get_exposure_time(),
+                        rel_tol=0,
+                        abs_tol=1e-12,
+                    )
+                ):
                     return True
                 raise RuntimeError("Emergent exposure changes require idle acquisition")
             with self._idle():

@@ -524,3 +524,23 @@ def test_idle_receive_does_not_block_software_command(camera):
     cam.generate_new_frame()
     assert cam._poll_frame() == [0]
     assert calls == [0, 20]
+
+
+def test_armed_exposure_confirmation_uses_readback_not_writable_limits(camera):
+    cam, sdk, *_ = camera
+    cam.set_exposure_time(0.001)
+    arm(cam)
+    describe = sdk.describe
+
+    def armed_limits(name):
+        result = describe(name)
+        if name == "Exposure":
+            result = dict(result, maximum=0, writable=False)
+        return result
+
+    sdk.describe = armed_limits
+    assert cam.set_exposure_time(0.001)
+    with pytest.raises(RuntimeError, match="idle"):
+        cam.set_exposure_time(0.002)
+    cam.generate_new_frame()
+    assert cam.get_new_frame() == [0]

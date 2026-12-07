@@ -52,6 +52,8 @@ logger = logging.getLogger(p)
 class MS2000Controller(TigerController):
     """MS2000 Controller class"""
 
+    scan_family = "ms2000"
+
     def __init__(self, com_port: str, baud_rate: int, verbose: bool = False):
         """Initialize the MS2000 Controller class
 

@@ -32,11 +32,22 @@
 # Standard Imports
 import math
 import logging
-from threading import Lock
+from collections.abc import Iterator
+from functools import wraps
+from multiprocessing.managers import ListProxy
+from threading import Lock, RLock
 import traceback
 import time
-from typing import Any, Optional
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Optional,
+    TypeVar,
+    cast,
+)
 import gc
+import weakref
 
 # Third Party Imports
 import nidaqmx
@@ -51,9 +62,88 @@ from navigate.config.configuration_schema import SettingSpec
 from navigate.tools.waveform_template_funcs import get_waveform_template_parameters
 from navigate.tools.decorators import log_initialization
 
+if TYPE_CHECKING:
+    from navigate.model.devices.daq.ni_native_raster import (
+        NativeEncoderProgram,
+        NINativeRasterExecutor,
+    )
+    from navigate.model.devices.daq.cyclic_program import CyclicProgram
+    from navigate.model.devices.daq.encoder_program import EncoderProgram
+    from navigate.model.devices.daq.ni_cyclic import NICyclicExecutor
+    from navigate.model.devices.daq.ni_encoder import NIEncoderExecutor
+
 # Logger Setup
 p = __name__.split(".")[1]
 logger = logging.getLogger(p)
+
+_static_ownership_lock = RLock()
+_legacy_global_calls = 0
+_legacy_release_uncertain = False
+_encoder_reservations: "dict[object, NIDAQ]" = {}
+_daq_instances: "weakref.WeakSet[NIDAQ]" = weakref.WeakSet()
+_LegacyCallable = TypeVar("_LegacyCallable", bound=Callable[..., Any])
+_SweepExecutor = TypeVar("_SweepExecutor", bound="NIEncoderExecutor | NICyclicExecutor")
+
+
+def _legacy_static_operation(
+    operation: _LegacyCallable,
+) -> _LegacyCallable:
+    """Keep class-call-compatible legacy helpers outside owned sweep sessions."""
+
+    @wraps(operation)
+    def guarded(*args: Any, **kwargs: Any) -> Any:
+        global _legacy_global_calls, _legacy_release_uncertain
+        with _static_ownership_lock:
+            if _encoder_reservations:
+                raise RuntimeError(
+                    "An encoder sweep or cyclic sweep owns the NI DAQ resources"
+                )
+            _legacy_global_calls += 1
+        try:
+            return operation(*args, **kwargs)
+        except BaseException:
+            if operation.__name__ == "wait_for_external_trigger":
+                with _static_ownership_lock:
+                    _legacy_release_uncertain = True
+            raise
+        finally:
+            with _static_ownership_lock:
+                _legacy_global_calls -= 1
+
+    return cast(_LegacyCallable, guarded)
+
+
+def _legacy_operation(operation: _LegacyCallable) -> _LegacyCallable:
+    """Reserve an existing legacy operation without serializing normal callers."""
+
+    @wraps(operation)
+    def guarded(self: "NIDAQ", *args: Any, **kwargs: Any) -> Any:
+        global _legacy_global_calls
+        with self._encoder_ownership_lock:
+            if self._encoder_owner is not None:
+                raise RuntimeError(
+                    "An encoder sweep or cyclic sweep owns this shared NI DAQ"
+                )
+            self._track_legacy_tasks()
+            with _static_ownership_lock:
+                if _encoder_reservations:
+                    raise RuntimeError(
+                        "An encoder sweep or cyclic sweep owns the NI DAQ resources"
+                    )
+                _legacy_global_calls += 1
+            self._legacy_operations += 1
+        try:
+            return operation(self, *args, **kwargs)
+        finally:
+            with self._encoder_ownership_lock:
+                try:
+                    self._track_legacy_tasks()
+                finally:
+                    self._legacy_operations -= 1
+                    with _static_ownership_lock:
+                        _legacy_global_calls -= 1
+
+    return cast(_LegacyCallable, guarded)
 
 
 @log_initialization
@@ -164,9 +254,368 @@ class NIDAQ(DAQBase):
         #: int: trigger reset count
         self.trigger_reset_count = self._get_trigger_reset_count(self.microscope_name)
 
+        #: RLock: Short ownership bookkeeping only; never held during legacy I/O.
+        # All instance and process ownership bookkeeping shares one short gate.
+        # Legacy I/O runs outside it; cross-instance sweeps cannot invert locks.
+        self._encoder_ownership_lock = _static_ownership_lock
+        #: object or None: Exclusive opt-in executor reservation shared by microscopes.
+        self._encoder_owner = None
+        #: NIEncoderExecutor or NICyclicExecutor or None: Retained until safe cleanup.
+        self._sweep_executor: "NIEncoderExecutor | NICyclicExecutor | None" = (
+            None  # noqa: UP037
+        )
+        self._sweep_mode: Optional[str] = None
+        self._legacy_operations = 0
+        self._legacy_task_refs: dict[int, weakref.ReferenceType[Any]] = {}
+        self._legacy_closed_refs: dict[int, weakref.ReferenceType[Any]] = {}
+        self._legacy_uncertain = False
+        with _static_ownership_lock:
+            _daq_instances.add(self)
+
+    def _mark_legacy_release_uncertain(self) -> None:
+        """Permanently withhold release proof after a failed or unobserved clear."""
+        global _legacy_release_uncertain
+        self._legacy_uncertain = True
+        with _static_ownership_lock:
+            _legacy_release_uncertain = True
+
+    def _track_legacy_tasks(self) -> None:
+        """Remember uncertain task lifetime without extending native task ownership."""
+        for identity, reference in tuple(self._legacy_closed_refs.items()):
+            if reference() is None:
+                del self._legacy_closed_refs[identity]
+        for identity, reference in tuple(self._legacy_task_refs.items()):
+            if reference() is None:
+                self._mark_legacy_release_uncertain()
+                del self._legacy_task_refs[identity]
+        tasks = [
+            getattr(self, "camera_trigger_task", None),
+            getattr(self, "master_trigger_task", None),
+            *getattr(self, "analog_output_tasks", {}).values(),
+        ]
+        for task in tasks:
+            if task is None:
+                continue
+            identity = id(task)
+            known = self._legacy_closed_refs.get(identity)
+            if known is not None and known() is task:
+                continue
+            try:
+                self._legacy_task_refs[identity] = weakref.ref(task)
+            except TypeError:
+                # Unknown third-party task wrappers cannot establish release.
+                self._mark_legacy_release_uncertain()
+
+    def _close_legacy_task(self, task: Any) -> None:
+        """Record successful clears, permanently latching any failed close.
+
+        NI clears the Python task handle even when native clear raises. A later
+        close can therefore return successfully without retrying native release.
+        Such a no-op can never restore the sweep factories' ownership proof.
+        """
+        try:
+            task.close()
+        except BaseException:
+            self._mark_legacy_release_uncertain()
+            raise
+        if not hasattr(self, "_encoder_ownership_lock"):
+            return
+        with self._encoder_ownership_lock:
+            identity = id(task)
+            self._legacy_task_refs.pop(identity, None)
+            try:
+                # Prune dead closed refs lazily; GC callbacks must not take locks.
+                self._legacy_closed_refs[identity] = weakref.ref(task)
+            except TypeError:
+                self._mark_legacy_release_uncertain()
+
+    def _configured_ni_outputs(self) -> Iterator[tuple[str, str]]:
+        """Yield independent configured output owners across every microscope."""
+
+        def walk(node: Any, location: str) -> Iterator[tuple[str, str]]:
+            if hasattr(node, "items"):
+                kind = str(node.get("type", "")).lower()
+                if kind == "ni" or kind.startswith("ni."):
+                    for key in ("channel", "channels", "axes_channels", "axes_mapping"):
+                        value = node.get(key)
+                        if isinstance(value, str):
+                            yield value, f"{location}.{key}"
+                        elif value is not None:
+                            channels = (
+                                value.values() if hasattr(value, "values") else value
+                            )
+                            for channel in channels:
+                                if isinstance(channel, str):
+                                    yield channel, f"{location}.{key}"
+                for key, value in node.items():
+                    yield from walk(value, f"{location}.{key}")
+            elif isinstance(node, (list, tuple, ListProxy)):
+                for index, value in enumerate(node):
+                    yield from walk(value, f"{location}[{index}]")
+
+        for name, microscope in self.configuration["configuration"][
+            "microscopes"
+        ].items():
+            for category, definition in microscope.items():
+                if category != "daq":
+                    yield from walk(definition, f"{name}.{category}")
+            switch = microscope.get("daq", {}).get("laser_port_switcher")
+            if isinstance(switch, str) and switch.strip():
+                yield switch, f"{name}.daq.laser_port_switcher"
+
+    def _check_sweep_resources(self, program: "EncoderProgram | CyclicProgram") -> None:
+        """Require dedicated devices for every declared sweep resource.
+
+        A line name can alias a PFI terminal, and separate channels can share a
+        timing engine. This inert factory therefore excludes an entire device
+        when any independent configured NI output owns it. Device-model-specific
+        terminal checks occur later in the executor's explicit discovery.
+        """
+        from navigate.model.devices.daq.encoder_program import canonical_resource
+
+        requested_devices = {
+            canonical_resource(resource).partition("/")[0]
+            for resource in program.resources
+        }
+        for specification, owner in self._configured_ni_outputs():
+            for resource in specification.split(","):
+                if not resource.strip():
+                    continue
+                device = canonical_resource(resource.strip()).partition("/")[0]
+                if device in requested_devices:
+                    raise RuntimeError(
+                        f"Sweep resource conflicts with independent NI output "
+                        f"{owner}: {resource.strip()}. Device handoff is not qualified."
+                    )
+
+    def preflight_slab_program(self, program: "EncoderProgram") -> dict:
+        """Check resource conflicts and device capabilities without claiming tasks."""
+        from navigate.model.devices.daq.ni_encoder import NIEncoderExecutor
+        from navigate.model.devices.daq.ni_native_raster import (
+            NativeEncoderProgram,
+            NINativeRasterExecutor,
+        )
+
+        with _static_ownership_lock:
+            if (
+                _encoder_reservations
+                or _legacy_global_calls
+                or _legacy_release_uncertain
+            ):
+                raise RuntimeError("NI resources are active or require recovery")
+            for daq in (*tuple(_daq_instances), self):
+                daq._track_legacy_tasks()
+                if (
+                    daq._legacy_uncertain
+                    or daq._legacy_task_refs
+                    or daq.is_updating_analog_task
+                ):
+                    raise RuntimeError("Legacy NI task release has not been confirmed")
+                daq._check_sweep_resources(program)
+            kind = (
+                NINativeRasterExecutor
+                if isinstance(program, NativeEncoderProgram)
+                else NIEncoderExecutor
+            )
+            return kind(program).validate_hardware()
+
+    def get_slab_device_inventory(self) -> list[dict[str, Any]]:
+        """Read NI identities without creating tasks or resetting devices."""
+        return [
+            {
+                "name": d.name,
+                "product_type": d.product_type,
+                "serial_number": d.serial_num,
+                "is_simulated": d.is_simulated,
+            }
+            for d in System.local().devices
+        ]
+
+    def create_encoder_sweep(
+        self, program: "EncoderProgram", *, driver: Any = None
+    ) -> "NIEncoderExecutor":
+        """Reserve an opt-in executor without creating or reconfiguring NI tasks.
+
+        Parameters
+        ----------
+        program : EncoderProgram
+            Frozen dedicated-resource waveform program. Independent configured
+            laser, shutter, galvo, focus, and stage outputs cannot share any
+            waveform, counter, or inhibit device, even on different channels.
+            Their production handoff is not yet qualified.
+        driver : object, optional
+            Explicit driver injection for emulation or a qualified NI adapter.
+
+        Returns
+        -------
+        NIEncoderExecutor
+            Inert executor owning this shared DAQ until fully safe cleanup. Failed
+            cleanup retains the reservation for a retry. Existing legacy task
+            references and microscope-specific settings remain untouched. Use
+            :attr:`active_encoder_sweep` to retrieve a pending cleanup session.
+        """
+        from navigate.model.devices.daq.encoder_program import EncoderProgram
+        from navigate.model.devices.daq.ni_encoder import NIEncoderExecutor
+
+        if not isinstance(program, EncoderProgram):
+            raise TypeError("program must be an EncoderProgram")
+        return self._create_owned_sweep(
+            program, NIEncoderExecutor, driver=driver, mode="encoder"
+        )
+
+    def create_native_encoder_sweep(
+        self, program: "NativeEncoderProgram", *, driver: Any = None
+    ) -> "NINativeRasterExecutor":
+        """Reserve the waveform and hardware row receiver as one shared owner."""
+        from navigate.model.devices.daq.ni_native_raster import (
+            NativeEncoderProgram,
+            NINativeRasterExecutor,
+        )
+
+        if not isinstance(program, NativeEncoderProgram):
+            raise TypeError("Native acquisition requires declared receiver resources")
+        return self._create_owned_sweep(
+            program, NINativeRasterExecutor, driver=driver, mode="encoder"
+        )
+
+    def create_cyclic_sweep(
+        self, program: "CyclicProgram", *, driver: Any = None
+    ) -> "NICyclicExecutor":
+        """Reserve an inert cyclic executor using the shared NI ownership gate.
+
+        Parameters
+        ----------
+        program : CyclicProgram
+            Validated finite cyclic program. Every device named by its resources,
+            including monitor, timebase, arm, and inhibit terminals, must have no
+            independently configured NI output owner.
+        driver : object, optional
+            Explicit driver injection for emulation or a qualified NI adapter.
+
+        Returns
+        -------
+        NICyclicExecutor
+            Retained executor sharing the encoder factory's exclusive process
+            reservation and sticky failed-clear checks. Retrieve unresolved
+            cleanup through :attr:`active_sweep` or :attr:`active_cyclic_sweep`.
+        """
+        from navigate.model.devices.daq.cyclic_program import CyclicProgram
+        from navigate.model.devices.daq.ni_cyclic import NICyclicExecutor
+
+        if not isinstance(program, CyclicProgram):
+            raise TypeError("program must be a CyclicProgram")
+        return self._create_owned_sweep(
+            program, NICyclicExecutor, driver=driver, mode="cyclic"
+        )
+
+    def _create_owned_sweep(
+        self,
+        program: "EncoderProgram | CyclicProgram",
+        executor_factory: Callable[..., _SweepExecutor],
+        *,
+        driver: Any,
+        mode: str,
+    ) -> _SweepExecutor:
+        """Reserve once for either inert executor; release only on its confirmation."""
+        with self._encoder_ownership_lock:
+            if self._encoder_owner is not None or self._legacy_operations:
+                raise RuntimeError("The shared NI DAQ already has an active owner")
+            self._track_legacy_tasks()
+            if (
+                self._legacy_uncertain
+                or self._legacy_task_refs
+                or self.is_updating_analog_task
+            ):
+                raise RuntimeError("Legacy NI task release has not been confirmed")
+            self._check_sweep_resources(program)
+            token = object()
+            with _static_ownership_lock:
+                if _encoder_reservations:
+                    raise RuntimeError("The NI DAQ process already has an active owner")
+                if _legacy_global_calls or _legacy_release_uncertain:
+                    raise RuntimeError(
+                        "A legacy NI operation is active or its release is unconfirmed"
+                    )
+                # No legacy operation can begin while this gate is held. Check
+                # manually constructed instances too: reset() is device-wide,
+                # and completed legacy operations can leave open tasks behind.
+                for daq in tuple(_daq_instances):
+                    daq._track_legacy_tasks()
+                    if (
+                        daq._legacy_uncertain
+                        or daq._legacy_task_refs
+                        or daq.is_updating_analog_task
+                    ):
+                        raise RuntimeError(
+                            "Legacy NI task release has not been confirmed"
+                        )
+                    daq._check_sweep_resources(program)
+                _encoder_reservations[token] = self
+            self._encoder_owner = token
+            self._sweep_mode = mode
+
+        def release_owner() -> None:
+            with self._encoder_ownership_lock:
+                if self._encoder_owner is token:
+                    self._encoder_owner = None
+                    self._sweep_executor = None
+                    self._sweep_mode = None
+                    with _static_ownership_lock:
+                        _encoder_reservations.pop(token, None)
+
+        try:
+            executor = executor_factory(
+                program, driver=driver, release_owner=release_owner
+            )
+            with self._encoder_ownership_lock:
+                if self._encoder_owner is token:
+                    self._sweep_executor = executor
+            return executor
+        except BaseException:
+            release_owner()
+            raise
+
+    @property
+    def active_sweep(self) -> "NIEncoderExecutor | NICyclicExecutor | None":
+        """Return either retained executor, including unresolved cleanup sessions."""
+        with self._encoder_ownership_lock:
+            return self._sweep_executor
+
+    @property
+    def active_encoder_sweep(self) -> "NIEncoderExecutor | None":
+        """Return the owned encoder executor, or None when cyclic owns the DAQ."""
+        with self._encoder_ownership_lock:
+            return (
+                cast("NIEncoderExecutor", self._sweep_executor)
+                if self._sweep_mode == "encoder"
+                else None
+            )
+
+    @property
+    def active_cyclic_sweep(self) -> "NICyclicExecutor | None":
+        """Return the owned cyclic executor, or None when encoder owns the DAQ."""
+        with self._encoder_ownership_lock:
+            return (
+                cast("NICyclicExecutor", self._sweep_executor)
+                if self._sweep_mode == "cyclic"
+                else None
+            )
+
     def __str__(self) -> str:
         """String representation of the class."""
         return "NIDAQ"
+
+    @_legacy_operation
+    def calculate_all_waveforms(
+        self,
+        microscope_name: str,
+        exposure_times: dict[str, float],
+        sweep_times: dict[str, float],
+    ) -> dict[str, Any]:
+        """Preserve legacy waveform generation outside an owned sweep."""
+        return super().calculate_all_waveforms(
+            microscope_name, exposure_times, sweep_times
+        )
 
     @staticmethod
     def _normalize_trigger_reset_count(value: Any) -> Optional[int]:
@@ -201,29 +650,26 @@ class NIDAQ(DAQBase):
 
     def __del__(self) -> None:
         """Destructor."""
-        for task in [
-            self.camera_trigger_task,
-            self.master_trigger_task,
-            self.laser_switching_task,
-        ]:
-            if task:
-                try:
-                    task.stop()
-                    task.close()
-                except Exception:
-                    logger.exception(f"Error stopping task: {traceback.format_exc()}")
+        tasks = [
+            getattr(self, "camera_trigger_task", None),
+            getattr(self, "master_trigger_task", None),
+            getattr(self, "laser_switching_task", None),
+            *getattr(self, "analog_output_tasks", {}).values(),
+        ]
+        for task in tasks:
+            if not task:
+                continue
+            known = getattr(self, "_legacy_closed_refs", {}).get(id(task))
+            if known is not None and known() is task:
+                continue
+            try:
+                task.stop()
+                self._close_legacy_task(task)
+            except Exception:
+                self._mark_legacy_release_uncertain()
+                logger.exception(f"Error stopping task: {traceback.format_exc()}")
 
-        if self.analog_output_tasks:
-            for k, task in self.analog_output_tasks.items():
-                if task:
-                    try:
-                        task.stop()
-                        task.close()
-                    except Exception:
-                        logger.exception(
-                            f"Error stopping task: {traceback.format_exc()}"
-                        )
-
+    @_legacy_operation
     def set_external_trigger(self, external_trigger=None) -> None:
         """Set trigger mode.
 
@@ -278,7 +724,7 @@ class NIDAQ(DAQBase):
             if self.master_trigger_task:
                 try:
                     self.master_trigger_task.stop()
-                    self.master_trigger_task.close()
+                    self._close_legacy_task(self.master_trigger_task)
                 except Exception:
                     logger.debug(
                         f"Error stopping master trigger task: {traceback.format_exc()}"
@@ -302,6 +748,7 @@ class NIDAQ(DAQBase):
                 task.register_done_event(self.restart_analog_task_callback_func(task))
 
     @staticmethod
+    @_legacy_static_operation
     def wait_for_external_trigger(
         trigger_channel: str, wait_internal=0.001, timeout=-1
     ) -> bool:
@@ -365,15 +812,21 @@ class NIDAQ(DAQBase):
 
         def callback_func(task_handle, status, callback_data):
             try:
-                logger.info("Analog Tasks Restarted")
-                task.stop()
-                task.start()
+
+                @_legacy_static_operation
+                def restart():
+                    logger.info("Analog Tasks Restarted")
+                    task.stop()
+                    task.start()
+
+                restart()
             except Exception:
                 logger.debug(f"Analog task restart failed {traceback.format_exc()}")
             return status
 
         return callback_func
 
+    @_legacy_operation
     def create_camera_task(self, channel_key: str) -> None:
         """Set up the camera trigger task.
 
@@ -419,6 +872,7 @@ class NIDAQ(DAQBase):
             samps_per_chan=camera_waveform_repeat_num,
         )
 
+    @_legacy_operation
     def create_master_trigger_task(self) -> None:
         """Set up the DO master trigger task."""
         self.master_trigger_task = nidaqmx.Task()
@@ -430,6 +884,7 @@ class NIDAQ(DAQBase):
             line_grouping=nidaqmx.constants.LineGrouping.CHAN_FOR_ALL_LINES,
         )
 
+    @_legacy_operation
     def create_analog_output_tasks(self, channel_key: str) -> None:
         """Create analog output tasks for each board.
 
@@ -496,6 +951,7 @@ class NIDAQ(DAQBase):
             ).squeeze()
             self.analog_output_tasks[board].write(waveforms)
 
+    @_legacy_operation
     def prepare_acquisition(self, channel_key: str) -> None:
         """Prepare the acquisition.
 
@@ -532,6 +988,7 @@ class NIDAQ(DAQBase):
         # Specify ports, timing, and triggering
         self.set_external_trigger(self.external_trigger)
 
+    @_legacy_operation
     def run_acquisition(self, wait_until_done: bool = True) -> None:
         """Run DAQ Acquisition.
 
@@ -560,6 +1017,7 @@ class NIDAQ(DAQBase):
 
         self.trigger_count += 1
 
+    @_legacy_operation
     def wait_acquisition_done(self) -> None:
         """Wait acquisition tasks done"""
 
@@ -588,6 +1046,7 @@ class NIDAQ(DAQBase):
             self.stop_acquisition()
             self.prepare_acquisition(self.current_channel_key)
 
+    @_legacy_operation
     def stop_acquisition(self) -> None:
         """Stop Acquisition.
 
@@ -595,15 +1054,15 @@ class NIDAQ(DAQBase):
         """
         try:
             self.camera_trigger_task.stop()
-            self.camera_trigger_task.close()
+            self._close_legacy_task(self.camera_trigger_task)
 
             if self.trigger_mode == "self-trigger":
                 self.master_trigger_task.stop()
-                self.master_trigger_task.close()
+                self._close_legacy_task(self.master_trigger_task)
 
             for k, task in self.analog_output_tasks.items():
                 task.stop()
-                task.close()
+                self._close_legacy_task(task)
 
         except (AttributeError, nidaqmx.errors.DaqError):
             pass
@@ -619,6 +1078,7 @@ class NIDAQ(DAQBase):
             self.reset()
             self.trigger_count = 0
 
+    @_legacy_operation
     def enable_microscope(self, microscope_name: str) -> None:
         """Enable microscope.
 
@@ -642,25 +1102,37 @@ class NIDAQ(DAQBase):
             microscope_name
         ]["daq"]["sample_rate"]
 
+        settings = self.configuration["configuration"]["microscopes"][
+            self.microscope_name
+        ]["daq"]
+        switching_port = settings.get("laser_port_switcher")
+        if switching_port is not None and not isinstance(switching_port, str):
+            raise ValueError("Laser port switcher must be a channel string or unset")
+        switching_port = switching_port.strip() if switching_port else ""
+        # The optional schema default is an empty string, not a physical NI
+        # channel. Retire any previous scope's switch task before returning.
+        if self.laser_switching_task is not None:
+            self._close_legacy_task(self.laser_switching_task)
+            self.laser_switching_task = None
+        if not switching_port:
+            return
+        switching_on_state = settings.get("laser_switch_state", False)
+        task = nidaqmx.Task()
+        self.laser_switching_task = task
         try:
-            switching_port = self.configuration["configuration"]["microscopes"][
-                self.microscope_name
-            ]["daq"]["laser_port_switcher"]
-            switching_on_state = self.configuration["configuration"]["microscopes"][
-                self.microscope_name
-            ]["daq"]["laser_switch_state"]
-
-            if self.laser_switching_task:
-                self.laser_switching_task.close()
-            self.laser_switching_task = nidaqmx.Task()
-            self.laser_switching_task.do_channels.add_do_chan(
+            task.do_channels.add_do_chan(
                 switching_port,
                 line_grouping=nidaqmx.constants.LineGrouping.CHAN_FOR_ALL_LINES,
             )
-            self.laser_switching_task.write(switching_on_state, auto_start=True)
-        except KeyError:
-            pass
+            task.write(switching_on_state, auto_start=True)
+        except BaseException:
+            # Keep the task reference and uncertain-release latch if native
+            # clear fails; a later Python no-op close is not release evidence.
+            self._close_legacy_task(task)
+            self.laser_switching_task = None
+            raise
 
+    @_legacy_operation
     def update_analog_task(self, board_name: str) -> bool:
         """Update analog task.
 
@@ -708,7 +1180,7 @@ class NIDAQ(DAQBase):
             for board in self.analog_output_tasks.keys():
                 try:
                     self.analog_output_tasks[board].stop()
-                    self.analog_output_tasks[board].close()
+                    self._close_legacy_task(self.analog_output_tasks[board])
                 except Exception:
                     logger.debug(
                         f"Could not stop analog tasks: {traceback.format_exc()}"
@@ -720,6 +1192,7 @@ class NIDAQ(DAQBase):
         self.wait_to_run_lock.release()
         return True
 
+    @_legacy_operation
     def reset(self, device_name: str = None) -> None:
         """Reset the DAQ device.
 

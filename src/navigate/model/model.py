@@ -35,7 +35,7 @@ import logging
 import multiprocessing
 import time
 import os
-from typing import Tuple, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Tuple, Any, Dict, List, Optional, Union
 import argparse
 import json
 
@@ -44,6 +44,7 @@ import numpy as np
 
 # Local Imports
 from navigate.model.concurrency.concurrency_tools import SharedNDArray
+from navigate.model.stack_acquisition import RelativeStackPlan, freeze_relative_stack
 from navigate.model.devices.camera.format import (
     CameraImageFormat,
     CameraSettingCapability,
@@ -98,6 +99,9 @@ from navigate.model.stage_position_monitor import (
     suspend_stage_polling,
 )
 
+if TYPE_CHECKING:
+    from navigate.model.slab_acquisition import SlabAcquisitionService
+
 # Logger Setup
 p = __name__.split(".")[1]
 
@@ -107,6 +111,9 @@ class Model:
 
     Model for Model-View-Controller Software Architecture."""
 
+    _stack_progress_token: "tuple[int, str] | None"
+    _slab_service: "SlabAcquisitionService | None"
+
     def __init__(
         self,
         args: argparse.Namespace,
@@ -115,6 +122,8 @@ class Model:
         log_queue: Optional[multiprocessing.Queue] = None,
         autofocus_progress_queue: multiprocessing.Queue = None,
         stage_position_queue: "multiprocessing.Queue | None" = None,
+        stack_progress_queue: "multiprocessing.Queue[Any] | None" = None,
+        slab_preview_queue: "multiprocessing.Queue[Any] | None" = None,
     ) -> None:
         """Initialize the Model.
 
@@ -132,6 +141,10 @@ class Model:
             Single-slot queue for replaceable autofocus progress snapshots.
         stage_position_queue : multiprocessing.Queue
             Single-slot queue for idle stage readbacks.
+        stack_progress_queue : multiprocessing.Queue
+            Single-slot queue for received stack-frame progress.
+        slab_preview_queue : multiprocessing.Queue
+            Disposable single-slot camera thumbnails, separate from saved pixels.
         """
         # Set up logging
         log_setup("logging.yml", queue=log_queue)
@@ -222,6 +235,10 @@ class Model:
 
         #: bool: Is the model acquiring?
         self.is_acquiring = False
+        #: Optional[SlabAcquisitionService]: Lazily created slab worker owner.
+        self._slab_service = None
+        #: Optional[RelativeStackPlan]: References frozen for a relative acquisition.
+        self._relative_stack_plan: RelativeStackPlan | None = None
 
         #: float: Current focus position.
         self.f_position = None
@@ -252,6 +269,12 @@ class Model:
 
         #: multiprocessing.Queue: Replaceable autofocus plotting snapshots.
         self.autofocus_progress_queue = autofocus_progress_queue
+        #: Optional transport for stack animation; no stage reads are requested.
+        self.stack_progress_queue = stack_progress_queue
+        self.slab_preview_queue = slab_preview_queue
+        if slab_preview_queue is not None:
+            slab_preview_queue.cancel_join_thread()
+        self._stack_progress_token = None
 
         # frame signal id
         #: int: Frame ID.
@@ -847,6 +870,7 @@ class Model:
         dict
             Main microscope identity and negotiated shared image buffer.
         """
+        Model._require_slab_idle(self)
         if self.is_acquiring or any(
             m.camera.is_acquiring for m in self.microscopes.values()
         ):
@@ -904,6 +928,7 @@ class Model:
         bool
             False when preparation was canceled before this serialized RPC.
         """
+        Model._require_slab_idle(self)
         name = self.configuration["experiment"]["MicroscopeState"]["microscope_name"]
         if (
             token is None
@@ -912,12 +937,18 @@ class Model:
         ):
             return False
         self._prepared_camera_token = None
-        self.run_command(command, *args)
+        self._stack_progress_token = token if command == "acquire" else None
+        try:
+            self.run_command(command, *args)
+        except Exception:
+            self._stack_progress_token = None
+            raise
         return True
 
     @suspend_stage_polling
     def cancel_prepared_capture(self) -> None:
         """Invalidate pending capture and release waiting auxiliary displays."""
+        Model._require_slab_idle(self)
         self._prepared_camera_token = None
         for name in getattr(self, "virtual_microscopes", {}):
             pipe = getattr(self, f"{name}_show_img_pipe", None)
@@ -968,6 +999,7 @@ class Model:
         None
             Completes after the data buffer is resized and reinitialized.
         """
+        Model._require_slab_idle(self)
         if self.is_acquiring or any(
             microscope.camera.is_acquiring for microscope in self.microscopes.values()
         ):
@@ -1088,6 +1120,7 @@ class Model:
         microscope : Microscope
             Active microscope.
         """
+        Model._require_slab_idle(self)
 
         self.active_microscope_name = self.configuration["experiment"][
             "MicroscopeState"
@@ -1106,10 +1139,153 @@ class Model:
 
         return self.active_microscope.camera.get_offset_variance_maps()
 
+    def _require_slab_idle(self) -> None:
+        """Reject direct RPC mutations while a slab owns shared devices."""
+        slab = getattr(self, "_slab_service", None)
+        if slab is not None and slab.busy:
+            raise RuntimeError(
+                "A slab owns the devices; stop it and verify cleanup first"
+            )
+
+    def _run_slab_command(self, command: str, settings: Any = None) -> dict[str, Any]:
+        """Route slab work outside the legacy per-frame acquisition engine."""
+        from navigate.model.slab_acquisition import SlabAcquisitionService
+
+        service = getattr(self, "_slab_service", None)
+        if service is None:
+
+            def emit(payload: dict[str, Any]) -> None:
+                self.event_queue.put_nowait(("slab_status", payload))
+
+            def active_changed(active: bool) -> None:
+                self.is_acquiring = active
+
+            def camera_readiness(period_ns: int, exposure_ns: int) -> dict[str, Any]:
+                camera = getattr(self.active_microscope, "camera", None)
+                read = getattr(camera, "get_slab_readiness", None)
+                if read is None:
+                    return {
+                        "software_ready": False,
+                        "physical_ready": False,
+                        "blockers": ["Active camera does not provide slab readbacks"],
+                    }
+                return read(
+                    frame_period_ns=period_ns, exposure_time_ns=exposure_ns
+                ).to_dict()
+
+            def instrument_configuration() -> dict[str, Any]:
+                from navigate.config.slab_instrument import plain
+
+                name = self.active_microscope_name
+                configuration = self.configuration["configuration"]["microscopes"][name]
+                return {
+                    "microscope": name,
+                    "profile": plain(configuration.get("continuous_slab")),
+                    "bindings": plain(
+                        {
+                            "camera": configuration["camera"]["hardware"],
+                            "stage": configuration["stage"],
+                            "daq": configuration["daq"],
+                        }
+                    ),
+                }
+
+            def physical_backend(settings: dict[str, Any]) -> Any:
+                from navigate.model.physical_sweep import PhysicalEncoderBackend
+
+                microscope = self.active_microscope
+                axes = settings["instrument"]["stage"]["axes"]
+                stage = microscope.stages.get(axes["fast"])
+                if stage is None or any(
+                    microscope.stages.get(axis) is not stage for axis in axes.values()
+                ):
+                    raise ValueError(
+                        "Configured slab axes must belong to one shared stage adapter"
+                    )
+                monitor = getattr(self, "_stage_position_monitor", None)
+                suspension = []
+
+                def suspend_polling() -> None:
+                    if monitor is not None and not suspension:
+                        context = monitor.suspended()
+                        context.__enter__()
+                        suspension.append(context)
+
+                def resume_polling() -> None:
+                    if suspension:
+                        suspension.pop().__exit__(None, None, None)
+
+                backend_type = PhysicalEncoderBackend
+                native_options = {}
+                if settings.get("scan_execution") == "native":
+                    from navigate.model.physical_native_raster import (
+                        PhysicalNativeRasterBackend,
+                    )
+
+                    backend_type = PhysicalNativeRasterBackend
+                    native_options["line_sync_confirmed"] = (
+                        settings.get("native_sync_confirmed") is True
+                    )
+                return backend_type(
+                    **native_options,
+                    instrument=settings["instrument"],
+                    operating_point=settings["operating_point"],
+                    camera=microscope.camera,
+                    stage=stage,
+                    daq=microscope.daq,
+                    scope_only=settings.get("scope_only") is True,
+                    controller_exclusive=True,
+                    suspend_polling=suspend_polling,
+                    resume_polling=resume_polling,
+                )
+
+            service = SlabAcquisitionService(
+                emit=emit,
+                active_changed=active_changed,
+                camera_readiness=camera_readiness,
+                physical_backend_factory=physical_backend,
+                instrument_configuration=instrument_configuration,
+                preview_queue=getattr(self, "slab_preview_queue", None),
+            )
+            self._slab_service = service
+        if command in ("slab_preview", "slab_acquire", "slab_calibration"):
+            if service.busy:
+                raise RuntimeError("A slab is active or requires recovery")
+            scopes = (
+                *self.microscopes.values(),
+                *getattr(self, "virtual_microscopes", {}).values(),
+            )
+            task = getattr(self, "_resolution_change_task", None)
+            if (
+                self.is_acquiring
+                or getattr(self, "_prepared_camera_token", None) is not None
+                or (
+                    task is not None
+                    and task.worker is not None
+                    and task.worker.is_alive()
+                )
+                or any(
+                    getattr(getattr(scope, "camera", None), "is_acquiring", False)
+                    for scope in scopes
+                )
+            ):
+                raise RuntimeError("Stop acquisition and finish device changes first")
+        if command == "slab_calibration":
+            return service.import_calibration(settings)
+        if command == "slab_preview":
+            return service.preview(settings)
+        if command == "slab_acquire":
+            return service.start(settings)
+        if command == "slab_cancel":
+            return service.cancel()
+        if command == "slab_recover":
+            return service.recover()
+        return service.query_status()
+
     @suspend_stage_polling
     def run_command(
         self, command: str, *args: List[Union[str, int]], **kwargs: Dict[str, Any]
-    ) -> None:
+    ) -> Any:
         """Receives commands from the controller.
 
         Parameters
@@ -1123,16 +1299,52 @@ class Model:
 
         Returns
         -------
-        None
-            This method always returns None.
+        Any
+            Slab commands return detached status dictionaries; legacy commands
+            return None.
         """
         logging.info(f"Received command: {command}, {args}, {kwargs}")
+        if command in (
+            "slab_preview",
+            "slab_acquire",
+            "slab_cancel",
+            "slab_recover",
+            "slab_status",
+            "slab_calibration",
+        ):
+            settings = args[0] if args else None
+            try:
+                return self._run_slab_command(command, settings)
+            except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
+                service = getattr(self, "_slab_service", None)
+                if service is None:
+                    raise
+                return service.failure(command, exc, settings)
+        slab = getattr(self, "_slab_service", None)
+        if slab is not None and slab.busy:
+            if command == "stop":
+                return slab.cancel()
+            if command != "terminate":
+                raise RuntimeError(
+                    "Stop the slab and complete cleanup before other work"
+                )
+        if command == "terminate":
+            self.terminate()
+            return
         if not self.data_buffer:
             logging.debug("Shared Memory Not Set Up.")
             return
 
         if command == "acquire":
             """Begin an acquisition."""
+            if (
+                self.configuration is not None
+                and self.configuration["experiment"]["MicroscopeState"]["image_mode"]
+                == "continuous-slab"
+            ):
+                raise RuntimeError(
+                    "Continuous Slab requires its frozen preview workflow"
+                )
             self.is_acquiring = True
             self.imaging_mode = self.configuration["experiment"]["MicroscopeState"][
                 "image_mode"
@@ -1416,6 +1628,7 @@ class Model:
         flatten : bool
             Flatten the mirror? Default is False.
         """
+        Model._require_slab_idle(self)
         if coef:
             self.active_microscope.mirror.display_modes(coef)
         elif flatten:
@@ -1456,6 +1669,7 @@ class Model:
         success : bool
             Was the move successful?
         """
+        Model._require_slab_idle(self)
         try:
             r = self.active_microscope.move_stage(
                 pos_dict, wait_until_done, cancel_event=cancel_event
@@ -1468,19 +1682,30 @@ class Model:
             return False
         return r
 
-    def get_stage_position(self) -> Dict[str, Any]:
+    def get_stage_position(self, *, require_fresh: bool = False) -> Dict[str, Any]:
         """Get the position of the stage.
+
+        Parameters
+        ----------
+        require_fresh : bool, optional
+            Require complete device replies instead of using the acquisition cache.
 
         Returns
         -------
         ret_pos_dict : dict
             Dictionary of stage positions.
         """
+        Model._require_slab_idle(self)
+        if require_fresh:
+            if self.active_microscope is None:
+                raise RuntimeError("A microscope must be loaded before reading stages")
+            return self.active_microscope.get_stage_position(require_fresh=True)
         return self.active_microscope.get_stage_position()
 
     @suspend_stage_polling
     def query_select_microscope(self, *args: List[Any]) -> Dict[str, Any]:
         """Query the selected stage."""
+        Model._require_slab_idle(self)
         microscope_name = args[0]
         self.microscopes[microscope_name].stop_stage()
         ret_pos_dict = self.microscopes[microscope_name].get_stage_position()
@@ -1495,6 +1720,7 @@ class Model:
         microscope_name : str
             Microscope name
         """
+        Model._require_slab_idle(self)
         microscope = self.microscopes[microscope_name]
         microscope.update_stage_limits()
 
@@ -1514,6 +1740,10 @@ class Model:
         hardware stop call. Former, target, and active microscope configurations share
         one device-ID set so each physical stage receives one best-effort stop attempt.
         """
+        slab = getattr(self, "_slab_service", None)
+        if slab is not None and slab.busy:
+            slab.cancel()
+            return
         task = getattr(self, "_resolution_change_task", None)
         if cancel_resolution_change and task is not None:
             lock = getattr(self, "_resolution_change_lock", None)
@@ -1580,7 +1810,10 @@ class Model:
 
         Sets the current channel to 0, clears the signal and data containers,
         disconnects buffer in live mode and closes the shutters."""
+        Model._require_slab_idle(self)
         self.is_acquiring = False
+        self._relative_stack_plan = None
+        self._stack_progress_token = None
 
         def close_writer(writer: ImageWriter) -> None:
             try:
@@ -1887,6 +2120,31 @@ class Model:
         bool
             Was the preparation successful?
         """
+        Model._require_slab_idle(self)
+        relative_prepared = False
+        if turn_off_flags:
+            self._relative_stack_plan = None
+            state = (
+                self.configuration["experiment"]["MicroscopeState"]
+                if self.configuration is not None
+                else {}
+            )
+            if (
+                self.imaging_mode == "customized"
+                and state.get("stack_position_mode", "absolute") == "relative"
+            ):
+                self.is_acquiring = False
+                raise ValueError("Customized acquisitions require Absolute stack mode")
+            if (
+                self.imaging_mode == "z-stack"
+                and state.get("stack_position_mode", "absolute") == "relative"
+            ):
+                try:
+                    self._relative_stack_plan = freeze_relative_stack(self)
+                    relative_prepared = True
+                except Exception:
+                    self.is_acquiring = False
+                    raise
         # turn off flags
         if turn_off_flags:
             self.stop_acquisition = False
@@ -1914,7 +2172,8 @@ class Model:
             self.virtual_microscopes[m].prepare_acquisition()
 
         # Confirm stage position and software are in agreement.
-        self.stop_stage()
+        if not relative_prepared:
+            self.stop_stage()
 
         # prepare active microscope
         waveform_dict = self.active_microscope.prepare_acquisition()
@@ -2453,6 +2712,7 @@ class Model:
         that require cancellation should use the existing resolution command rather
         than starting a second movement lifecycle.
         """
+        Model._require_slab_idle(self)
         return self._change_resolution(resolution_value)
 
     @suspend_stage_polling
@@ -2463,6 +2723,7 @@ class Model:
         task: Optional[_ResolutionChangeTask] = None,
     ) -> bool:
         """Apply microscope and stage changes with cooperative cancellation."""
+        Model._require_slab_idle(self)
         self.active_microscope.central_focus = None
 
         former_microscope = (
@@ -2566,6 +2827,7 @@ class Model:
             - full_chip_exposure_time : float
                 Updated full chip exposure time (s).
         """
+        Model._require_slab_idle(self)
         return self.active_microscope.camera.calculate_light_sheet_exposure_time(
             exposure_time, number_of_pixel
         )
@@ -2644,6 +2906,7 @@ class Model:
         data_buffer : list
             List of data buffer.
         """
+        Model._require_slab_idle(self)
         img_height = self.configuration["experiment"]["CameraParameters"][
             microscope_name
         ]["img_y_pixels"]
@@ -2739,6 +3002,7 @@ class Model:
         microscope_name : str
             Name of microscope.
         """
+        Model._require_slab_idle(self)
         data_buffer = self.virtual_microscopes[microscope_name].data_buffer
         del self.virtual_microscopes[microscope_name]
         # delete shared_buffer
@@ -2749,6 +3013,11 @@ class Model:
 
     def terminate(self) -> None:
         """Terminate the model."""
+        slab = getattr(self, "_slab_service", None)
+        if slab is not None:
+            slab.cancel()
+            if not slab.join(timeout=5.0):
+                raise RuntimeError("Slab cleanup is unresolved; devices remain owned")
         monitor = getattr(self, "_stage_position_monitor", None)
         if monitor is not None:
             monitor.close()
@@ -2909,6 +3178,8 @@ class ASIModel(Model):
         log_queue: Optional[multiprocessing.Queue] = None,
         autofocus_progress_queue: multiprocessing.Queue = None,
         stage_position_queue: "multiprocessing.Queue | None" = None,
+        stack_progress_queue: "multiprocessing.Queue[Any] | None" = None,
+        slab_preview_queue: "multiprocessing.Queue[Any] | None" = None,
     ) -> None:
         """Initialize the ASI Model.
 
@@ -2926,6 +3197,10 @@ class ASIModel(Model):
             Single-slot queue for replaceable autofocus progress snapshots.
         stage_position_queue : multiprocessing.Queue
             Single-slot queue for idle stage readbacks.
+        stack_progress_queue : multiprocessing.Queue
+            Single-slot queue for received stack-frame progress.
+        slab_preview_queue : multiprocessing.Queue
+            Disposable single-slot camera thumbnails, separate from saved pixels.
         """
         super().__init__(
             args,
@@ -2934,6 +3209,8 @@ class ASIModel(Model):
             log_queue,
             autofocus_progress_queue,
             stage_position_queue,
+            stack_progress_queue,
+            slab_preview_queue,
         )
 
         self.acquisition_modes_feature_setting["z-stack"] = [
@@ -2965,6 +3242,7 @@ class ASIModel(Model):
 
     @suspend_stage_polling
     def prepare_acquisition(self, turn_off_flags: bool = True) -> bool:
+        Model._require_slab_idle(self)
         result = super().prepare_acquisition(turn_off_flags)
         self.active_microscope.daq.zstack = self.imaging_mode == "z-stack"
         self.active_microscope.daq.single = self.imaging_mode == "single"

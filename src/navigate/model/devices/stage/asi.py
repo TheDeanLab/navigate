@@ -32,8 +32,10 @@
 # Standard Imports
 import logging
 import time
+from dataclasses import replace
+from math import isfinite
 from multiprocessing.managers import ListProxy
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 # Third Party Imports
 
@@ -47,6 +49,14 @@ from navigate.model.devices.APIs.asi.asi_tiger_controller import (
 )
 from navigate.tools.decorators import log_initialization
 from navigate.model.devices.stage.readback import StagePositionReadback
+from navigate.model.devices.APIs.asi.scan_protocol import (
+    ScanCapabilities,
+    ScanError,
+    ScanProgram,
+)
+
+if TYPE_CHECKING:
+    from navigate.model.devices.APIs.asi.asi_scan import PreparedScan
 
 # Logger Setup
 p = __name__.split(".")[1]
@@ -438,15 +448,18 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
             logger.exception("ASI Stage Exception", e)
 
     def set_speed(
-        self, velocity_dict: dict[str, float] = None, percent: float = None
+        self,
+        velocity_dict: Optional[dict[str, float]] = None,
+        percent: Optional[float] = None,
     ) -> bool:
         """Set scan velocity.
 
         Parameters
         ----------
         velocity_dict: dict
-            velocity for specific axis
-            {'x': float, 'y': float, 'z': float}
+            Speeds keyed by logical axes (``{'x': 0.12}``) or mapped physical
+            controller axes (``{'X': 0.12}``) for legacy callers.
+            Linear speeds retain controller units of mm/s; theta uses degrees/s.
         percent : float
             Percent of maximum speed
 
@@ -463,8 +476,22 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
                 return False
         else:
             try:
-                self.asi_controller.set_speed(velocity_dict)
-            except ASIException:
+                if not velocity_dict:
+                    return False
+                mapped = {
+                    (
+                        axis
+                        if axis in self.axes_mapping.values()
+                        else self.axes_mapping[axis]
+                    ): speed
+                    for axis, speed in velocity_dict.items()
+                }
+                if len(mapped) != len(velocity_dict):
+                    raise ValueError(
+                        "Speed targets must identify distinct physical axes"
+                    )
+                self.asi_controller.set_speed(mapped)
+            except (ASIException, ScanError, ValueError):
                 return False
             except KeyError as e:
                 logger.exception(f"ASI Stage - KeyError in set_speed: {e}")
@@ -509,7 +536,7 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
         Returns
         -------
         velocity: float
-            Velocity
+            Controller speed in mm/s for linear axes, degrees/s for theta.
         """
         try:
             velocity = self.asi_controller.get_speed(self.axes_mapping[axis])
@@ -519,6 +546,122 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
             logger.exception(f"ASI Stage - KeyError in get_speed: {e}")
             return 0
         return velocity
+
+    def _scan_axis(self, axis: str) -> str:
+        """Resolve a logical linear scan axis without issuing a command."""
+        if axis == "theta":
+            raise ValueError("Continuous linear scans cannot use the theta axis")
+        try:
+            return self.axes_mapping[axis]
+        except KeyError as error:
+            raise ValueError(
+                f"Scan axis {axis!r} is not mapped by this stage"
+            ) from error
+
+    def discover_scan_capabilities(
+        self,
+        axis: str,
+        *,
+        encoder_output: Optional[str] = None,
+        encoder_axis: Optional[str] = None,
+    ) -> ScanCapabilities:
+        """Discover scan support using this stage's existing shared controller.
+
+        Parameters
+        ----------
+        axis : str
+            Logical fast-axis name; resolved through ``axes_mapping``.
+        encoder_output : str or None, optional
+            Explicit installed encoder-output declaration passed to the protocol
+            layer. Firmware discovery does not establish physical wiring.
+        encoder_axis : str or None, optional
+            Logical axis wired to that output; mapped before any controller I/O.
+
+        Returns
+        -------
+        ScanCapabilities
+            Controller-specific discovered capabilities. Discovery is opt-in and
+            does not occur while constructing a stage.
+        """
+        physical_axis = self._scan_axis(axis)
+        physical_encoder_axis = (
+            self._scan_axis(encoder_axis) if encoder_axis is not None else None
+        )
+        return self.asi_controller.discover_scan_capabilities(
+            physical_axis,
+            encoder_output=encoder_output,
+            encoder_axis=physical_encoder_axis,
+        )
+
+    def prepare_scan(
+        self,
+        program: ScanProgram,
+        axis: str = "z",
+        *,
+        encoder_output: Optional[str] = None,
+        encoder_axis: Optional[str] = None,
+    ) -> "PreparedScan":
+        """Prepare a checked scan with explicit configured travel limits.
+
+        Parameters
+        ----------
+        program : ScanProgram
+            Immutable program in controller units: mm, mm/s, and milliseconds.
+            Its travel envelope is intersected with the configured stage limits.
+        axis : str, optional
+            Logical linear fast-axis name.
+        encoder_output, encoder_axis : str or None, optional
+            Installed output declaration and its logical axis, as for discovery.
+
+        Returns
+        -------
+        PreparedScan
+            Handle owning start, stop, and restoration through the shared
+            controller. Preparation does not start motion.
+
+        Notes
+        -----
+        Stage limits are specified in micrometers and are always enforced for
+        managed scans, even when limits for manual moves are disabled. Missing
+        limits are rejected rather than using StageBase's fallback travel range.
+        Controller support for managed sessions is checked before mutation;
+        legacy scan support alone does not establish that support.
+        """
+        self._scan_axis(axis)
+        if encoder_axis is not None:
+            self._scan_axis(encoder_axis)
+        if not isinstance(program, ScanProgram):
+            raise TypeError("program must be a ScanProgram")
+        try:
+            lower = float(self.stage_configuration[f"{axis}_min"]) / 1000
+            upper = float(self.stage_configuration[f"{axis}_max"]) / 1000
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(
+                f"Scan axis {axis!r} requires explicit numeric limits"
+            ) from error
+        if not all(isfinite(value) for value in (lower, upper)) or lower >= upper:
+            raise ValueError(f"Scan axis {axis!r} requires finite ordered limits")
+        limits = (
+            max(lower, program.travel_limits_mm[0]),
+            min(upper, program.travel_limits_mm[1]),
+        )
+        requested_lower = (
+            min(program.start_mm, program.stop_mm) - program.extra_margin_mm
+        )
+        requested_upper = (
+            max(program.start_mm, program.stop_mm) + program.extra_margin_mm
+        )
+        if (
+            limits[0] >= limits[1]
+            or requested_lower < limits[0]
+            or requested_upper > limits[1]
+        ):
+            raise ValueError("Scan region exceeds configured travel limits")
+        bounded_program = replace(program, travel_limits_mm=limits)
+        capabilities = self.discover_scan_capabilities(
+            axis, encoder_output=encoder_output, encoder_axis=encoder_axis
+        )
+        return self.asi_controller.prepare_scan(capabilities, bounded_program)
 
     def scanr(
         self,
@@ -536,7 +679,8 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
         end_position_mm: float
             scan end position
         enc_divide: float
-            Step size desired.
+            Desired encoder-trigger spacing in millimeters; retained for the
+            legacy wrapper. Managed ScanProgram uses an integer divider instead.
         axis: str
             fast axis name
 
@@ -550,7 +694,7 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
             self.asi_controller.scanr(
                 start_position_mm, end_position_mm, enc_divide, axis
             )
-        except ASIException as e:
+        except (ASIException, ScanError, ValueError) as e:
             error_statement = f"ASIException: {e}"
             logger.exception(error_statement)
             print(error_statement)
@@ -580,7 +724,8 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
         number_of_lines: int
             number of steps.
         overshoot: float
-            overshoot_time ms
+            Controller-specific SCANV F value: settling milliseconds for Tiger,
+            overshoot factor for MS2000. This value is not a travel distance.
         axis: str
             fast axis name
 
@@ -594,7 +739,7 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
             self.asi_controller.scanv(
                 start_position_mm, end_position_mm, number_of_lines, overshoot, axis
             )
-        except ASIException as e:
+        except (ASIException, ScanError, ValueError) as e:
             error_statement = f"ASIException: {e}"
             logger.exception(error_statement)
             print(error_statement)
@@ -620,8 +765,8 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
         """
         try:
             axis = self.axes_mapping[axis]
-            self.asi_controller.start_scan(axis)
-        except ASIException as e:
+            self.asi_controller.start_scan(axis, is_single_axis_scan=None)
+        except (ASIException, ScanError, ValueError) as e:
             logger.exception(f"ASIException: {e}")
             return False
         except KeyError as e:
@@ -629,12 +774,29 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
             return False
         return True
 
-    def stop_scan(self) -> None:
-        """Stop scan"""
+    def stop_scan(self, axis: Optional[str] = None) -> bool:
+        """Stop a scan on an explicitly selected logical axis when supplied.
+
+        Parameters
+        ----------
+        axis : str or None, optional
+            Logical fast axis used to identify the controller/card. ``None``
+            delegates to the controller's unambiguous-stop policy; a Tiger with
+            multiple possible cards must not guess. MS2000 stop uses the
+            documented whole-controller HALT behavior.
+
+        Returns
+        -------
+        bool
+            Whether the controller accepted the stop request.
+        """
         try:
-            self.asi_controller.stop_scan()
-        except ASIException as e:
-            logger.exception("ASI Stage Exception", e)
+            physical_axis = self._scan_axis(axis) if axis is not None else None
+            self.asi_controller.stop_scan(physical_axis)
+        except (ASIException, ScanError, ValueError) as e:
+            logger.exception("ASI Stage scan stop failed: %s", e)
+            return False
+        return True
 
     def wait_until_complete(self, axis: str, timeout: Optional[float] = None) -> bool:
         start_time = time.monotonic()

@@ -46,6 +46,8 @@ from serial import STOPBITS_ONE
 from serial.tools import list_ports
 
 # Local Imports
+from navigate.model.devices.APIs.asi.asi_scan import ASIScanMixin
+from navigate.model.devices.APIs.asi.scan_protocol import ScanError, number_assignment
 
 # Logging setup
 p = __name__.split(".")[1]
@@ -105,8 +107,10 @@ class ASIException(Exception):
         return f"{self.code} -> {self.message}"
 
 
-class TigerController:
+class TigerController(ASIScanMixin):
     """Tiger Controller class"""
+
+    scan_family = "tiger"
 
     def __init__(self, com_port: str, baud_rate: int, verbose: bool = False) -> None:
         """Initialize the Tiger Controller class
@@ -152,6 +156,7 @@ class TigerController:
         self._transaction_waiters = 0
         #: int | None: Thread awaiting the reply to its command.
         self._transaction_owner: int | None = None
+        super().__init__(self.serial)
 
         #: float: Last time a command was sent to the Tiger Controller
         self._last_cmd_send_time = time.perf_counter()
@@ -477,6 +482,11 @@ class TigerController:
         try:
             # Buffer operations belong to the transaction, too: they must not
             # discard another thread's pending response.
+            try:
+                self._guard_scan_mutation(cmd)
+            except ScanError as error:
+                # Preserve the exception contract of legacy stage/device callers.
+                raise ASIException(str(error)) from error
             self.serial.read_all()
             self.serial.reset_input_buffer()
             self.serial.reset_output_buffer()
@@ -802,7 +812,10 @@ class TigerController:
         """
         self.send_command(f"SPEED {axis}?")
         response = self.read_response()
-        return float(response.split("=")[1])
+        try:
+            return number_assignment(response, axis)
+        except ScanError as error:
+            raise ASIException(str(error)) from error
 
     def get_encoder_counts_per_mm(self, axis: str) -> float:
         """Get encoder counts pre mm of axis
@@ -820,95 +833,10 @@ class TigerController:
 
         self.send_command(f"CNTS {axis}?")
         response = self.read_response()
-        return float(response.split("=")[1].split()[0])
-
-    def scanr(
-        self,
-        start_position_mm: float,
-        end_position_mm: float,
-        enc_divide: float = 0,
-        axis: str = "X",
-    ) -> None:
-        """Set scanr operation mode.
-
-        Parameters
-        ----------
-        start_position_mm : float
-            Start position in mm
-        end_position_mm : float
-            End position in mm
-        enc_divide : float
-            Encoder divide
-        axis : str
-            Stage axis
-        """
-        enc_divide_mm = self.get_encoder_counts_per_mm(axis)
-        if enc_divide == 0:
-            enc_divide = enc_divide_mm
-        else:
-            enc_divide = int(enc_divide * enc_divide_mm)
-
-        command = (
-            f"SCANR "
-            f"X={round(start_position_mm, 6)} "
-            f"Y={round(end_position_mm, 6)} "
-            f"Z={round(enc_divide)}"
-        )
-
-        self.send_command(command)
-        self.read_response()
-
-    def scanv(
-        self,
-        start_position_mm: float,
-        end_position_mm: float,
-        number_of_lines: float,
-        overshoot: float = 1.0,
-        axis: str = "X",
-    ) -> None:
-        """Set scanv operation mode.
-
-        Parameters
-        ----------
-        start_position_mm : float
-            Start position in mm
-        end_position_mm : float
-            End position in mm
-        number_of_lines : float
-            Number of lines
-        overshoot : float
-            Overshoot
-        axis : str
-            Stage axis
-        """
-        command = (
-            f"SCANV "
-            f"X={round(start_position_mm, 6)} "
-            f"Y={round(end_position_mm, 6)} "
-            f"Z={round(number_of_lines, 6)}"
-            f"F={round(overshoot, 6)}"
-        )
-
-        self.send_command(command)
-        self.read_response()
-
-    def start_scan(self, axis: str, is_single_axis_scan: bool = True) -> None:
-        """Start scan
-
-        Parameters
-        ----------
-        axis : str
-            Stage axis
-        is_single_axis_scan : bool
-            If True, will only scan on one axis
-        """
-        self.send_command("SCAN")
-        self.read_response()
-
-    def stop_scan(self) -> None:
-        """Stop scan."""
-        self.send_command("SCAN P")
-        self.read_response()
+        try:
+            return number_assignment(response, axis)
+        except ScanError as error:
+            raise ASIException(str(error)) from error
 
     def is_moving(self) -> bool:
         """Check to see if the stage is moving.
@@ -1013,7 +941,7 @@ class TigerController:
         Parameters
         ----------
         speed : int
-            Speed of the filter wheel. The speed can be set to one of the following values:
+            Speed of the filter wheel, using one of the following values:
         - 0: Default - directly set and saved AU, AD, and VR parameters are used.
         - 1: Slowest and smoothest switching speed.
         - 2 to 8: Intermediate switching speeds.
@@ -1096,7 +1024,7 @@ class TigerController:
         self.send_command(f"6 M E = {axis}\r")
         self.read_response()
         # CCA Y=2 sets this axis as an output
-        self.send_command(f"6 CCA Y=2 Z=64\r")
+        self.send_command("6 CCA Y=2 Z=64\r")
         self.read_response()
 
     def command_checked(self, command: str) -> None:
@@ -1167,14 +1095,15 @@ class TigerController:
         rise_time: int = 0,
     ) -> None:
         """Programs the analog waveforms using SAA, SAO, SAP, and SAF
-        Default waveform is a sawtooth waveform with an amplitude of 1V, an offset of 0.5V and period of 10 ms
+        Default waveform is a sawtooth with amplitude 1V, offset 0.5V,
+        and period 10 ms.
 
         Parameters
         ----------
         axis: str
             Tiger Controller axis
         waveform: int
-            Type of waveform pattern according to https://asiimaging.com/docs/commands/sap
+            Waveform pattern: https://asiimaging.com/docs/commands/sap
             Bit 7 set (+128) means the waveform is triggered externally
         amplitude: int
             amplitude of the waveform in mV
@@ -1185,7 +1114,7 @@ class TigerController:
         rise_time: int
             for Variable Triangle (132), sets rise time of waveform
         """
-        # takes amplitude and offset from navigate and modifies them to how the TG-1000 takes them
+        # Convert Navigate amplitude and offset to TG-1000 conventions.
         if waveform % 128 == 3:
             offset = 0.5 * (offset + amplitude)
 
@@ -1227,7 +1156,7 @@ class TigerController:
         0: stops waveforms if they are running
         1: starts generating the waveform pattern
         2: waveform only runs for one cycle, then waits for another trigger
-        3: starts generating the waveform pattern, restarts the other waveform on the same card
+        3: starts this waveform and restarts the other waveform on the same card
         4: starts generating the waveform, free running after the trigger
 
         Parameters
@@ -1342,7 +1271,7 @@ class TigerController:
             "6 m e = 2",
             "6 cca y = 8 z = 10",
             "6 ccb x = 1 y = 192",
-            # Cell 3, delay cell that is used to sync up the loop after Galvo initialization
+            # Cell 3 synchronizes the loop after galvo initialization.
             # Delay time is based on the start delay variable (in 1/4 ms)
             "6 m e = 3",
             f"6 cca y = 9 z = {start_delay}",
@@ -1404,12 +1333,12 @@ class TigerController:
                 "6 m e = 36",
                 "6 cca y = 0",
                 # Cell 4, One-shot that stays high for num_cycles clock cycles
-                # Trigger inputs is cell 3 and Clock input is the inverse of PLC axis 4 (36+64)
+                # Trigger: cell 3; clock: inverse of PLC axis 4 (36+64).
                 "6 m e = 4",
                 f"6 cca y = 14 z = {num_cycles}",
                 "6 ccb x = 3 y = 100",
                 # Cell 5, AND cell used to check if the loop is still operating
-                # Cell inputs are the output of cell 4 and the inverse of PLC axis 4 (36+64)
+                # Inputs: cell 4 and inverse of PLC axis 4 (36+64).
                 # Triggers with every stage sync signal
                 "6 m e = 5",
                 "6 cca y = 5",
@@ -1468,7 +1397,7 @@ class TigerController:
         logger.debug("Waiting for loop to finish...")
         bit4 = 1
         while bit4 == 1:
-            self.send_command(f"6 rdadc z?")
+            self.send_command("6 rdadc z?")
             # returns 16-bit integer indicating state of all 16 cells,
             # where the 4th least significant bit gives the value of cell 4
             response = self.read_response()

@@ -1,0 +1,302 @@
+{
+  "baseline_commit": "db90c079d",
+  "journal": {
+    "payload": {
+      "attempts": [],
+      "cancelled": false,
+      "identity_hash": "e2e198acef832dc2a692d3108b31cafe6e39a0186f3f91f1af80126e9763d9b7",
+      "schema_version": 1
+    },
+    "sha256": "38f3ad135182dd85c4aa132d2eb1a80d9c472796f9f3fd5fa5b8d0319fc37206"
+  },
+  "manifest": {
+    "payload": {
+      "acquisition_id": "phase8-compatibility",
+      "attempts": [],
+      "cancelled": false,
+      "capabilities": [
+        {
+          "camera_id": "left",
+          "dtype": "uint16",
+          "simulation": true,
+          "stable_copy": true,
+          "timing_modes": [
+            "encoder",
+            "cyclic"
+          ]
+        }
+      ],
+      "confirmed_context": {},
+      "identity_hash": "e2e198acef832dc2a692d3108b31cafe6e39a0186f3f91f1af80126e9763d9b7",
+      "journal_file": "slab_journal.json",
+      "options": {
+        "drain_timeout_ns": 1000000000,
+        "max_attempts": 1,
+        "max_batch_frames": 64,
+        "max_buffer_bytes": 536870912,
+        "poll_interval_ns": 1000000,
+        "pool_capacity": 8,
+        "ring_capacity": 8,
+        "sweep_timeout_ns": 60000000000,
+        "writer_capacity": 8,
+        "writer_close_timeout_s": 1.0,
+        "writer_latency_ns": 0
+      },
+      "pixel_integrity": "not_hashed",
+      "plan": {
+        "calibration": {
+          "axes": [
+            {
+              "controller": "",
+              "direction": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "hardware_axis": "",
+              "limits_um": [
+                -100.0,
+                100.0
+              ],
+              "name": "travel",
+              "reference_um": 0.0
+            },
+            {
+              "controller": "",
+              "direction": [
+                0.0,
+                1.0,
+                0.0
+              ],
+              "hardware_axis": "",
+              "limits_um": [
+                -100.0,
+                100.0
+              ],
+              "name": "across",
+              "reference_um": 0.0
+            },
+            {
+              "controller": "",
+              "direction": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "hardware_axis": "",
+              "limits_um": [
+                -100.0,
+                100.0
+              ],
+              "name": "vertical",
+              "reference_um": 0.0
+            },
+            {
+              "controller": "",
+              "direction": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "hardware_axis": "",
+              "limits_um": [
+                -100.0,
+                100.0
+              ],
+              "name": "objective",
+              "reference_um": 7.0
+            }
+          ],
+          "calibration_id": "slab-fixture",
+          "encoder_divider_limits": [
+            1,
+            65534
+          ],
+          "encoder_step_um": 0.1,
+          "roles": {
+            "fast": "travel",
+            "focus": "objective",
+            "height": "vertical",
+            "slow": "across"
+          },
+          "schema_version": 1,
+          "views": [
+            {
+              "bytes_per_pixel": 2,
+              "center_um": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "column_vector_um": [
+                0.0,
+                1.0,
+                0.0
+              ],
+              "crop_pixels": [
+                0,
+                0
+              ],
+              "row_vector_um": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "shape": [
+                4,
+                6
+              ],
+              "view_id": "left"
+            }
+          ]
+        },
+        "geometry": {
+          "height_positions_um": [
+            0.0
+          ],
+          "role_bounds": {
+            "lower": [
+              0.0,
+              -1.0,
+              -1.0
+            ],
+            "upper": [
+              3.0,
+              1.0,
+              1.0
+            ]
+          },
+          "role_origin_um": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "sampling": {
+            "encoder_divider": 10,
+            "frame_rate_hz": 20.0,
+            "mechanical_spacing_um": 1.0,
+            "normal_spacings_um": [
+              [
+                "left",
+                1.0
+              ]
+            ],
+            "speed_um_s": 20.0
+          },
+          "slow_positions_um": [
+            0.0
+          ],
+          "sweeps": [
+            {
+              "approach_um": -0.25,
+              "channel": "green",
+              "coverage_bounds": {
+                "lower": [
+                  0.0,
+                  -1.0,
+                  -1.0
+                ],
+                "upper": [
+                  3.0,
+                  1.0,
+                  1.0
+                ]
+              },
+              "departure_um": 3.25,
+              "fast_direction": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "fast_end_um": 3.0,
+              "fast_start_um": 0.0,
+              "focus_um": 7.0,
+              "frame_count": 4,
+              "height_index": 0,
+              "height_um": 0.0,
+              "origin_um": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "row_index": 0,
+              "signed_step_um": 1.0,
+              "slow_um": 0.0,
+              "speed_um_s": 20.0,
+              "sweep_id": 0,
+              "valid_frame_start": 0,
+              "valid_frame_stop": 4,
+              "view": {
+                "bytes_per_pixel": 2,
+                "center_um": [
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                "column_vector_um": [
+                  0.0,
+                  1.0,
+                  0.0
+                ],
+                "crop_pixels": [
+                  0,
+                  0
+                ],
+                "row_vector_um": [
+                  0.0,
+                  0.0,
+                  1.0
+                ],
+                "shape": [
+                  4,
+                  6
+                ],
+                "view_id": "left"
+              }
+            }
+          ],
+          "usable_height_um": 4.0,
+          "usable_width_um": 6.0
+        },
+        "request": {
+          "bounds": {
+            "lower": [
+              0.0,
+              -1.0,
+              -1.0
+            ],
+            "upper": [
+              3.0,
+              1.0,
+              1.0
+            ]
+          },
+          "channels": [
+            "green"
+          ],
+          "direction": 1,
+          "focus_positions_um": [
+            7.0
+          ],
+          "frame_rate_hz": 20.0,
+          "height_overlap": 0.0,
+          "height_positions_um": [],
+          "max_sweeps": 100000,
+          "overscan_um": 0.25,
+          "padding_frames": 0,
+          "slow_overlap": 0.0,
+          "spacing_mode": "normal",
+          "spacing_um": 1.0,
+          "spacing_view": null,
+          "timing_mode": "encoder",
+          "view_ids": []
+        },
+        "schema_version": 1
+      },
+      "requested_context": {},
+      "schema": "navigate.slab_acquisition",
+      "schema_version": 1
+    },
+    "sha256": "5b5a6917dcfa0569e4e96cefb66005512229876ae967034a85cd015ea906ec47"
+  }
+}

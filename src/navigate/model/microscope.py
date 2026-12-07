@@ -522,7 +522,7 @@ class Microscope:
             if name in parameters:
                 value = parameters[name]
                 if value == "Unknown":
-                    # if value is unknown, we don't set it, because the camera doesn't support it
+                    # Unknown means this setting is unsupported by the camera.
                     continue
                 if self.camera.set_advanced_setting(name, value) != value:
                     raise RuntimeError(f"Saved camera {name} was not confirmed.")
@@ -592,6 +592,23 @@ class Microscope:
         logger.debug(f"Running microscope {self.microscope_name}")
         self.report_camera_settings()
         self.confirm_camera_exposures()
+        if getattr(self.camera, "requires_idle_exposure", False) is True:
+            # Some cameras lock exposure while acquisition is armed. Never stop
+            # and restart behind the receiver: doing so could discard unread
+            # frames. Use a common confirmed exposure or reject before start.
+            selected = [
+                channel for channel in self.channels.values() if channel["is_selected"]
+            ]
+            timings = [self._confirmed_channel_timing(channel) for channel in selected]
+            if not timings or any(timing is None for timing in timings):
+                raise RuntimeError("Camera requires an idle-confirmed exposure")
+            if len({timing.exposure_time for timing in timings}) != 1:
+                raise ValueError(
+                    "This camera requires the same exposure for all selected "
+                    "channels in one acquisition; acquire different exposures "
+                    "separately"
+                )
+            self.set_camera_exposure_time(selected[0])
         waveform = (
             self.calculate_all_waveform()
             if getattr(self.camera, "requires_exposure_confirmation", False) is True
@@ -1410,14 +1427,41 @@ class Microscope:
         self.central_focus = self.get_stage_position().get("f_pos", self.central_focus)
         return errors
 
-    def get_stage_position(self) -> dict:
+    def get_stage_position(self, *, require_fresh: bool = False) -> dict:
         """Get stage position.
+
+        Parameters
+        ----------
+        require_fresh : bool, optional
+            Require a complete, finite reply from every active stage device.
+            Bypass the acquisition cache and publish it only after all replies
+            validate. Used to anchor relative acquisitions before camera startup.
 
         Returns
         -------
         stage_position : dict
             Dictionary of stage positions.
         """
+        if require_fresh:
+            self.ask_stage_for_position = True
+            fresh = {}
+            for stage, axes in self.stages_list:
+                reply = stage.report_position()
+                for axis in axes:
+                    key = f"{axis}_pos"
+                    try:
+                        value = float(reply[key])
+                        if not isfinite(value):
+                            raise ValueError("Nonfinite stage coordinate")
+                    except (KeyError, TypeError, ValueError) as error:
+                        raise ValueError(
+                            f"A fresh, finite {axis} position is required "
+                            "for a relative stack"
+                        ) from error
+                    fresh[key] = value
+            self.ret_pos_dict.update(fresh)
+            self.ask_stage_for_position = False
+
         if self.ask_stage_for_position:
             for stage, axes in self.stages_list:
                 temp_pos = stage.report_position()

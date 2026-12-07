@@ -1,0 +1,849 @@
+# Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
+# All rights reserved. See LICENSE.md for license terms.
+"""ASI implementation of the vendor-neutral slab motion interfaces."""
+
+from __future__ import annotations
+from dataclasses import asdict, replace
+import math
+import re
+import threading
+import time
+from typing import Any, Callable
+from navigate.config.slab_instrument import SlabInstrument
+from navigate.model.slab_device_interfaces import SlabStageAdapter, SlabMotionSession
+from navigate.model.devices.APIs.asi.scan_protocol import ScanProgram, number_assignment
+from navigate.model.devices.APIs.asi.native_raster import (
+    compile_native_raster,
+    stage_native_raster,
+)
+from navigate.model.sweep_contract import SweepSpec
+from navigate.tools.slab_geometry import SlabPlan, SweepPlan
+
+
+class ASISlabStageAdapter(SlabStageAdapter):
+    """Use the existing ASI connection; preserve controller-wide ownership."""
+
+    supports_native_raster = True
+    _ownership_lock = threading.RLock()
+
+    def __init__(
+        self, *, stage: Any, profile: SlabInstrument, controller_exclusive: bool
+    ) -> None:
+        self.stage, self.profile = stage, profile
+        self.config = profile.to_dict()
+        self.controller_exclusive = controller_exclusive
+        self.tiger = stage.asi_controller
+        self.logical = self.config["stage"]["axes"]
+        self.axes = tuple(
+            str(stage.axes_mapping.get(self.logical[k], "")).upper()
+            for k in ("fast", "slow", "height")
+        )
+        if (
+            any(not a or len(a) != 1 or not a.isalpha() for a in self.axes)
+            or len(set(self.axes)) != 3
+        ):
+            raise ValueError("ASI roles must map to three distinct physical motor axes")
+        self.fast, self.slow, self.height = self.axes
+        self.motion = self.config["motion"]
+        self.encoder_output = self.config["stage"]["encoder_output"]
+        self.plan = None
+        self.height_window_um = None
+        self.axis_windows_um = {}
+        self.native = False
+        self.card = None
+
+    def preflight(self, plan: SlabPlan, *, native: bool) -> None:
+        current_axes = tuple(
+            str(self.stage.axes_mapping.get(self.logical[k], "")).upper()
+            for k in ("fast", "slow", "height")
+        )
+        if current_axes != self.axes:
+            raise ValueError(
+                "Mapped physical axes changed; resolve the instrument again"
+            )
+        if not self.controller_exclusive:
+            raise ValueError("Exclusive stage controller ownership required")
+        if getattr(self.tiger, "_physical_sweep_owner", None) is not None or getattr(
+            self.tiger, "_scan_sessions", {}
+        ):
+            raise RuntimeError("Previous stage owner requires recovery")
+        if any(
+            getattr(plan.calibration.roles, k) != self.logical[k] for k in self.logical
+        ):
+            raise ValueError(
+                "Instrument axes disagree with the calibrated acquisition roles"
+            )
+        quantum = 1000 / self.config["stage"]["encoder_counts_per_mm"]
+        if not math.isclose(
+            plan.calibration.encoder_step_um or 0, quantum, rel_tol=1e-9
+        ):
+            raise ValueError("Instrument encoder scale disagrees with calibration")
+        caps = self.tiger.discover_scan_capabilities(
+            self.fast, encoder_output=self.encoder_output, encoder_axis=self.fast
+        )
+        if caps.encoder_counts_per_mm != self.config["stage"]["encoder_counts_per_mm"]:
+            raise ValueError("Stage encoder readback disagrees with configured scale")
+        self.card = caps.card_address
+        self.native = native
+        if native:
+            slow = self.tiger.discover_scan_capabilities(
+                self.slow, encoder_output=self.encoder_output, encoder_axis=self.fast
+            )
+            if slow.card_address != caps.card_address or any(
+                c.axis_type != "x" for c in (caps, slow)
+            ):
+                raise ValueError(
+                    "ASI native rows require compatible motor axes on one card"
+                )
+        self._all_axes_idle()
+        self._manual_inputs_disabled()
+        self._corrections()
+        for sweep in plan.sweeps:
+            self._validate_targets(plan, sweep)
+        height = self.tiger.get_axis_position_um(self.height)
+        heights = [height, *(s.height_um for s in plan.sweeps)]
+        if (
+            not all(math.isfinite(v) for v in heights)
+            or max(heights) - min(heights) > self.motion["max_height_span_um"] - 1
+        ):
+            raise ValueError("Height travel exceeds the configured span (2 mm maximum)")
+        window = (min(heights) - 0.5, max(heights) + 0.5)
+        if self.height_window_um is not None and not all(
+            self.height_window_um[0] <= h <= self.height_window_um[1] for h in heights
+        ):
+            raise ValueError("Height moved outside the preflight height window")
+        self.height_window_um = self.height_window_um or window
+        for sweep in plan.sweeps:
+            self._validate_targets(plan, sweep)
+        self._validate_axis_spans(plan)
+        self.plan = plan
+
+    def _validate_axis_spans(self, plan: SlabPlan) -> None:
+        """Bind excursion limits to physical motors, independently of role names."""
+        for axis, span in self.motion["axis_max_span_um"].items():
+            if axis not in self.tiger.default_axes_sequence:
+                raise ValueError(f"Unknown physical axis in travel policy: {axis}")
+            values = [self.tiger.get_axis_position_um(axis)]
+            for sweep in plan.sweeps:
+                if axis == self.fast:
+                    end = sweep.fast_start_um + math.copysign(
+                        (sweep.frame_count - 0.5) * abs(sweep.signed_step_um),
+                        sweep.signed_step_um,
+                    )
+                    margin = (
+                        sweep.speed_um_s / 1000 * self.motion["acceleration_ms"]
+                        + self.motion["extra_margin_um"]
+                    )
+                    values.extend(
+                        (
+                            min(sweep.fast_start_um, end) - margin,
+                            max(sweep.fast_start_um, end) + margin,
+                        )
+                    )
+                elif axis == self.slow:
+                    margin = self.motion["extra_margin_um"] if self.native else 0
+                    values.extend((sweep.slow_um - margin, sweep.slow_um + margin))
+                elif axis == self.height:
+                    values.append(sweep.height_um)
+            if (
+                not all(math.isfinite(v) for v in values)
+                or max(values) - min(values) > span - 1
+            ):
+                raise ValueError(
+                    f"Physical {axis} travel exceeds its configured maximum span"
+                )
+            old = self.axis_windows_um.get(axis)
+            if old is not None and not all(old[0] <= v <= old[1] for v in values):
+                raise ValueError(
+                    f"Physical {axis} moved outside the frozen travel window"
+                )
+            self.axis_windows_um[axis] = old or (min(values) - 0.5, max(values) + 0.5)
+
+    def check_position(self, axis: str, position: float) -> None:
+        """Enforce declared physical-axis windows during moves and readbacks."""
+        window = self.axis_windows_um.get(axis)
+        if not math.isfinite(position) or (
+            window is not None and not window[0] <= position <= window[1]
+        ):
+            raise RuntimeError(f"Physical {axis} exceeded its frozen travel window")
+
+    def create_session(
+        self, specs: tuple[SweepSpec, ...], evidence: dict[str, Any]
+    ) -> SlabMotionSession:
+        if self.plan is None:
+            raise RuntimeError("Preflight stage before creating a motion session")
+        return ASISlabMotion(self, specs, evidence)
+
+    def confirmed_context(self) -> dict[str, Any]:
+        return {
+            "axis_bindings": dict(zip(("fast", "slow", "height"), self.axes)),
+            "height_window_um": self.height_window_um,
+            "axis_travel_windows_um": dict(self.axis_windows_um),
+            "encoder_card": self.card,
+            "end_position_policy": "Fast returns after success; native row returns to first row; height stays at last height",
+        }
+
+    def _corrections(self) -> None:
+        for command in (f"OS {self.fast}?", f"BACKLASH {self.fast}?"):
+            if number_assignment(self.tiger._scan_exchange(command), self.fast) != 0:
+                raise RuntimeError(
+                    "Scope profile requires saved zero fast-axis corrections"
+                )
+        info = self.tiger._scan_exchange(f"INFO {self.fast}", multiline=True)
+        for name in ("enc_backlash", "enc_overshoot"):
+            match = re.search(rf"{name}\s*:\s*(-?\d+)", info)
+            if match is None or int(match[1]) != 0:
+                raise RuntimeError(f"Unconfirmed zero internal {name}")
+
+    def _all_axes_idle(self) -> None:
+        axes = self.tiger.default_axes_sequence
+        if not axes:
+            raise RuntimeError("Tiger axis inventory unavailable")
+        for axis in axes:
+            if self.tiger._scan_exchange(f"RS {axis}?") != ":A N":
+                raise RuntimeError(f"Tiger {axis} is busy or unreadable")
+
+    def _manual_inputs_disabled(self) -> None:
+        """Require manual motion sources to be disabled for exclusive scans."""
+        for axis in self.axes:
+            value = number_assignment(self.tiger._scan_exchange(f"J {axis}?"), axis)
+            if value != 0:
+                raise RuntimeError(
+                    f"Disable Tiger {axis} joystick input before physical slab acquisition"
+                )
+
+    def _limits(self, plan: SlabPlan, role: str) -> tuple[float, float]:
+        """Intersect calibrated travel with configured stage limits."""
+        lo, hi = plan.calibration.axis(role).limits_um
+        return (
+            max(lo, getattr(self.stage, f"{role}_min", lo)),
+            min(hi, getattr(self.stage, f"{role}_max", hi)),
+        )
+
+    def _validate_targets(self, plan: SlabPlan, sweep: SweepPlan) -> None:
+        """Reject any unsafe sweep before the first move in the slab."""
+        roles = plan.calibration.roles
+        for role, target in (
+            (roles.slow, sweep.slow_um),
+            (roles.height, sweep.height_um),
+        ):
+            lo, hi = self._limits(plan, role)
+            if not math.isfinite(target) or not lo + 0.5 <= target <= hi - 0.5:
+                raise ValueError(f"Physical {role} target exceeds configured limits")
+        end = sweep.fast_start_um + math.copysign(
+            (sweep.frame_count - 0.5) * abs(sweep.signed_step_um), sweep.signed_step_um
+        )
+        lo, hi = self._limits(plan, roles.fast)
+        margin = (
+            sweep.speed_um_s / 1000 * self.motion["acceleration_ms"]
+            + self.motion["extra_margin_um"]
+        )
+        if not all(math.isfinite(v) for v in (sweep.fast_start_um, end)) or (
+            min(sweep.fast_start_um, end) - margin < lo
+            or max(sweep.fast_start_um, end) + margin > hi
+        ):
+            raise ValueError("Physical scan envelope exceeds configured limits")
+
+
+class ASISlabMotion(SlabMotionSession):
+    """Retain every changed setting and the stage lease through cleanup failures."""
+
+    def __init__(
+        self,
+        backend: ASISlabStageAdapter,
+        specs: tuple[SweepSpec, ...],
+        evidence: dict[str, Any],
+    ) -> None:
+        self.backend, self.specs, self.spec = backend, specs, specs[0]
+        self.tiger = backend.tiger
+        self.fast, self.slow, self.height = backend.axes
+        self.motion = backend.motion
+        self.evidence = evidence
+        self.scan = None
+        self.saved_t = self.origin_um = None
+        self._claimed = self._stage_stopped = self._stage_restored = False
+        self._natural = self._returned = False
+        self._position_speed_saved = None
+        self._transition_saved = {}
+        self._check_cancel = lambda: None
+        self.allow_return = False
+
+    def set_cancel_check(self, check: Callable[[], None]) -> None:
+        """Bind cancellation for blocking positioning.
+
+        Parameters
+        ----------
+        check : callable
+            Coordinator check that raises its cancellation exception on request.
+        """
+        self._check_cancel = check
+
+    def _busy(self, axis: str | None = None) -> bool:
+        axis = axis or self.fast
+        reply = self.tiger._scan_exchange(f"RS {axis}?")
+        if reply not in (":A N", ":A B"):
+            raise RuntimeError(f"Unconfirmed {axis} busy response: {reply!r}")
+        return reply == ":A B"
+
+    def _wait_position(
+        self,
+        target: float,
+        *,
+        start: float,
+        timeout: float = 5,
+        axis: str | None = None,
+    ) -> None:
+        axis = axis or self.fast
+        lo, hi = sorted((start, target))
+        deadline, stable = time.monotonic() + timeout, None
+        while True:
+            self._check_cancel()
+            position, busy = self.tiger.get_axis_position_um(axis), self._busy(axis)
+            self.backend.check_position(axis, position)
+            now = time.monotonic()
+            sample = {"time": now, "position_um": position, "busy": busy}
+            if axis == self.fast:
+                self.evidence["return_samples"].append(sample)
+            else:
+                self.evidence["transitions"][-1]["samples"].append(sample)
+                if (
+                    axis == self.height
+                    and not self.backend.height_window_um[0]
+                    <= position
+                    <= self.backend.height_window_um[1]
+                ):
+                    raise RuntimeError(
+                        "Height axis exceeded the preflight height window"
+                    )
+            if (
+                not math.isfinite(position)
+                or not lo - 0.500001 <= position <= hi + 0.500001
+            ):
+                raise RuntimeError("Position correction exceeded its commanded segment")
+            if not busy and abs(position - target) <= 0.300001:
+                stable = now if stable is None else stable
+                if now - stable >= 0.2:
+                    return
+            else:
+                stable = None
+            if now >= deadline:
+                raise TimeoutError("Position correction did not settle")
+            time.sleep(0.01)
+
+    def prepare(self) -> None:
+        b = self.backend
+        with b._ownership_lock, self.tiger.scan_transaction():
+            if getattr(self.tiger, "_physical_sweep_owner", None) is not None:
+                raise RuntimeError("Tiger controller already has a sweep owner")
+            # Reject foreign prepared owners before claiming cleanup authority.
+            # Otherwise a failed prepare could HALT somebody else's moving scan.
+            if getattr(self.tiger, "_scan_sessions", {}):
+                raise RuntimeError("Tiger has another prepared scan owner")
+            self.tiger._physical_sweep_owner = self
+            self._claimed = True
+        b._all_axes_idle()
+        b._manual_inputs_disabled()
+        b._corrections()
+        self._verify_stationary()
+        self.origin_um = self.tiger.get_axis_position_um(self.fast)
+        sweep = self.spec.sweep
+        b._validate_targets(b.plan, sweep)
+        # Reject an externally changed height before moving even the row axis.
+        height = self.tiger.get_axis_position_um(self.height)
+        if not b.height_window_um[0] <= height <= b.height_window_um[1]:
+            raise ValueError("Height axis moved outside the preflight height window")
+        for axis, target in (
+            (self.slow, sweep.slow_um),
+            (self.height, sweep.height_um),
+        ):
+            self._check_cancel()
+            position = self.tiger.get_axis_position_um(axis)
+            if axis == self.height and not all(
+                b.height_window_um[0] <= value <= b.height_window_um[1]
+                for value in (position, target)
+            ):
+                raise ValueError(
+                    "Height axis moved outside the preflight height window"
+                )
+            if not math.isfinite(position):
+                raise RuntimeError(f"Nonfinite Tiger {axis} transition position")
+            if abs(position - target) > 0.3 + 1e-9:
+                self._move_transition(axis, target, start=position)
+        self.evidence["armed_positions_um"] = {
+            axis: self.tiger.get_axis_position_um(axis)
+            for axis in (self.slow, self.height)
+        }
+        for axis, target in (
+            (self.slow, sweep.slow_um),
+            (self.height, sweep.height_um),
+        ):
+            actual = self.evidence["armed_positions_um"][axis]
+            if not math.isfinite(actual) or abs(actual - target) > 0.300001:
+                raise RuntimeError(f"Tiger {axis} target not confirmed before arming")
+        self._prepare_scan()
+
+    def _prepare_scan(self) -> None:
+        if self.backend.native:
+            self._prepare_native_scan()
+            return
+        b = self.backend
+        caps = self.tiger.discover_scan_capabilities(
+            self.fast, encoder_output=b.encoder_output, encoder_axis=self.fast
+        )
+        if getattr(self.tiger, "_scan_sessions", {}):
+            raise RuntimeError("Tiger has another prepared scan owner")
+        self.saved_t = number_assignment(
+            self.tiger._scan_exchange(f"{self.backend.card}SCANV T?"), "T"
+        )
+        self.tiger._scan_ack(f"{self.backend.card}SCANV T=0")
+        sweep = self.spec.sweep
+        end = sweep.fast_start_um + math.copysign(
+            (sweep.frame_count - 0.5) * abs(sweep.signed_step_um), sweep.signed_step_um
+        )
+        limits = b._limits(b.plan, b.logical["fast"])
+        program = ScanProgram(
+            sweep.fast_start_um / 1000,
+            end / 1000,
+            sweep.speed_um_s / 1000,
+            tuple(value / 1000 for value in limits),
+            encoder_divider=round(
+                abs(sweep.signed_step_um) / b.plan.calibration.encoder_step_um
+            ),
+            acceleration_ms=self.motion["acceleration_ms"],
+            settling_ms=0,
+            extra_margin_mm=self.motion["extra_margin_um"] / 1000,
+            expected_encoder_pulses=sweep.frame_count,
+        )
+        margin_um = (
+            sweep.speed_um_s / 1000 * self.motion["acceleration_ms"]
+            + self.motion["extra_margin_um"]
+        )
+        low, high = sorted((sweep.fast_start_um, end))
+        if low - margin_um < limits[0] or high + margin_um > limits[1]:
+            raise ValueError("Physical scan envelope exceeds configured limits")
+        if abs(self.origin_um - sweep.fast_start_um) > 0.3:
+            self._move_position(sweep.fast_start_um, start=self.origin_um)
+        try:
+            self.scan = self.tiger.prepare_scan(caps, program)
+        except BaseException:
+            candidate = getattr(self.tiger, "_scan_sessions", {}).get(self.backend.card)
+            if candidate is not None and candidate.program is program:
+                self.scan = candidate
+            raise
+
+    def _verify_stationary(self, timeout: float = 5) -> None:
+        deadline, stable, previous = time.monotonic() + timeout, None, None
+        while True:
+            self.backend._all_axes_idle()
+            position = tuple(
+                self.tiger.get_axis_position_um(axis) for axis in self.backend.axes
+            )
+            for axis, value in zip(self.backend.axes, position):
+                self.backend.check_position(axis, value)
+            if not all(math.isfinite(value) for value in position):
+                raise RuntimeError("Nonfinite Tiger position")
+            now = time.monotonic()
+            if previous is not None and all(
+                abs(value - prior) <= 0.100001
+                for value, prior in zip(position, previous)
+            ):
+                stable = now if stable is None else stable
+                if now - stable >= 0.2:
+                    self._stage_stopped = True
+                    return
+            else:
+                stable, previous = None, position
+            if now >= deadline:
+                raise TimeoutError("Stationary motor position unconfirmed")
+            time.sleep(0.01)
+
+    def stop(self, *, natural: bool) -> None:
+        self._natural = natural
+        if not self._claimed:
+            return
+        self._stage_stopped = False
+        if self.scan is not None and not self.scan.closed:
+            if self._natural:
+                self.scan.wait_until_stopped()
+            else:
+                self.allow_return = False
+                self.evidence["host_stop_issued"] = True
+                self.scan.stop(allow_controller_halt=self.backend.controller_exclusive)
+        else:
+            with self.tiger.scan_transaction():
+                if any(
+                    owner is not self.scan
+                    for owner in getattr(self.tiger, "_scan_sessions", {}).values()
+                ):
+                    raise RuntimeError(
+                        "Cannot stop controller with another prepared scan owner"
+                    )
+                self.tiger.resynchronize_scan_replies(timeout_s=0.5)
+                if any(self._busy(axis) for axis in self.tiger.default_axes_sequence):
+                    self.allow_return = False
+                    self.evidence["host_stop_issued"] = True
+                    self.tiger._scan_ack("HALT")
+                    self.tiger.resynchronize_scan_replies(timeout_s=0.5)
+        self._verify_stationary()
+
+    def restore(self) -> None:
+        if self._stage_restored:
+            return
+        if not self._claimed:
+            self._stage_restored = True
+            return
+        if not self._stage_stopped:
+            raise RuntimeError("Stage stop is unconfirmed; settings remain reserved")
+        if self.scan is not None:
+            self.scan.restore()
+        self._restore_position_speed()
+        self._restore_transition_settings()
+        if self.saved_t is not None:
+            self.tiger._scan_ack(f"{self.backend.card}SCANV T={self.saved_t:.6f}")
+            actual = number_assignment(
+                self.tiger._scan_exchange(f"{self.backend.card}SCANV T?"), "T"
+            )
+            if actual != self.saved_t and self.saved_t == 0.03631 and actual == 0.03630:
+                self.tiger._scan_ack(f"{self.backend.card}SCANV T=0.036311")
+            if (
+                number_assignment(
+                    self.tiger._scan_exchange(f"{self.backend.card}SCANV T?"), "T"
+                )
+                != self.saved_t
+            ):
+                raise RuntimeError("Tiger settling restoration failed")
+        if self._claimed:
+            self.backend._corrections()
+        self._stage_restored = True
+
+    def _restore_transition_settings(self) -> None:
+        """Retain row/height settings until stopped and verified restored."""
+        if self._transition_saved and not self._stage_stopped:
+            raise RuntimeError(
+                "Confirm motor stop before restoring transition settings"
+            )
+        for axis, values in list(self._transition_saved.items()):
+            for command, saved in values.items():
+                self.tiger._scan_ack(f"{command} {axis}={saved:.6f}")
+                actual = number_assignment(
+                    self.tiger._scan_exchange(f"{command} {axis}?"), axis
+                )
+                tolerance = 0.00015 if axis == self.height and command == "S" else 1e-8
+                if not math.isclose(actual, saved, rel_tol=0.0, abs_tol=tolerance):
+                    raise RuntimeError(f"Tiger {axis} {command} restoration mismatch")
+            del self._transition_saved[axis]
+
+    def _move_transition(self, axis: str, target: float, *, start: float) -> None:
+        """Move a row/height with outputs dark and temporary zero corrections."""
+        role = (
+            self.backend.plan.calibration.roles.slow
+            if axis == self.slow
+            else self.backend.plan.calibration.roles.height
+        )
+        lo, hi = self.backend._limits(self.backend.plan, role)
+        if not all(math.isfinite(v) and lo <= v <= hi for v in (start, target)):
+            raise ValueError(f"Tiger {axis} transition exceeds configured limits")
+        saved = {
+            command: number_assignment(
+                self.tiger._scan_exchange(f"{command} {axis}?"), axis
+            )
+            for command in ("S", "BACKLASH", "OS")
+        }
+        if not all(math.isfinite(v) for v in saved.values()) or saved["S"] <= 0:
+            raise RuntimeError(f"Invalid Tiger {axis} settings snapshot")
+        self._transition_saved[axis] = saved
+        for command in ("BACKLASH", "OS"):
+            self.tiger._scan_ack(f"{command} {axis}=0")
+            if (
+                number_assignment(self.tiger._scan_exchange(f"{command} {axis}?"), axis)
+                != 0
+            ):
+                raise RuntimeError(f"Tiger {axis} zero {command} unconfirmed")
+        info = self.tiger._scan_exchange(f"INFO {axis}", multiline=True)
+        for name in ("enc_backlash", "enc_overshoot"):
+            match = re.search(rf"{name}\s*:\s*(-?\d+)", info)
+            if match is None or int(match[1]) != 0:
+                raise RuntimeError(f"Tiger {axis} zero {name} unconfirmed")
+        speed = min(
+            saved["S"],
+            self.motion[
+                "height_speed_um_s" if axis == self.height else "row_speed_um_s"
+            ]
+            / 1000,
+        )
+        self.tiger._scan_ack(f"S {axis}={speed:.6f}")
+        actual = number_assignment(self.tiger._scan_exchange(f"S {axis}?"), axis)
+        if not 0 < actual <= speed + 0.00015 or abs(actual - speed) > 0.00015:
+            raise RuntimeError(f"Tiger {axis} transition speed mismatch")
+        self.evidence.setdefault("transitions", []).append(
+            {
+                "axis": axis,
+                "start_um": start,
+                "target_um": target,
+                "speed_mm_s": actual,
+                "saved_settings": saved,
+                "samples": [],
+            }
+        )
+        self._check_cancel()
+        self._stage_stopped = False
+        self.tiger.move_axis(axis, target * 10)
+        self._wait_position(
+            target,
+            start=start,
+            # A finely tuned slow axis can spend several seconds settling
+            # after reaching its target. Keep checking Cancel, busy, position
+            # and excursion bounds throughout this finite settling allowance.
+            timeout=abs(target - start) / (actual * 1000) + 10,
+            axis=axis,
+        )
+        self._stage_stopped = True
+        self._restore_transition_settings()
+
+    def _restore_position_speed(self) -> None:
+        """Restore a temporary move speed only after confirmed motor stop."""
+        if self._position_speed_saved is None:
+            return
+        if not self._stage_stopped:
+            raise RuntimeError("Confirm motor stop before restoring position speed")
+        saved = self._position_speed_saved
+        self.tiger._scan_ack(f"S {self.fast}={saved:.6f}")
+        actual = number_assignment(
+            self.tiger._scan_exchange(f"S {self.fast}?"), self.fast
+        )
+        if not math.isclose(actual, saved, rel_tol=0.0, abs_tol=1e-8):
+            raise RuntimeError("Position speed restoration readback mismatch")
+        self._position_speed_saved = None
+
+    def _move_position(self, target: float, *, start: float) -> None:
+        """Use a checked slow approach/return without changing saved tuning."""
+        saved = number_assignment(
+            self.tiger._scan_exchange(f"S {self.fast}?"), self.fast
+        )
+        if not math.isfinite(saved) or saved <= 0:
+            raise RuntimeError("Invalid position speed readback")
+        self._position_speed_saved = saved
+        speed = min(
+            saved, self.motion["return_speed_um_s"] / 1000
+        )  # mm/s; avoid the rapid-return servo excursion.
+        self.tiger._scan_ack(f"S {self.fast}={speed:.6f}")
+        actual = number_assignment(
+            self.tiger._scan_exchange(f"S {self.fast}?"), self.fast
+        )
+        if not math.isclose(actual, speed, rel_tol=0.0, abs_tol=1e-8):
+            raise RuntimeError("Position speed readback mismatch")
+        self.evidence.setdefault("position_moves", []).append(
+            {"start_um": start, "target_um": target, "speed_mm_s": actual}
+        )
+        self._check_cancel()
+        self._stage_stopped = False
+        self.tiger.move_axis(self.fast, target * 10)
+        self._wait_position(
+            target, start=start, timeout=abs(target - start) / (actual * 1000) + 5
+        )
+        self._stage_stopped = True
+        self._restore_position_speed()
+
+    def finalize_position(self, *, success: bool) -> None:
+        """Return only after the coordinator durably closes a successful writer."""
+        if not success or not self._natural or self._returned:
+            return
+        if not self._stage_restored:
+            raise RuntimeError("Restore stage before return")
+        self._verify_stationary()
+        self.allow_return = True
+        self._stage_restored = False
+        position = self.tiger.get_axis_position_um(self.fast)
+        self.evidence["return_start_um"] = position
+        self.evidence["return_samples"] = []
+        if abs(position - self.origin_um) > 0.3:
+            # The saved sweep is complete. Finish this bounded, guarded return
+            # and restore speed before honoring Cancel between sweeps.
+            check = self._check_cancel
+            self._check_cancel = lambda: None
+            try:
+                self._move_position(self.origin_um, start=position)
+            finally:
+                self._check_cancel = check
+        self._returned = True
+        samples = self.evidence["return_samples"]
+        self.evidence["return_final_error_um"] = (
+            self.tiger.get_axis_position_um(self.fast) - self.origin_um
+        )
+        if samples:
+            positions = [sample["position_um"] for sample in samples]
+            lo, hi = sorted((self.evidence["return_start_um"], self.origin_um))
+            self.evidence["return_outside_segment_um"] = max(
+                0.0, lo - min(positions), max(positions) - hi
+            )
+        else:
+            self.evidence["return_outside_segment_um"] = 0.0
+        self.backend._corrections()
+        self._stage_restored = True
+
+    def _prepare_native_scan(self) -> None:
+        plan = self.backend.plan
+        groups = tuple((plan.sweeps.index(s.sweep),) for s in self.specs)
+        program = compile_native_raster(plan, groups)
+        program = replace(
+            program,
+            fast=replace(
+                program.fast,
+                acceleration_ms=self.motion["acceleration_ms"],
+                settling_ms=0,
+                extra_margin_mm=self.motion["extra_margin_um"] / 1000,
+                travel_limits_mm=tuple(
+                    v / 1000
+                    for v in self.backend._limits(plan, plan.calibration.roles.fast)
+                ),
+            ),
+            slow_travel_limits_mm=tuple(
+                v / 1000
+                for v in self.backend._limits(plan, plan.calibration.roles.slow)
+            ),
+        )
+        fast = self.tiger.discover_scan_capabilities(
+            self.fast,
+            encoder_output=self.backend.encoder_output,
+            encoder_axis=self.fast,
+        )
+        slow = self.tiger.discover_scan_capabilities(
+            self.slow,
+            encoder_output=self.backend.encoder_output,
+            encoder_axis=self.fast,
+        )
+        resolution = slow.encoder_counts_per_mm
+        if resolution is None or not math.isfinite(resolution) or resolution <= 0:
+            raise RuntimeError("Native slow-axis encoder resolution is unavailable")
+        requested_slow = program.slow_positions_mm
+        # Tiger stores an integer encoder increment between rows. Rounding
+        # only the endpoints leaves fractional increments for >2 rows, and
+        # SCANV then reports a different final endpoint. Quantize the origin
+        # and increment explicitly; preserve the requested geometry separately.
+        first_count = round(requested_slow[0] * resolution)
+        step_count = round(
+            (requested_slow[-1] - requested_slow[0])
+            * resolution
+            / (len(requested_slow) - 1)
+        )
+        commanded_slow = tuple(
+            (first_count + step_count * i) / resolution
+            for i in range(len(requested_slow))
+        )
+        program = replace(program, slow_positions_mm=commanded_slow)
+        self.evidence["slow_axis_command_quantization"] = {
+            "encoder_counts_per_mm": resolution,
+            "step_encoder_counts": step_count,
+            "requested_positions_um": [v * 1000 for v in requested_slow],
+            "commanded_positions_um": [v * 1000 for v in commanded_slow],
+            "max_error_um": max(
+                abs(a - b) * 1000 for a, b in zip(requested_slow, commanded_slow)
+            ),
+        }
+        self.saved_t = number_assignment(
+            self.tiger._scan_exchange(f"{self.backend.card}SCANV T?"), "T"
+        )
+        # Snapshot zero in the prepared scan, as in the independent-row path.
+        # The outer session restores the original value with the verified Tiger
+        # decimal-rounding workaround after all motion settings are restored.
+        self.tiger._scan_ack(f"{self.backend.card}SCANV T=0")
+        if abs(self.origin_um - self.spec.sweep.fast_start_um) > 0.3:
+            self._move_position(self.spec.sweep.fast_start_um, start=self.origin_um)
+        saved = {
+            k: number_assignment(
+                self.tiger._scan_exchange(f"{k} {self.slow}?"), self.slow
+            )
+            for k in ("S", "BACKLASH", "OS")
+        }
+        if not all(math.isfinite(v) for v in saved.values()) or saved["S"] <= 0:
+            raise RuntimeError("Invalid native slow-axis settings snapshot")
+        self._transition_saved[self.slow] = saved
+        for key, value in (
+            ("S", min(saved["S"], self.motion["row_speed_um_s"] / 1000)),
+            ("BACKLASH", 0),
+            ("OS", 0),
+        ):
+            self.tiger._scan_ack(f"{key} {self.slow}={value:.6f}")
+            actual = number_assignment(
+                self.tiger._scan_exchange(f"{key} {self.slow}?"), self.slow
+            )
+            tolerance = 0.00015 if key == "S" else 1e-8
+            if (
+                not math.isfinite(actual)
+                or abs(actual - value) > tolerance
+                or (key == "S" and actual <= 0)
+            ):
+                raise RuntimeError("Native slow-axis setting readback mismatch")
+        try:
+            self.scan = stage_native_raster(
+                self.tiger,
+                fast,
+                slow,
+                program,
+                terminal_margin_mm=abs(self.spec.sweep.signed_step_um) / 2000,
+            )
+        except BaseException:
+            candidate = getattr(self.tiger, "_scan_sessions", {}).get(self.backend.card)
+            if candidate is not None:
+                self.scan = candidate
+            raise
+        self.evidence["native_program"] = program.to_dict()
+        self.evidence["physical_fast_program"] = asdict(self.scan.program)
+
+    def verify_ready(self) -> None:
+        self.backend._manual_inputs_disabled()
+        self.backend._all_axes_idle()
+
+    def start(self) -> None:
+        self._stage_stopped = False
+        if self.backend.native:
+            self.scan.start(receivers_ready=True)
+            self.evidence["native_start_sent"] = True
+        else:
+            self.scan.start()
+
+    def poll_idle(self) -> bool:
+        position = self.tiger.get_axis_position_um(self.fast)
+        self.backend.check_position(self.fast, position)
+        lo, hi = self.scan.travel_envelope_mm
+        if (
+            not math.isfinite(position)
+            or not lo * 1000 - 0.1 <= position <= hi * 1000 + 0.1
+        ):
+            raise RuntimeError("Stage exceeded the verified travel envelope")
+        height = self.tiger.get_axis_position_um(self.height)
+        self.backend.check_position(self.height, height)
+        if (
+            not math.isfinite(height)
+            or not self.backend.height_window_um[0]
+            <= height
+            <= self.backend.height_window_um[1]
+        ):
+            raise RuntimeError("Height exceeded the preflight window")
+        if self.backend.native:
+            slow = self.tiger.get_axis_position_um(self.slow)
+            self.backend.check_position(self.slow, slow)
+            targets = [s.sweep.slow_um for s in self.specs]
+            margin = self.motion["extra_margin_um"]
+            if (
+                not math.isfinite(slow)
+                or not min(targets) - margin <= slow <= max(targets) + margin
+            ):
+                raise RuntimeError("Native slow axis exceeded its travel envelope")
+        return self.tiger.scan_state(self.scan.capabilities) == "I" and not self._busy()
+
+    def wait_until_stopped(self) -> None:
+        self.scan.wait_until_stopped()
+        self._stage_stopped = self._natural = True
+
+    def release(self) -> None:
+        if not self._stage_restored:
+            raise RuntimeError("Stage restoration remains incomplete")
+        if self._claimed:
+            self.evidence["final_positions_um"] = {
+                axis: self.tiger.get_axis_position_um(axis)
+                for axis in self.backend.axes
+            }
+        with self.backend._ownership_lock:
+            if getattr(self.tiger, "_physical_sweep_owner", None) is self:
+                del self.tiger._physical_sweep_owner

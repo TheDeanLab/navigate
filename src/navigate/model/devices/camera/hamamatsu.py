@@ -30,25 +30,34 @@
 # POSSIBILITY OF SUCH DAMAGE.
 #
 
+from __future__ import annotations
+
 # Standard Library Imports
 import logging
 import math
 from dataclasses import replace
 from typing import Any, Optional
 
-# Third Party Imports
+from navigate.config.configuration_schema import SettingSpec
+from navigate.model.devices.APIs.hamamatsu.HamamatsuAPI import DCAM
 
+# Third Party Imports
 # Local Imports
 from navigate.model.devices.camera.base import CameraBase
-from navigate.model.devices.camera.hamamatsu_outputs import HamamatsuOutputTriggers
 from navigate.model.devices.camera.format import (
     CameraExposureTiming,
     CameraImageFormat,
     CameraSettingCapability,
 )
-from navigate.config.configuration_schema import SettingSpec
+from navigate.model.devices.camera.frame_receipts import FrameReceiptCapabilities
+from navigate.model.devices.camera.hamamatsu_outputs import HamamatsuOutputTriggers
+from navigate.model.devices.camera.quest_slab import (
+    QuestReadbacks,
+    QuestSlabReadiness,
+    evaluate_quest_slab,
+)
 from navigate.model.devices.device_types import SequenceDevice
-from navigate.model.devices.APIs.hamamatsu.HamamatsuAPI import DCAM
+from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 from navigate.tools.decorators import log_initialization
 
 # Logger Setup
@@ -113,12 +122,12 @@ class HamamatsuBase(CameraBase, SequenceDevice):
         self.camera_parameters["y_pixels"] = self.camera_controller.max_image_height
         self.camera_parameters["x_pixels_min"] = self.camera_controller.min_image_width
         self.camera_parameters["y_pixels_min"] = self.camera_controller.min_image_height
-        self.camera_parameters["x_pixels_step"] = (
-            self.camera_controller.step_image_width
-        )
-        self.camera_parameters["y_pixels_step"] = (
-            self.camera_controller.step_image_height
-        )
+        self.camera_parameters[
+            "x_pixels_step"
+        ] = self.camera_controller.step_image_width
+        self.camera_parameters[
+            "y_pixels_step"
+        ] = self.camera_controller.step_image_height
         self.minimum_exposure_time, _, _ = self.camera_controller.get_property_range(
             "exposure_time"
         )
@@ -138,9 +147,9 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             else:
                 self.camera_controller.set_property_value("readout_speed", 1)
 
-        self.camera_parameters["pixel_size_in_microns"] = (
-            self.camera_controller.get_property_value("pixel_width")
-        )
+        self.camera_parameters[
+            "pixel_size_in_microns"
+        ] = self.camera_controller.get_property_value("pixel_width")
 
         # Values are pulled from the CameraParameters section of the configuration.yml
         # file. Exposure time converted here from milliseconds to seconds.
@@ -1214,7 +1223,10 @@ class HamamatsuBase(CameraBase, SequenceDevice):
 
         Stops the acquisition and sets is_acquiring flag to False.
         """
-        self.camera_controller.stop_acquisition()
+        stopped = self.camera_controller.stop_acquisition()
+        receipt_state = self.camera_controller.__dict__.get("_frame_receipts")
+        if receipt_state is not None and receipt_state.enabled and not stopped:
+            raise RuntimeError("Hamamatsu receipt capture cleanup failed.")
         self.is_acquiring = False
 
     def get_new_frame(self) -> list[int]:
@@ -1226,6 +1238,32 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             Frame ids from HamamatsuOrca camera.
         """
         return self.camera_controller.get_frames()
+
+    def get_frame_receipt_capabilities(self) -> FrameReceiptCapabilities:
+        """Report shared DCAM receipt support and its ownership limitations."""
+        return self.camera_controller.get_frame_receipt_capabilities()
+
+    def arm_frame_receipts(self, stream: FrameStream) -> None:
+        """Bind the shared camera controller before image-series initialization."""
+        self.camera_controller.arm_frame_receipts(stream)
+
+    def disarm_frame_receipts(self) -> None:
+        """Restore legacy frame polling after the shared capture stops."""
+        self.camera_controller.disarm_frame_receipts()
+
+    def get_frame_receipts(
+        self, timeout_ms: int = 0, *, max_frames: int | None = None
+    ) -> FrameBatch:
+        """Return checked transfer identities rather than reusable slot numbers."""
+        if max_frames is None:
+            return self.camera_controller.get_frame_receipts(timeout_ms)
+        return self.camera_controller.get_frame_receipts(
+            timeout_ms, max_frames=max_frames
+        )
+
+    def copy_frame(self, receipt: FrameReceipt, target: Any) -> None:
+        """Delegate only to a qualified stable-copy implementation."""
+        self.camera_controller.copy_frame(receipt, target)
 
     def generate_new_frame(self) -> None:
         if not self.is_acquiring:
@@ -1274,6 +1312,31 @@ class HamamatsuOrcaQuest2Camera(HamamatsuBase):
     """
 
     requires_exposure_confirmation = True
+
+    def read_slab_readbacks(self) -> QuestReadbacks:
+        """Inspect the existing shared camera without changing its settings."""
+        return self.camera_controller.read_slab_readbacks()
+
+    def enable_slab_frame_copy(self) -> None:
+        """Opt into SDK-owned receipt buffers while idle; no device writes."""
+        self.camera_controller.enable_slab_frame_copy()
+
+    def get_slab_readiness(
+        self,
+        *,
+        frame_period_ns: int,
+        exposure_time_ns: int | None = None,
+        safety_margin_ns: int = 0,
+        expected_settings_digest: str | None = None,
+    ) -> QuestSlabReadiness:
+        """Validate exact installed settings, keeping physical acceptance pending."""
+        return evaluate_quest_slab(
+            self.read_slab_readbacks(),
+            frame_period_ns=frame_period_ns,
+            exposure_time_ns=exposure_time_ns,
+            safety_margin_ns=safety_margin_ns,
+            expected_settings_digest=expected_settings_digest,
+        )
 
     configuration_schema = {
         **HamamatsuBase.configuration_schema,

@@ -85,6 +85,7 @@ class AcquireBarController(GUIController):
         self.mode_dict = {
             "Continuous Scan": "live",
             "Z-Stack": "z-stack",
+            "Continuous Slab": "continuous-slab",
             "Single Acquisition": "single",
             "Customized": "customized",
         }
@@ -247,6 +248,21 @@ class AcquireBarController(GUIController):
         self.view.CurAcq.stop()
         self.view.OvrAcq.stop()
 
+    def slab_progress(self, payload: dict[str, Any]) -> None:
+        """Display model slab receipts without legacy stack or image-pipe totals."""
+        saved = payload.get("saved_frames", 0)
+        expected = payload.get("expected_frames", 0)
+        index = payload.get("sweep_index", 0)
+        total = payload.get("total_sweeps", 0)
+        fraction = min(1.0, max(0.0, saved / expected)) if expected else 0.0
+        self.view.CurAcq["mode"] = "determinate"
+        self.view.OvrAcq["mode"] = "determinate"
+        self.view.CurAcq["value"] = 100 * fraction
+        self.view.OvrAcq["value"] = (
+            100 * min(1.0, max(0.0, (index + fraction) / total)) if total else 0
+        )
+        self.view.total_acquisition_label.config(text="--:--:--")
+
     def update_progress_label(self, seconds_left: int) -> None:
         """Update the progress label in the Acquire Bar.
 
@@ -338,6 +354,14 @@ class AcquireBarController(GUIController):
         user with the opportunity to fill in fields that describe the experiment and
         also dictate the save path of the data in a standardized format.
         """
+        slab_bridge = getattr(self.parent_controller, "slab_command_bridge", None)
+        if slab_bridge is not None and slab_bridge.busy:
+            self.parent_controller.execute("slab_cancel")
+            return
+        if self.mode == "continuous-slab":
+            self.parent_controller.menu_controller.popup_continuous_slab()
+            return
+
         if self.is_acquiring and self.view.acquire_btn["text"] == "Acquire":
             return
 

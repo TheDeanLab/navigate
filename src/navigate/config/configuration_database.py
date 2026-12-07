@@ -1,4 +1,5 @@
 camera_device_types = {
+    "Emergent HZ-21000-G": ("EmergentHZ21000G", "emergent"),
     "Daheng MER2-1220-32U3C": ("Daheng", "daheng"),
     "Hamamatsu ORCA Lightning": ("HamamatsuOrcaLightning", "hamamatsu"),
     "Hamamatsu ORCA Fire": ("HamamatsuOrcaFire", "hamamatsu"),

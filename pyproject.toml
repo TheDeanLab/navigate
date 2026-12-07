@@ -47,6 +47,11 @@ dependencies = [
 navigate = "navigate.main:main"
 
 [project.optional-dependencies]
+emergent = [
+    "cffi>=1.15",
+    "setuptools>=64",
+    ]
+
 prodrive = [
     "harvesters==1.4.3"
     ]

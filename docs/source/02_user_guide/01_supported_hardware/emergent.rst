@@ -66,6 +66,7 @@ microscope:
        serial_number: "REPLACE_WITH_CAMERA_SERIAL"
        binding_path: /path/to/local/emergent-binding/_navigate_emergent.cpython-312-x86_64-linux-gnu.so
      pixel_size_in_microns: 4.5
+     frame_rate_limit_hz: 0
      sdk_buffer_count: 4
      capture_timeout_margin: 2.0
      frame_counter_bits: 64
@@ -94,8 +95,10 @@ Supported behavior and limits
   delivered frame. Missing frames fail after exposure plus the configured margin;
   ambiguous commands are never retried automatically.
 * Mono8 becomes uint8; unpacked Mono10 becomes right-aligned uint16 with ten
-  meaningful bits. The vendor conversion returns left-aligned Mono16; the
-  adapter validates its six low bits and shifts back after row reordering.
+  meaningful bits. When the SDK supplies a row-reorder handle, vendor conversion
+  returns left-aligned Mono16; the adapter validates its six low bits and shifts
+  back after row reordering. Without a reorder handle, validated unpacked native
+  pixels are copied directly, avoiding the Mono10 rescaling round trip.
   Packed formats, binning beyond 1x1, rolling-shutter modes and
   external triggering are rejected. Frame receipts and continuous slab capture
   are not advertised.
@@ -103,8 +106,9 @@ Supported behavior and limits
   **navigate** and integer microseconds in the SDK, rounded to a legal increment
   and read back. Exposure changes require idle acquisition; channels in one
   capture must share the confirmed exposure.
-* The vendor conversion uses the camera's HZ line-reorder handle. Payload shape,
-  stride and byte count are checked before copying into the application ring.
+* Payload shape, stride and byte count are checked before copying into the
+  application ring. A native-copy optimization is used only when the SDK reports
+  no line-reorder handle; otherwise the vendor conversion is retained.
   Buffer-overwrite warnings and failed requeues prevent publishing a slot.
 * Frame IDs are checked for duplicates and gaps. The ABI has a 64-bit field;
   set ``frame_counter_bits`` to 16 only if commissioning establishes that wire
@@ -113,8 +117,21 @@ Supported behavior and limits
   drains acquisition, releases original allocations, then closes the stream.
   Uncertain cleanup retains ownership until it succeeds. A faulted connection
   must be closed/reopened before further acquisition.
-* Software timing is not deterministic external synchronization. SyntheticDAQ
-  adds a minimum 10 ms delay; throughput must be measured with saving enabled.
+* ``frame_rate_limit_hz`` is optional. Omit it to preserve the camera's saved
+  rate, set it to zero for the highest legal rate, or use a positive integer cap
+  in Hz. The adapter updates this rate after idle exposure, ROI or format changes.
+  Camera limits still apply; a long exposure lowers the maximum legal rate. Both
+  the rate limit and resulting exposure limit are checked, because firmware may
+  advertise a rate that would shorten the requested exposure.
+* The GUI readout field is a minimum-frame-period estimate for the current ROI
+  and format, probed at minimum exposure while idle. It is not a measured sensor
+  readout time. A saved 10 Hz rate previously appeared here as 100 ms; that limiter
+  now belongs to acquisition pacing. Pacing respects both the configured rate and
+  exposure plus the estimated minimum period.
+* Software timing is not deterministic external synchronization. The Emergent
+  adapter opts into lower-delay SyntheticDAQ pacing; other cameras retain the
+  legacy minimum 10 ms delay. Waveform settling and frame-period margins still
+  apply. Measure throughput separately with saving enabled.
 
 Qualification after driver setup
 ---------------------------------
@@ -145,3 +162,51 @@ frames across an eight-slot ring, stopped in approximately 0.36 seconds and
 released the camera for a subsequent open. All auxiliary devices were synthetic.
 The TIFF writer's shaped-axes metadata warning remains; pixel readback passed,
 but downstream multidimensional metadata compatibility was not established.
+
+
+Software-trigger throughput (2026-12-07)
+-----------------------------------------
+
+The original 10 Hz setting caused a misleading 100 ms readout display. Separating
+that rate limiter from the minimum-period estimate and removing the opt-in
+SyntheticDAQ sleep floor improved the supported software-trigger path. Native
+copying, when no reorder handle is supplied, also removed the expensive Mono10
+conversion round trip.
+
+On firmware 3.49, at full 5120 x 4096 resolution and 100 microseconds exposure,
+the headless **navigate** Live model delivered approximately 298 fps in Mono8 and
+134 fps in unpacked Mono10 over separate 15-second runs. At 640 x 480 it delivered
+approximately 1,520 and 1,475 fps respectively. An additional 30 ms exposure run
+delivered approximately 31 fps with a 33 Hz camera limiter. Synthetic auxiliary
+waveform delays were zero for these camera-only runs. These measurements exclude
+GUI rendering and disk saving; Stop completed in 0.24--0.35 seconds. One outstanding
+command may be cancelled at Stop and is reported separately from delivered frames.
+
+A separate sequential adapter/DAQ benchmark delivered 12,000 of 12,000 frames
+with consecutive IDs and no capture failures across both formats and ROI sizes.
+Its full-frame DAQ rates improved from approximately 88 to 298 fps (Mono8) and
+24 to 128 fps (Mono10). Full-frame native-copy and vendor-converted test-pattern
+images matched exactly for both supported formats when the reorder handle was null.
+
+The vendor advertises 542 fps at 8 bit and 400 fps at 10 bit. This firmware reported
+542 Hz for Mono8, 279 Hz for unpacked Mono10 and 372 Hz for Mono10Packed. Packed
+mode was inspected only and remains unsupported by this adapter. The 400-versus-372
+limit discrepancy remains unresolved. The CPU-copy, one-command-at-a-time path
+does not establish maximum camera/NIC throughput or deterministic synchronization.
+
+SyntheticDAQ uses the generic cached ``CameraBase.minimum_frame_interval`` and
+``software_trigger_minimum_delay`` capabilities. Drivers confirm their period
+before arming and may explicitly lower the compatibility floor when supported.
+The slowest active camera and waveform duration govern shared pacing; a 5% margin
+applies to the camera period. Other drivers retain the 10 ms default floor.
+
+
+On revision ``ac96a5465``, eight acquisition cycles with changes to format, ROI
+and exposure delivered 80 of 80 frames. Two camera closes/reopens succeeded.
+Three deliberate cancellations during 800 ms exposures completed cleanup in
+approximately one second, followed by a successful new capture. A finite
+64-frame Mono10 acquisition at 640 x 480 and 1 ms exposure, with a simulated
+stage, saved and read back a uint16 TIFF stack of shape (64, 480, 640), with values
+within the ten-bit range. The initial headless fixture's stale per-microscope
+image dimensions caused a MIP error; aligning its metadata dimensions fixed that
+fixture error. The separate Single TIFF shaped-axes warning remains.

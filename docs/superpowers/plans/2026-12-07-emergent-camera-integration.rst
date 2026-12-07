@@ -468,3 +468,27 @@ root are recorded in section 1. Specific local evidence under ``eSDK/``:
 .. _Software trigger modes: https://docs.emergentvisiontec.com/cameras/trigger-modes-for-area-scan-cameras
 .. _AcquisitionStart: https://docs.emergentvisiontec.com/camera-features/acquisitionstart
 .. _Frame structures: https://docs.emergentvisiontec.com/software/structures
+
+Software implementation status (2026-12-07)
+-------------------------------------------
+
+The operator authorized implementation and software tests, with physical camera
+qualification deferred until SDK/driver setup is resolved. The dedicated branch
+now contains the optional header-compiled C facade binding, serialized transport,
+``EmergentHZ21000GCamera`` registry/schema integration, finite software-trigger
+sequencing, checked conversion/copy/requeue, and cancellation before worker joins.
+The primary and synchronous data paths finalize failed acquisition before GUI
+stop notification. Secondary receive failures stop further submissions.
+
+Settings changes use the existing idle transactions and shared-camera leases.
+The settings-update signal join retains its drain/restart behavior: the receiver
+continues servicing the one pending exposure, and its deadline bounds a missing
+frame. The nonblocking cancellation hook is reserved for stopping a capture.
+
+The user-facing guide is
+``docs/source/02_user_guide/01_supported_hardware/emergent.rst``. Fake-SDK tests
+cover threaded and synchronous production, settings rollback, original-error
+preservation, buffer overlap/layout checks, counter wrap/gaps, row conversion,
+missing frames, native statuses, shared ownership and saved TIFF values. Software
+validation results and exact delivered revisions belong in the dated
+microscope-systems record. The physical acceptance steps above remain pending.

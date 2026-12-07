@@ -46,6 +46,7 @@ import numpy as np
 
 # Local application imports
 from navigate.model.devices.camera.format import CameraImageFormat
+from navigate.model.devices.device_types import SharedCameraDevice
 from navigate.model.devices.laser.software import (
     SoftwareControlledLaser,
     blank_laser_illumination,
@@ -1613,6 +1614,11 @@ class Microscope:
 
         Closes all devices other than plugin devices and deformable mirrors.
         """
+
+        # Dropping the loop variable does not release self.camera or its lease.
+        # Shared adapters must explicitly close before a model can reopen them.
+        if isinstance(self.camera, SharedCameraDevice):
+            self.camera.close_camera()
 
         for device in [
             self.camera,

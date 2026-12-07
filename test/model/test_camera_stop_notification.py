@@ -167,3 +167,34 @@ def test_stop_cancels_camera_wait_before_joining_signal_worker():
         "cleanup",
         "stop stage",
     ]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_microscope_termination_explicitly_releases_shared_camera(fails):
+    from navigate.model.microscope import Microscope
+    from navigate.model.devices.device_types import SharedCameraDevice
+
+    class Camera(SharedCameraDevice):
+        def __init__(self):
+            self.close_camera = Mock(
+                side_effect=RuntimeError("close failed") if fails else None
+            )
+
+    camera = Camera()
+    microscope = SimpleNamespace(
+        camera=camera,
+        daq=None,
+        remote_focus=None,
+        shutter=None,
+        zoom=None,
+        filter_wheel={},
+        galvo={},
+        laser={},
+        stages_list=[],
+    )
+    if fails:
+        with pytest.raises(RuntimeError, match="close failed"):
+            Microscope.terminate(microscope)
+    else:
+        Microscope.terminate(microscope)
+    camera.close_camera.assert_called_once()

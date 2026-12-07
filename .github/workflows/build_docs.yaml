@@ -2,53 +2,79 @@ name: Build Documentation
 
 on:
   push:
-    branches: [ develop ]
-    paths: [ 'docs/**' ]
+    branches: [develop]
+    paths: ['docs/**', '.github/workflows/build_docs.yaml']
+  pull_request:
+    paths: ['docs/**', '.github/workflows/build_docs.yaml']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+# Serialize publication, without interrupting an in-flight Pages deployment.
+concurrency:
+  group: documentation-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  deploy:
-    strategy:
-      matrix:
-        python-version: [ "3.11" ]
-
+  build:
     runs-on: ubuntu-24.04
-
-    permissions:
-      contents: write
-      pages: write
-      id-token: write
-
-    concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}
-
+    timeout-minutes: 20
+    outputs:
+      # Keep the build attempt's name when only the deploy job is rerun.
+      artifact_name: ${{ steps.artifact.outputs.name }}
     steps:
-      - name: Checkout GitHub Pages
+      - name: Checkout documentation
         uses: actions/checkout@v4
 
-      - name: Setup Python ${{ matrix.python-version }}
+      - name: Setup Python 3.11
         uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: '3.11'
 
       - name: Install Dependencies
         run: |
           python3 -m pip install --upgrade pip
           pip install -e '.[docs]'
 
-      - name: Setup Pages
-        uses: actions/configure-pages@v4
-
       - name: Build HTML with Sphinx
-        run: |
-          cd docs
-          make html
+        working-directory: docs
+        run: make html
+
+      - name: Name this build artifact
+        id: artifact
+        run: echo "name=github-pages-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - name: Upload Artifact
         uses: actions/upload-pages-artifact@v3
         with:
+          name: ${{ steps.artifact.outputs.name }}
           path: './docs/build/html'
+          retention-days: 7
+
+  deploy:
+    if: github.ref == 'refs/heads/develop' && github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Setup Pages
+        uses: actions/configure-pages@v4
+
+      # Artifact-service listings can lag behind successful uploads. A separate
+      # deploy job also allows failed-job retries without uploading duplicates.
+      # https://github.com/actions/deploy-pages/issues/451
+      - name: Allow artifact discovery to settle
+        run: sleep 60
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ needs.build.outputs.artifact_name }}

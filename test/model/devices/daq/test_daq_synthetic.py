@@ -237,3 +237,29 @@ def test_low_latency_pacing_requires_explicit_camera_opt_in(monkeypatch, legacy)
     )
     daq.run_acquisition()
     assert sleeps == pytest.approx([0.01 if legacy else 0.0021])
+
+
+@pytest.mark.parametrize(
+    "fast_period, slow_period, sweep, expected",
+    [(0.001, 0.004, 0.002, 0.0042), (0.001, 0.004, 0.02, 0.02)],
+)
+def test_generic_camera_capabilities_govern_shared_pacing(
+    monkeypatch, fast_period, slow_period, sweep, expected
+):
+    from navigate.model.devices.camera.base import CameraBase
+
+    assert CameraBase.minimum_frame_interval == 0.0
+    assert CameraBase.software_trigger_minimum_delay == 0.01
+    daq = SyntheticDAQ(_build_configuration())
+    for name, period in [("fast", fast_period), ("slow", slow_period)]:
+        camera = _FakeCamera(minimum_frame_interval=period)
+        camera.software_trigger_minimum_delay = 0.0
+        daq.add_camera(name, camera)
+    daq.sweep_times = {"channel_1": sweep}
+    daq.prepare_acquisition("channel_1")
+    sleeps = []
+    monkeypatch.setattr(
+        "navigate.model.devices.daq.synthetic.time.sleep", sleeps.append
+    )
+    daq.run_acquisition()
+    assert sleeps == pytest.approx([expected])

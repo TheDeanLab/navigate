@@ -144,15 +144,11 @@ class SyntheticDAQ(DAQBase):
         sweep_time = (self.sweep_times or {}).get(
             self.current_channel_key, minimum_delay
         )
-        # USB transport may need longer than a light-sheet sensor sweep. Keep
+        # Camera transport may need longer than the illumination sweep. Keep
         # that dead time out of the illumination waveform itself. The margin
         # avoids firing exactly on a device's minimum-ready boundary.
         frame_period = max(
-            (
-                getattr(camera, "minimum_frame_interval", 0.0)
-                for camera in self.camera.values()
-                if getattr(camera, "is_acquiring", False)
-            ),
+            (getattr(camera, "minimum_frame_interval", 0.0) for camera in active),
             default=0.0,
         )
         time.sleep(max(minimum_delay, sweep_time, frame_period * 1.05))

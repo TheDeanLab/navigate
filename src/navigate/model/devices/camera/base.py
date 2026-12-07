@@ -72,6 +72,18 @@ class CameraBase(ABC):
     #: bool: Whether capture must use one exposure configured before camera start.
     requires_idle_exposure = False
 
+    #: float: Minimum software-trigger spacing, in seconds, confirmed before arm.
+    #: Drivers may update this cached value for the selected exposure, ROI and
+    #: format. SyntheticDAQ applies a 5% margin and respects waveform duration.
+    #: Reading this capability must not perform hardware I/O.
+    minimum_frame_interval: float = 0.0
+
+    #: float: Compatibility floor for software-trigger pacing, in seconds.
+    #: Drivers with validated faster triggering may lower this floor (including
+    #: to zero) while supplying minimum_frame_interval. Unknown cameras retain
+    #: the legacy 10 ms floor; the slowest active camera governs shared pacing.
+    software_trigger_minimum_delay: float = 0.01
+
     configuration_schema = {
         "flip_x": SettingSpec(
             bool,

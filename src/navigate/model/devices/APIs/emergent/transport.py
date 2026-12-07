@@ -128,12 +128,21 @@ class EmergentConnection:
                     raise RuntimeError(
                         "Emergent frame ROI offset differs from configured geometry"
                     )
-                frame.pixels(target.shape, target.dtype)  # validate before conversion
+                raw = frame.pixels(target.shape, target.dtype)
+                if target.dtype == np.dtype("uint16") and np.any(raw > 1023):
+                    raise RuntimeError(
+                        "Mono10 raw data is not right-aligned 10-bit output"
+                    )
                 self.sdk.convert(frame, self.convert_buffer)
                 pixels = self.convert_buffer.pixels(target.shape, target.dtype)
-                if target.dtype == np.dtype("uint16") and np.any(pixels > 1023):
-                    raise RuntimeError("Mono10 data is not right-aligned 10-bit output")
-                np.copyto(target, pixels, casting="no")
+                if target.dtype == np.dtype("uint16"):
+                    # eSDK 4.06.01 converts Mono10 to left-aligned CONVERT_MONO16.
+                    # Preserve its row reordering, then restore quantitative 10 bits.
+                    if np.any(pixels & 63):
+                        raise RuntimeError("Mono10 converted data is not left-aligned")
+                    np.right_shift(pixels, 6, out=target)
+                else:
+                    np.copyto(target, pixels, casting="no")
             except Exception:
                 try:
                     self.sdk.queue(frame)

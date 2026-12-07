@@ -162,6 +162,8 @@ class FakeSDK:
     def convert(self, source, target):
         self.check("convert")
         target.array[:] = source.array[::-1] if self.reorder else source.array
+        if target.array.dtype == np.dtype("uint16"):
+            target.array <<= 6
 
     def close_stream(self):
         self.check("close_stream")

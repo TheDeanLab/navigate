@@ -447,3 +447,14 @@ def test_observed_model_name_opens_through_factory(monkeypatch):
     finally:
         cam.close_camera()
     assert not Factory._connections
+
+
+def test_mono10_converted_alignment_failure(camera):
+    cam, sdk, *_ = camera
+    cam.set_bit_depth(10)
+    arm(cam)
+    cam.generate_new_frame()
+    sdk.convert = lambda source, target: target.array.fill(1)
+    with pytest.raises(RuntimeError, match="left-aligned"):
+        cam.get_new_frame()
+    assert cam.delivered == 0

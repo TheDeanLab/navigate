@@ -109,6 +109,24 @@ def test_stop_stage_attempts_each_unique_device_after_error():
     assert "stop failed" in errors[0]
 
 
+def test_stop_stage_returns_position_refresh_error_after_stopping_all_devices():
+    """Position failure is reported without losing successful stop attempts."""
+    calls = []
+    first, second = RecordingStage("first", calls), RecordingStage("second", calls)
+    microscope = make_microscope_with_stages((first, ["x"]), (second, ["y"]))
+    microscope.central_focus = 123.0
+
+    def failed_position():
+        raise TimeoutError("position reply lost")
+
+    microscope.get_stage_position = failed_position
+    errors = microscope.stop_stage()
+    assert calls == [("stop", "first"), ("stop", "second")]
+    assert errors == ["Position refresh after stop: TimeoutError: position reply lost"]
+    assert microscope.central_focus == 123.0
+    assert microscope.ask_stage_for_position
+
+
 class RecordingMicroscope:
     """Microscope double that observes model cancellation before hardware stop."""
 

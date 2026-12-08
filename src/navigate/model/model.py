@@ -1192,16 +1192,13 @@ class Model:
 
             def physical_backend(settings: dict[str, Any]) -> Any:
                 from navigate.model.physical_sweep import PhysicalEncoderBackend
+                from navigate.config.slab_instrument import SlabInstrument
+                from navigate.model.slab_device_interfaces import resolve_slab_stage
 
                 microscope = self.active_microscope
-                axes = settings["instrument"]["stage"]["axes"]
-                stage = microscope.stages.get(axes["fast"])
-                if stage is None or any(
-                    microscope.stages.get(axis) is not stage for axis in axes.values()
-                ):
-                    raise ValueError(
-                        "Configured slab axes must belong to one shared stage adapter"
-                    )
+                stage = resolve_slab_stage(
+                    microscope.stages, SlabInstrument.from_dict(settings["instrument"])
+                )
                 monitor = getattr(self, "_stage_position_monitor", None)
                 suspension = []
 

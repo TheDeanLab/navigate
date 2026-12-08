@@ -64,6 +64,10 @@ kinesis = [
     "pylablib"
     ]
 
+zaber = [
+    "zaber-motion>=7.0,<11"
+    ]
+
 dev = [
     "pytest",
     "pytest-xvfb",

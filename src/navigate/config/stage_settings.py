@@ -19,7 +19,7 @@ def stage_position_polling_supported(
     Returns
     -------
     bool
-        True for synthetic or built-in ASI stage configurations. Other devices
+        True for synthetic, built-in ASI, or Zaber stage configurations. Other devices
         in a mixed configuration remain unpolled.
     """
     hardware = stage_configuration.get("hardware", [])
@@ -41,5 +41,7 @@ def stage_position_polling_supported(
         }:
             return True
         if manufacturer == "synthetic" and kind == "Synthetic":
+            return True
+        if (not manufacturer or manufacturer == "zaber") and kind == "Zaber":
             return True
     return False

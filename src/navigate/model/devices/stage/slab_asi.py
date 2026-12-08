@@ -24,6 +24,7 @@ class ASISlabStageAdapter(SlabStageAdapter):
     """Use the existing ASI connection; preserve controller-wide ownership."""
 
     supports_native_raster = True
+    supports_encoder_frame_events = True
     _ownership_lock = threading.RLock()
 
     def __init__(

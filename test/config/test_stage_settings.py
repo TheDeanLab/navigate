@@ -15,13 +15,19 @@ from navigate.config.stage_settings import stage_position_polling_supported
         "ASIStage",
         "asi.MS2000",
         "synthetic.SyntheticStage",
+        "Zaber",
+        "ZaberStage",
+        "zaber.Zaber",
+        "zaber.ZaberStage",
     ],
 )
 def test_supported_stage_aliases(kind):
     assert stage_position_polling_supported({"hardware": {"type": kind}})
 
 
-@pytest.mark.parametrize("kind", ["MP285", "PI", "NI", "MCL", "custom.ASI", ""])
+@pytest.mark.parametrize(
+    "kind", ["MP285", "PI", "NI", "MCL", "custom.ASI", "custom.Zaber", ""]
+)
 def test_unsupported_stage_types(kind):
     assert not stage_position_polling_supported({"hardware": [{"type": kind}]})
 

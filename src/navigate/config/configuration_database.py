@@ -207,6 +207,7 @@ stage_device_types = {
     "ThorLabs KCube Inertial Device KIM001": ("KIM001", "thorlabs"),
     "ThorLabs KCube Inertial Device KST101": ("KST101", "thorlabs"),
     "ThorLabs Kinesis Stepper Motor (Serial)": ("KINESIS", "thorlabs"),
+    "Zaber ASCII Controller": ("Zaber", "zaber"),
     "Virtual Device": ("Synthetic", "synthetic"),
 }
 

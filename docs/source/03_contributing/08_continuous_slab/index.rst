@@ -14,6 +14,7 @@ hardware observations below have different scopes and are not interchangeable.
    gui_image_feedback
    instrument_configuration
    merge_qualification
+   zaber_motion_adapter
    continuous_slab_reconstruction
    continuous_slab_multiformat_qualification
    continuous_slab_return_cancel_qualification

@@ -9,8 +9,11 @@ connects existing Navigate camera and stage instances to declared NI signals.
 It does not open a second camera or stage connection. Physical acquisition has
 no implicit bench-profile fallback.
 
-The initial implementation supports the ASI motion adapter, Hamamatsu DCAM
-capture adapter and the existing NI encoder executors. Additional stage and
+The implementation supports the ASI motion adapter, Hamamatsu DCAM
+capture adapter and the existing NI encoder executors. The
+:ref:`Zaber motion adapter <zaber_slab_motion>` supports motion-only commissioning;
+its encoder-to-frame event path remains blocked pending implementation and PXI
+qualification. Additional stage and
 camera adapters can be registered through the interfaces described below.
 A configuration entry does not implement or qualify a missing device driver.
 USB image-delivery troubleshooting is outside this change.
@@ -75,7 +78,12 @@ Device bindings and signals
 ---------------------------
 
 ``stage.axes`` names Navigate's logical ``fast``, ``slow`` and ``height`` axes.
-All three must resolve to one shared stage adapter. The ASI implementation
+By default all three must resolve to one shared stage adapter. An adapter that
+declares ``supports_fixed_height`` may accept an explicit ``stage.fixed_height_um``
+and resolve only fast/slow motors. The height role remains a calibrated geometric
+coordinate; it is not a synthetic motor readback. Plans that request height motion
+must be rejected. A future composite adapter can override ``resolve_stage`` to
+bind a separate height stage from another vendor. The ASI implementation
 checks the actual motor mapping, encoder capability and encoder scale. Native
 raster additionally requires compatible same-card fast/row axes.
 
@@ -143,6 +151,9 @@ interfaces. An installed implementation registers a stable name using
 
 A stage implementation supplies:
 
+* ``resolve_stage`` when the default shared-controller binding is insufficient;
+* explicit ``supports_encoder_frame_events``, ``supports_native_raster`` and
+  ``supports_fixed_height`` capabilities;
 * ``SlabStageAdapter.preflight``: identity, encoder scale, axis and travel checks;
 * ``create_session`` and ``confirmed_context``;
 * a retained ``SlabMotionSession`` with preparation, readiness checks, finite

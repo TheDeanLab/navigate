@@ -1424,7 +1424,15 @@ class Microscope:
                 logger.exception("Failed to stop stage device")
                 errors.append(f"{type(e).__name__}: {e}")
 
-        self.central_focus = self.get_stage_position().get("f_pos", self.central_focus)
+        try:
+            position = self.get_stage_position()
+        except Exception as e:
+            # A failed position refresh must not turn an acknowledged stop into
+            # an uncaught exception or publish cached coordinates as fresh.
+            logger.exception("Failed to refresh stage position after stop")
+            errors.append(f"Position refresh after stop: {type(e).__name__}: {e}")
+        else:
+            self.central_focus = position.get("f_pos", self.central_focus)
         return errors
 
     def get_stage_position(self, *, require_fresh: bool = False) -> dict:

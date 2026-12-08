@@ -544,15 +544,21 @@ def start_device(
             device_connection = shared_camera_lease
         # Load serial devices via the SerialDevice factory.
         elif issubclass(_class, SerialDevice):
-            device_connection = SerialConnectionFactory.build_connection(
-                _class.connect,
-                (
-                    device_config["port"],
-                    device_config.get("baudrate", 115200),
-                    device_config.get("timeout", 0.25),
-                ),
-                exception=Exception,
+            connection_args = (
+                device_config["port"],
+                device_config.get("baudrate", 115200),
+                device_config.get("timeout", 0.25),
             )
+            if _class.use_shared_connection:
+                device_connection = SerialConnectionFactory.acquire_connection(
+                    _class.connect,
+                    connection_args,
+                    identity=(_class, *connection_args[1:]),
+                )
+            else:
+                device_connection = SerialConnectionFactory.build_connection(
+                    _class.connect, connection_args, exception=Exception
+                )
 
         # Load integrated devices via the IntegratedDevice factory.
         elif issubclass(_class, IntegratedDevice):
@@ -629,6 +635,13 @@ def start_device(
                         f"Camera construction failed: {error}; "
                         f"shared connection cleanup failed: {cleanup_error}"
                     ) from error
+            if isinstance(device_connection, SerialConnectionLease):
+                try:
+                    device_connection.close()
+                except Exception:
+                    logger.exception(
+                        "Failed to release serial lease after startup error"
+                    )
             raise
         if device_category == "laser":
             from navigate.model.devices.laser.software import add_software_control

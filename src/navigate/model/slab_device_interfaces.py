@@ -9,7 +9,7 @@ not proof of finite scan, stop, position-readback or row-boundary capabilities.
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.sweep_contract import SweepSpec
 from navigate.tools.slab_geometry import SlabPlan
@@ -63,6 +63,40 @@ class SlabStageAdapter(ABC):
     """Capabilities and sessions for an existing, shared stage connection."""
 
     supports_native_raster = False
+    #: bool: Opt in only when finite, divided position events reach the DAQ.
+    supports_encoder_frame_events = False
+    #: bool: A fixed geometric height need not correspond to a physical motor.
+    supports_fixed_height = False
+
+    @classmethod
+    def resolve_stage(cls, stages: Mapping[str, Any], config: dict[str, Any]) -> Any:
+        """Resolve motor bindings before opening a session.
+
+        Parameters
+        ----------
+        stages : Mapping[str, Any]
+            Existing microscope stages keyed by logical axis.
+        config : dict
+            Validated stage portion of the instrument profile.
+
+        Returns
+        -------
+        Any
+            Shared stage wrapper. A composite adapter may override this method
+            to bind motors from different vendors without changing the model.
+        """
+        fixed = "fixed_height_um" in config
+        if fixed and not cls.supports_fixed_height:
+            raise ValueError("Stage adapter does not support fixed-height scans")
+        roles = ("fast", "slow") if fixed else ("fast", "slow", "height")
+        stage = stages.get(config["axes"]["fast"])
+        if stage is None or any(
+            stages.get(config["axes"][k]) is not stage for k in roles
+        ):
+            raise ValueError(
+                "Configured slab axes must belong to one shared stage adapter"
+            )
+        return stage
 
     @abstractmethod
     def preflight(self, plan: SlabPlan, *, native: bool) -> None:
@@ -142,10 +176,9 @@ def make_slab_adapters(
     *, stage: Any, camera: Any, profile: SlabInstrument, controller_exclusive: bool
 ) -> tuple[SlabStageAdapter, SlabCameraAdapter]:
     """Resolve explicit adapter identifiers; never guess by available attributes."""
-    from navigate.model.devices.stage.slab_asi import ASISlabStageAdapter
     from navigate.model.devices.camera.slab_hamamatsu import HamamatsuSlabAdapter
 
-    register_slab_adapter("asi", ASISlabStageAdapter, category="stage")
+    _register_stage_adapters()
     register_slab_adapter("hamamatsu", HamamatsuSlabAdapter, category="camera")
     data = profile.to_dict()
     try:
@@ -155,6 +188,30 @@ def make_slab_adapters(
         raise ValueError(
             f"No installed slab device adapter: {error.args[0]}"
         ) from error
+    if "fixed_height_um" in data["stage"] and not stage_type.supports_fixed_height:
+        raise ValueError("Stage adapter does not support fixed-height scans")
     return stage_type(
         stage=stage, profile=profile, controller_exclusive=controller_exclusive
     ), camera_type(camera=camera, profile=profile)
+
+
+def _register_stage_adapters() -> None:
+    """Register built-ins without importing their optional hardware SDKs."""
+    from navigate.model.devices.stage.slab_asi import ASISlabStageAdapter
+    from navigate.model.devices.stage.slab_zaber import ZaberSlabStageAdapter
+
+    register_slab_adapter("asi", ASISlabStageAdapter, category="stage")
+    register_slab_adapter("zaber", ZaberSlabStageAdapter, category="stage")
+
+
+def resolve_slab_stage(stages: Mapping[str, Any], profile: SlabInstrument) -> Any:
+    """Let the selected adapter resolve existing, possibly composite bindings."""
+    _register_stage_adapters()
+    config = profile.to_dict()["stage"]
+    try:
+        implementation = _STAGE_ADAPTERS[config["adapter"]]
+    except KeyError as error:
+        raise ValueError(
+            f"No installed slab stage adapter: {config['adapter']}"
+        ) from error
+    return implementation.resolve_stage(stages, config)

@@ -78,6 +78,10 @@ class DeviceBase(ABC):
 class SerialDevice:
     """SerialDevice - Parent serial device class."""
 
+    #: bool: Opt in to a counted SerialConnectionLease from the startup factory.
+    # The device must release its lease in close(), including partial initialization.
+    use_shared_connection: bool = False
+
     configuration_schema = {
         "port": SettingSpec(
             str,

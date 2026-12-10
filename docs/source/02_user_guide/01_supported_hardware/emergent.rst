@@ -99,9 +99,9 @@ Supported behavior and limits
   returns left-aligned Mono16; the adapter validates its six low bits and shifts
   back after row reordering. Without a reorder handle, validated unpacked native
   pixels are copied directly, avoiding the Mono10 rescaling round trip.
-  Packed formats, binning beyond 1x1, rolling-shutter modes and
-  external triggering are rejected. Frame receipts and continuous slab capture
-  are not advertised.
+  Packed formats, binning beyond 1x1 and rolling-shutter modes are rejected.
+  External reception and stable frame receipts are available for commissioning;
+  physical trigger acceptance must be verified independently.
 * ROI limits/increments are read from the camera. Exposure is seconds in
   **navigate** and integer microseconds in the SDK, rounded to a legal increment
   and read back. Exposure changes require idle acquisition; channels in one
@@ -210,3 +210,72 @@ stage, saved and read back a uint16 TIFF stack of shape (64, 480, 640), with val
 within the ten-bit range. The initial headless fixture's stale per-microscope
 image dimensions caused a MIP error; aligning its metadata dimensions fixed that
 fixture error. The separate Single TIFF shaped-axes warning remains.
+
+
+External triggering and slab commissioning
+------------------------------------------
+
+Select :guilabel:`External` for DAQ-driven timed exposures. The Emergent adapter
+selects vendor mode AS-D1: AcquisitionStart, MultiFrame, one frame per trigger,
+Hardware source, GPI_4 rising edge and Internal exposure end. PTP is disabled,
+trigger delay is zero, and ``external_trigger_debounce_count`` defaults to 50.
+The debounce value is a camera filter count, not a pulse width in microseconds.
+Qualify it against the measured DAQ pulse. Exposure duration remains controlled
+by **navigate**. Software mode retains its one-command/one-frame behavior.
+
+The official `GPIO connector diagram and pinout
+<https://docs.emergentvisiontec.com/cameras/gpio-ports-schematics>`_ show the
+12-pin connector looking into the back of the camera. For the illustrated
+vendor breakout, red/pin 12 is GPI_4 (0--5 V TTL input), green/pin 9 is GND,
+and pink/pin 7 is GPO_0 (TTL output). These colors are not universal cable
+assignments. GND is also available on pin 8; some power breakouts reserve pin 9
+for the supply return. Identify exposed wires by continuity with the cable
+disconnected from the camera, DAQ and power before wiring. Do not connect 12 V supply conductors
+or pin 10 (DNC) to a DAQ input/output. The optoisolated return ISO_GND is not
+the TTL return. The Eros 8-pin and line-scan connector assignments differ.
+
+Use `AS-D1 hardware triggers
+<https://docs.emergentvisiontec.com/cameras/trigger-modes-for-area-scan-cameras>`_
+for internal exposure duration. AS-D2 pulse-width exposure is not implemented.
+
+The physical slab pipeline can select ``adapter: emergent`` and
+``transport: emergent-esdk``. Its initial Emergent path requires full-frame
+Mono10 with zero offsets, 1x1 binning and its existing uint16 storage contract.
+Replace only the camera section of a separately commissioned instrument profile:
+
+.. code-block:: yaml
+
+   camera:
+     adapter: emergent
+     serial_number: "REPLACE_WITH_SDK_SERIAL"
+     transport: emergent-esdk
+     shape: [4096, 5120]
+     dtype: uint16
+     trigger_polarity: positive
+     exposure_output: {source: GPO_0, polarity: positive}
+     adapter_settings: {PixelFormat: Mono10, OffsetX: 0, OffsetY: 0}
+
+The adapter uses the existing camera connection, snapshots camera/trigger/GPIO
+settings, configures active-high GPO_0 exposure feedback, and arms owned receipt
+buffers before the slab executor enables DAQ pulses. Stop must release the SDK
+pool before restoration. Late frames during native stop are reported as an
+integrity issue. Restoration failure keeps the connection blocked.
+
+Receipt sequences count delivered frames with checked SDK frame-ID continuity.
+The first delivered frame is sequence zero; it does not establish acceptance of
+the first DAQ pulse. Timestamps are host receipt-poll times, not exposure times.
+The slab executor must compare independent position, launch, exposure-feedback
+and received-frame counts. Rate limits and software tests are not physical
+cadence qualification.
+
+Normal NI acquisition uses its configured counter output; slab uses the digital
+camera-pulse line declared by the instrument profile. These need not be the same
+physical terminal. Confirm each route and use one output driver at a time; do
+not tie two DAQ outputs together. Existing software-only profiles retain their
+SyntheticDAQ configuration until a separate physical profile is commissioned.
+
+On 2026-12-08, the HZ-21000GM accepted the new External/Software and GPO_0 node
+settings while idle, with exact restoration afterward. This is configuration
+validation only. External image capture, exposure/trigger correspondence and
+slab motion remain unqualified. NI discovery subsequently recovered with Zeus
+loaded; physical wiring and acquisition qualification are still pending.

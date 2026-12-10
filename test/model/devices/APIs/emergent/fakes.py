@@ -40,12 +40,25 @@ class FakeSDK:
             AcquisitionMode="Continuous",
             AcquisitionFrameCount=1,
             PtpMode="TwoStep",
+            GPI_4_Mode="Exposure",
+            GPI_Start_Exp_Mode="GPI_4",
+            GPI_Start_Exp_Event="Rising_Edge",
+            GPI_End_Exp_Mode="GPI_4",
+            GPI_4_Debounce_Count=50,
+            Trigger_Delay=0,
+            GPO_0_Mode="Exposure",
+            GPO_0_Polarity=False,
         )
         self.choices = dict(
             PixelFormat=("Mono8", "Mono10", "Mono10Packed"),
             TriggerSelector=("FrameStart", "AcquisitionStart"),
             TriggerMode=("On", "Off"),
-            TriggerSource=("Software", "Line0"),
+            TriggerSource=("Software", "Hardware", "Line0"),
+            GPI_4_Mode=("Exposure", "Test_Gen_Uart_Rxd"),
+            GPI_Start_Exp_Mode=("GPI_2", "GPI_4", "GPI_5"),
+            GPI_Start_Exp_Event=("Rising_Edge", "Falling_Edge"),
+            GPI_End_Exp_Mode=("GPI_2", "GPI_4", "GPI_5", "Internal"),
+            GPO_0_Mode=("Exposure", "Readout"),
             AcquisitionMode=("MultiFrame", "Continuous"),
             PtpMode=("Off", "TwoStep"),
         )
@@ -87,6 +100,8 @@ class FakeSDK:
             minimum, increment = 0, 2
             size = "Width" if name == "OffsetX" else "Height"
             maximum = self.values[size + "Max"] - self.values[size]
+        elif name in ("GPI_4_Debounce_Count", "Trigger_Delay"):
+            minimum = 0
         elif name == "Exposure":
             minimum, increment = 100, 10
         elif name == "FrameRate":

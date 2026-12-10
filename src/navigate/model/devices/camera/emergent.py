@@ -1,6 +1,6 @@
 # Copyright (c) 2026 The University of Texas Southwestern Medical Center.
 # All rights reserved. See LICENSE.md for license terms.
-"""HZ-21000-G area camera using paced software triggers and counted SDK leases."""
+"""HZ-21000-G software/external capture using counted SDK leases."""
 
 from __future__ import annotations
 
@@ -15,6 +15,11 @@ import numpy as np
 
 from navigate.config.configuration_schema import SettingSpec
 from navigate.model.devices.camera.base import CameraBase
+from navigate.model.devices.camera.frame_receipts import (
+    CameraReceiptState,
+    FrameReceiptCapabilities,
+)
+from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 from navigate.model.devices.camera.format import (
     CameraExposureTiming,
     CameraImageFormat,
@@ -28,16 +33,23 @@ from navigate.model.devices.device_types import SharedCameraDevice
 
 
 class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
-    """Unbinned Mono8/Mono10 with one outstanding software exposure.
+    """Unbinned Mono8/Mono10 with software or GPI_4 timed-exposure triggers.
 
-    Firmware, timing and spatial ordering still require physical qualification.
-    No external trigger or continuous slab capability is advertised.
+    External cadence and electrical correspondence require physical qualification.
     """
 
     requires_exposure_confirmation = True
     requires_idle_exposure = True
     software_trigger_minimum_delay = 0.0
     configuration_schema = {
+        "external_trigger_debounce_count": SettingSpec(
+            int,
+            default=50,
+            minimum=0,
+            maximum=65535,
+            label="GPI 4 debounce count",
+            help_text="Camera filter count; qualify against the physical pulse width.",
+        ),
         "pixel_size_in_microns": SettingSpec(
             float,
             default=4.5,
@@ -109,7 +121,9 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
         self._closed = False
         self._claimed = False
         self._cancel = Event()
-        self._condition = Condition()
+        self._frame_receipts = CameraReceiptState()
+        self._condition = Condition(self._frame_receipts.lock)
+        self._trigger_source = "Software"
         self._pending: float | None = None
         self._error: Exception | None = None
         self._buffers: list[np.ndarray] = []
@@ -137,7 +151,8 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
         self.camera_parameters.update(
             supported_sensor_modes=["Normal"],
             supported_readout_directions=[],
-            supported_trigger_sources=["Software"],
+            supported_trigger_sources=["Software", "External"],
+            supported_binning=["1x1"],
             cooling=False,
         )
         if supplied_pixel_size is None:
@@ -235,6 +250,10 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             geometry["x_pixels_step"],
             geometry["y_pixels_step"],
         )
+        for axis in ("x", "y"):
+            geometry[f"{axis}_offset_step"] = self._sdk.describe(
+                "Offset" + axis.upper()
+            )["increment"]
         self.camera_parameters.update(geometry)
         return geometry
 
@@ -279,6 +298,20 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
             )
         }
 
+    def _set_if_changed(self, name: str, value: Any) -> None:
+        """Avoid expensive redundant format/height writes using fresh readback.
+
+        Parameters
+        ----------
+        name : str
+            PixelFormat or Height; callers hold the connection lock while idle.
+        value : Any
+            Validated target value. Changed values retain SDK write validation
+            and readback verification; no hardware state is cached here.
+        """
+        if self._sdk.get(name) != value:
+            self._sdk.set(name, value)
+
     def _restore(self, values: dict[str, Any]) -> None:
         try:
             self._sdk.set("FrameRate", self._sdk.describe("FrameRate")["minimum"])
@@ -293,7 +326,10 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                 "Exposure",
                 "FrameRate",
             ):
-                self._sdk.set(name, values[name])
+                if name in ("PixelFormat", "Height"):
+                    self._set_if_changed(name, values[name])
+                else:
+                    self._sdk.set(name, values[name])
             if self._snapshot() != values:
                 raise RuntimeError("Emergent settings restoration did not match")
             self._geometry()
@@ -321,7 +357,7 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                     self._sdk.set(
                         "FrameRate", self._sdk.describe("FrameRate")["minimum"]
                     )
-                self._sdk.set("PixelFormat", f"Mono{bit_depth}")
+                self._set_if_changed("PixelFormat", f"Mono{bit_depth}")
                 if any(
                     self._sdk.get(n) != previous[n]
                     for n in ("Width", "Height", "OffsetX", "OffsetY", "Exposure")
@@ -401,7 +437,10 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                     ("OffsetX", center_x - roi_width // 2),
                     ("OffsetY", center_y - roi_height // 2),
                 ):
-                    self._sdk.set(name, value)
+                    if name == "Height":
+                        self._set_if_changed(name, value)
+                    else:
+                        self._sdk.set(name, value)
                 self._geometry()
                 self._probe_frame_period()
                 if self._frame_rate_limit is not None:
@@ -557,42 +596,222 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
         return self._minimum_sensor_period
 
     def set_trigger_mode(self, trigger_source: str = "Software") -> None:
-        if trigger_source != "Software":
-            raise ValueError("Emergent currently supports Software triggering only")
+        if trigger_source not in ("Software", "External"):
+            raise ValueError("Emergent supports Software or External triggering")
+        debounce = self.camera_parameters.get("external_trigger_debounce_count", 50)
+        if type(debounce) is not int or not 0 <= debounce <= 65535:
+            raise ValueError("Invalid external trigger debounce count")
         with self._idle():
             # The AS-B bank must be selected explicitly. Failed preparation cannot
             # silently leave a different bank armed on a later capture.
             try:
                 if self._sdk.describe("TriggerSelector")["available"]:
                     choices = self._sdk.describe("TriggerSelector")["choices"]
-                    if "FrameStart" in choices:
-                        self._sdk.set("TriggerSelector", "FrameStart")
-                        self._sdk.set("TriggerMode", "Off")
+                    for bank in choices:
+                        if bank != "AcquisitionStart":
+                            self._sdk.set("TriggerSelector", bank)
+                            self._sdk.set("TriggerMode", "Off")
                     self._sdk.set("TriggerSelector", "AcquisitionStart")
                 self._sdk.set("TriggerMode", "Off")
                 for name, value in (
                     ("AcquisitionMode", "MultiFrame"),
-                    ("TriggerSource", "Software"),
+                    (
+                        "TriggerSource",
+                        "Software" if trigger_source == "Software" else "Hardware",
+                    ),
                     ("AcquisitionFrameCount", 1),
                 ):
                     self._sdk.set(name, value)
                 if self._sdk.describe("PtpMode")["available"]:
                     self._sdk.set("PtpMode", "Off")
+                if trigger_source == "External":
+                    for name, value in (
+                        ("GPI_4_Mode", "Exposure"),
+                        ("GPI_Start_Exp_Mode", "GPI_4"),
+                        ("GPI_Start_Exp_Event", "Rising_Edge"),
+                        ("GPI_End_Exp_Mode", "Internal"),
+                        ("GPI_4_Debounce_Count", debounce),
+                        ("Trigger_Delay", 0),
+                    ):
+                        self._sdk.set(name, value)
                 self._sdk.set("TriggerMode", "On")
+                self._trigger_source = trigger_source
             except Exception as error:
                 self._connection.fault = f"Trigger configuration incomplete: {error}"
                 raise
 
+    def snapshot_trigger_settings(self) -> dict[str, Any]:
+        """Save selector banks and GPIO settings for a bounded commissioning epoch."""
+        with self._idle():
+            names = (
+                "AcquisitionMode",
+                "AcquisitionFrameCount",
+                "PtpMode",
+                "GPI_4_Mode",
+                "GPI_Start_Exp_Mode",
+                "GPI_Start_Exp_Event",
+                "GPI_End_Exp_Mode",
+                "GPI_4_Debounce_Count",
+                "Trigger_Delay",
+                "GPO_0_Mode",
+                "GPO_0_Polarity",
+            )
+            values = {
+                n: self._sdk.get(n) for n in names if self._sdk.describe(n)["available"]
+            }
+            selector = self._sdk.get("TriggerSelector")
+            banks = {}
+            try:
+                for bank in self._sdk.describe("TriggerSelector")["choices"]:
+                    self._sdk.set("TriggerSelector", bank)
+                    banks[bank] = {
+                        n: self._sdk.get(n) for n in ("TriggerMode", "TriggerSource")
+                    }
+            finally:
+                try:
+                    self._sdk.set("TriggerSelector", selector)
+                except Exception as error:
+                    self._connection.fault = (
+                        f"Trigger selector restoration failed: {error}"
+                    )
+                    raise
+            return dict(
+                values=values,
+                banks=banks,
+                selector=selector,
+                source=self._trigger_source,
+            )
+
+    def restore_trigger_settings(self, saved: dict[str, Any]) -> None:
+        """Restore all saved banks and GPIO nodes only after confirmed stream stop."""
+        with self._idle():
+            try:
+                for bank in saved["banks"]:
+                    self._sdk.set("TriggerSelector", bank)
+                    self._sdk.set("TriggerMode", "Off")
+                for name, value in saved["values"].items():
+                    self._sdk.set(name, value)
+                for bank, values in saved["banks"].items():
+                    self._sdk.set("TriggerSelector", bank)
+                    self._sdk.set("TriggerSource", values["TriggerSource"])
+                    self._sdk.set("TriggerMode", values["TriggerMode"])
+                self._sdk.set("TriggerSelector", saved["selector"])
+                self._trigger_source = saved["source"]
+            except Exception as error:
+                self._connection.fault = f"Trigger settings restoration failed: {error}"
+                raise
+
+    def configure_exposure_output(self) -> dict[str, Any]:
+        """Select active-high exposure feedback on TTL GPO_0 (12-pin port pin 7)."""
+        with self._idle():
+            for name, value in (("GPO_0_Mode", "Exposure"), ("GPO_0_Polarity", True)):
+                self._sdk.set(name, value)
+            return {n: self._sdk.get(n) for n in ("GPO_0_Mode", "GPO_0_Polarity")}
+
+    def get_frame_receipt_capabilities(self) -> FrameReceiptCapabilities:
+        """Report software-owned copies; host timestamps are not exposure times."""
+        return FrameReceiptCapabilities(
+            True, True, "emergent_frame_id_checked_delivery_count", "receipt_poll", ""
+        )
+
+    def arm_frame_receipts(self, stream: FrameStream) -> None:
+        """Bind a unique slab stream before capture starts."""
+        with self._condition:
+            if self.is_acquiring or self._claimed:
+                raise RuntimeError("Stop Emergent acquisition before arming receipts")
+            self._frame_receipts.arm(stream)
+
+    def disarm_frame_receipts(self) -> None:
+        """Return a confirmed stopped capture to legacy polling."""
+        with self._condition:
+            if self.is_acquiring or self._claimed:
+                raise RuntimeError(
+                    "Stop Emergent acquisition before disarming receipts"
+                )
+            self._frame_receipts.disarm()
+
+    def get_frame_receipts(
+        self, timeout_ms: int = 0, *, max_frames: int | None = None
+    ) -> FrameBatch:
+        """Receive bounded batches, checking SDK frame-ID continuity before publication.
+
+        Sequence zero is the first delivered frame, not proof that the first DAQ
+        pulse was accepted. Slab accounting must compare independent NI counters.
+        """
+        if type(timeout_ms) is not int or not 0 <= timeout_ms <= 5000:
+            raise ValueError("Receipt timeout must be an integer from 0 to 5000 ms")
+        if max_frames is not None and (type(max_frames) is not int or max_frames < 1):
+            raise ValueError("Receipt batch limit must be a positive integer")
+        with self._condition:
+            state = self._frame_receipts
+            state.require_stream()
+            if state.issue is not None:
+                return state.fail(state.issue.code, state.issue.detail)
+            deadline = time.monotonic() + timeout_ms / 1000
+            received = 0
+            limit = min(state.capacity, max_frames or state.capacity)
+            try:
+                while state.running and received < limit and not self._cancel.is_set():
+                    remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                    frames = self._poll_frame(timeout_ms=min(20, remaining))
+                    if frames:
+                        received += len(frames)
+                    elif received or time.monotonic() >= deadline:
+                        break
+                if self._error:
+                    raise self._error
+            except Exception as error:
+                return state.fail("emergent_capture_failed", str(error))
+            return state.observe(
+                state.count,
+                (state.count - 1) % state.capacity if state.count else -1,
+                source="emergent_frame_id_checked_delivery_count",
+                status=(
+                    "ready" if received else "timeout" if state.running else "stopped"
+                ),
+            )
+
+    def copy_frame(self, receipt: FrameReceipt, target: np.ndarray) -> None:
+        """Copy a checked generation while excluding the only CPU ring producer."""
+        with self._condition:
+            self._frame_receipts.validate_copy(receipt)
+            if not self._buffers:
+                raise RuntimeError("Emergent capture storage has been released")
+            source = self._buffers[receipt.buffer_slot]
+            if (
+                not isinstance(target, np.ndarray)
+                or target.shape != source.shape
+                or target.dtype != source.dtype
+                or not target.flags.c_contiguous
+                or not target.flags.writeable
+                or any(np.shares_memory(target, b) for b in self._buffers)
+            ):
+                raise ValueError(
+                    "Stable copy requires matching independent writable storage"
+                )
+            np.copyto(target, source, casting="no")
+
     def initialize_image_series(
         self, data_buffer: Any = None, number_of_frames: int = 100
     ) -> None:
+        with self._condition:
+            self._frame_receipts.check_start(number_of_frames)
+            self._initialize_image_series(data_buffer, number_of_frames)
+            self._frame_receipts.started(number_of_frames)
+
+    def _initialize_image_series(self, data_buffer: Any, number_of_frames: int) -> None:
         if self.is_acquiring or self._claimed:
             raise RuntimeError("Emergent acquisition already active")
-        self.set_trigger_mode("Software")
+        self.set_trigger_mode(self._trigger_source)
         with self._connection.lock:
             self._check_mode()
             self._geometry()
             fmt = self.get_image_format()
+            if data_buffer is None and self._frame_receipts.enabled:
+                data_buffer = [
+                    np.empty((self.y_pixels, self.x_pixels), fmt.dtype)
+                    for _ in range(number_of_frames)
+                ]
             buffers = list(data_buffer) if data_buffer is not None else []
             if len(buffers) != number_of_frames or not buffers:
                 raise ValueError("Emergent destination ring count differs")
@@ -649,6 +868,8 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
 
     def generate_new_frame(self) -> None:
         with self._condition:
+            if self._trigger_source != "Software":
+                raise RuntimeError("Software commands are disabled in External mode")
             while self._pending is not None and not self._cancel.is_set():
                 remaining = self._pending - time.monotonic()
                 if remaining <= 0:
@@ -681,6 +902,8 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
         Once submitted, the exposure deadline governs the wait rather than the
         model's generic empty-poll counter. SDK locks are released between polls.
         """
+        if self._frame_receipts.enabled:
+            raise RuntimeError("Legacy polling cannot consume a receipt capture")
         idle_deadline = time.monotonic() + 0.5
         while True:
             frames = self._poll_frame()
@@ -691,11 +914,12 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                     remaining = idle_deadline - time.monotonic()
                     if remaining <= 0:
                         return []
-                    self._condition.wait(min(0.05, remaining))
+                    if self._trigger_source == "Software":
+                        self._condition.wait(min(0.05, remaining))
                     continue
             self._cancel.wait(0.001)
 
-    def _poll_frame(self) -> list[int]:
+    def _poll_frame(self, timeout_ms: int | None = None) -> list[int]:
         with self._condition:
             if self._error:
                 raise self._error
@@ -705,13 +929,22 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                 identifier = self._connection.read_into(
                     self._owner,
                     self._buffers[self._index],
-                    timeout_ms=0 if self._pending is None else 20,
+                    timeout_ms=(
+                        timeout_ms
+                        if timeout_ms is not None
+                        else (
+                            20
+                            if self._trigger_source == "External"
+                            or self._pending is not None
+                            else 0
+                        )
+                    ),
                 )
                 if identifier is None:
                     if self._pending is not None and time.monotonic() >= self._pending:
                         raise TimeoutError("Emergent software exposure timed out")
                     return []
-                if self._pending is None:
+                if self._pending is None and self._trigger_source == "Software":
                     raise RuntimeError("Emergent delivered an unsolicited frame")
                 modulus = 1 << self._counter_bits
                 if (
@@ -723,6 +956,7 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
                 self._last_id = identifier
                 self._pending = None
                 self.delivered += 1
+                self._frame_receipts.count = self.delivered
                 index = self._index
                 self._index = (index + 1) % len(self._buffers)
                 self._condition.notify_all()
@@ -736,9 +970,15 @@ class EmergentHZ21000GCamera(CameraBase, SharedCameraDevice):
         with self._condition, self._connection.lock:
             if self._claimed:
                 self._connection.stop(self._owner)
+                if self._frame_receipts.enabled and self._connection.discarded_on_stop:
+                    self._frame_receipts.fail(
+                        "late_frames_on_stop",
+                        f"{self._connection.discarded_on_stop} unconsumed SDK frames during stop",
+                    )
                 self._connection.release(self._owner)
                 self._claimed = False
             self.is_acquiring = False
+            self._frame_receipts.running = False
             self._pending = None
             self._buffers = []
             self._condition.notify_all()

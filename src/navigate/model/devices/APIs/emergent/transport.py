@@ -24,6 +24,8 @@ class EmergentConnection:
         self.closed = False
         self.stream = False
         self.started = False
+        self.receiving = False
+        self.discarded_on_stop = 0
         self.buffers: list[Any] = []
         self.convert_buffer = None
         self.identity: dict[str, Any] = {}
@@ -87,6 +89,7 @@ class EmergentConnection:
                 > 2_000_000_000
             ):
                 raise ValueError("Emergent receive pool exceeds its configured limits")
+            self.discarded_on_stop = 0
             try:
                 self.offsets = self.sdk.get("OffsetX"), self.sdk.get("OffsetY")
                 self.stream = True  # retain ownership even on uncertain open failure
@@ -98,6 +101,7 @@ class EmergentConnection:
                 self.convert_buffer = self.sdk.allocate(shape, depth, False)
                 self.started = True
                 self.sdk.command("AcquisitionStart")
+                self.receiving = True
             except Exception:
                 try:
                     self.stop(owner)
@@ -157,13 +161,15 @@ class EmergentConnection:
                 except Exception as error:
                     self.fault = f"Failed frame return: {error}"
                 raise
+            # Metadata is borrowed too: preserve it before returning the DMA buffer.
+            identifier = frame.frame_id
             # Never retry an ambiguous requeue, including overwrite warnings.
             try:
                 self.sdk.queue(frame)
             except Exception as error:
                 self.fault = f"Frame integrity/return failure: {error}"
                 raise
-            return frame.frame_id
+            return identifier
 
     def stop(self, owner: object) -> None:
         """Stop, bound the drain, free original allocations, then close stream."""
@@ -176,7 +182,10 @@ class EmergentConnection:
                     if error.code != 272:
                         raise
                 self.started = False
-            if self.stream:
+            # A failed OpenStream can leave the vendor receiver null. Keep the
+            # close obligation, but never drain a stream that did not finish
+            # starting: eSDK 4.06.01 GetFrame can segfault in that state.
+            if self.receiving:
                 deadline = time.monotonic() + 2.0
                 while True:
                     try:
@@ -187,8 +196,10 @@ class EmergentConnection:
                         break
                     if frame is None:
                         break
+                    self.discarded_on_stop += 1
                     if time.monotonic() >= deadline:
                         raise TimeoutError("Emergent stream did not drain after stop")
+                self.receiving = False
             # Remove each allocation only after a confirmed release. The SDK layer
             # treats device-loss returns as released, per the vendor contract.
             while self.buffers:

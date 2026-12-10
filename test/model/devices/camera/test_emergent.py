@@ -114,8 +114,11 @@ def test_factory_daq_copy_ring_and_tiff_roundtrip(camera, tmp_path, depth):
         < sdk.events.index("free")
         < sdk.events.index("close_stream")
     )
-    assert cam.camera_parameters["supported_trigger_sources"] == ["Software"]
-    assert not cam.get_frame_receipt_capabilities().supported
+    assert cam.camera_parameters["supported_trigger_sources"] == [
+        "Software",
+        "External",
+    ]
+    assert cam.get_frame_receipt_capabilities().supported
 
 
 def test_exposure_rounding_probe_restore_and_live_rejection(camera):
@@ -154,7 +157,7 @@ def test_roi_limits_offsets_and_rollback(camera):
 @pytest.mark.parametrize(
     "method,arg",
     [
-        ("set_trigger_mode", "External"),
+        ("set_trigger_mode", "Internal"),
         ("set_sensor_mode", "Light-Sheet"),
         ("set_binning", "2x2"),
         ("set_bit_depth", 12),
@@ -218,7 +221,25 @@ def test_partial_start_cleanup(camera, operation):
         arm(cam)
     assert not cam.is_acquiring and not connection.stream
     assert all(f.freed for f in sdk.allocations)
+    assert "fetch" not in sdk.events
+    assert not connection.receiving
     arm(cam)
+
+
+def test_partial_open_keeps_close_obligation_without_receiving(camera):
+    cam, sdk, connection, *_ = camera
+    sdk.fail["open_stream"] = SDKError("open_stream", 13)
+    close_stream = sdk.close_stream
+    sdk.close_stream = Mock(side_effect=RuntimeError("close uncertain"))
+    with pytest.raises(SDKError) as failure:
+        arm(cam)
+    assert failure.value.code == 13
+    assert connection.stream and connection.owner is cam._owner
+    assert "fetch" not in sdk.events
+    sdk.close_stream = close_stream
+    cam.close_image_series()
+    assert not connection.stream and connection.owner is None
+    assert "fetch" not in sdk.events
 
 
 def test_stop_failure_retains_resources_for_retry(camera):
@@ -570,3 +591,270 @@ def test_adaptive_rate_respects_reciprocal_exposure_limit(camera):
     assert cam.set_exposure_time(0.001)
     cam.generate_new_frame()
     assert cam.get_new_frame() == [0]
+
+
+def test_geometry_publishes_offset_steps_and_binning(camera):
+    cam, sdk, _, _ = camera
+    geometry = cam.get_camera_geometry()
+    assert geometry["x_offset_step"] == sdk.describe("OffsetX")["increment"]
+    assert geometry["y_offset_step"] == sdk.describe("OffsetY")["increment"]
+    assert cam.camera_parameters["supported_binning"] == ["1x1"]
+
+
+def test_repeated_configuration_does_not_rewrite_format_or_height(camera):
+    cam, sdk, *_ = camera
+    before = cam.snapshot_advanced_settings()
+    sdk.events.clear()
+    cam.set_bit_depth(8)
+    cam.set_ROI(32, 16, 16, 8)
+    cam.confirm_exposure_timing(0.002)
+    cam.restore_advanced_settings(before)
+    assert "set:PixelFormat" not in sdk.events
+    assert "set:Height" not in sdk.events
+    assert cam.snapshot_advanced_settings() == before
+
+
+def test_changed_format_and_height_are_written_and_repeated_values_are_skipped(camera):
+    cam, sdk, *_ = camera
+    sdk.events.clear()
+    cam.set_bit_depth(10)
+    cam.set_bit_depth(10)
+    cam.set_ROI(16, 8, 8, 4)
+    cam.set_ROI(16, 8, 8, 4)
+    assert sdk.events.count("set:PixelFormat") == 1
+    assert sdk.events.count("set:Height") == 1
+    # A fresh read observes changes made outside this camera wrapper.
+    sdk.values["PixelFormat"] = "Mono8"
+    sdk.values["Height"] = 4
+    cam.set_bit_depth(10)
+    cam.set_ROI(16, 8, 8, 4)
+    assert sdk.events.count("set:PixelFormat") == 2
+    assert sdk.events.count("set:Height") == 2
+
+
+def test_rollback_restores_height_changed_as_format_side_effect(camera, monkeypatch):
+    cam, sdk, *_ = camera
+    before = cam.snapshot_advanced_settings()
+    original_set = sdk.set
+
+    def write(name, value):
+        original_set(name, value)
+        if name == "PixelFormat" and value == "Mono10":
+            sdk.values["Height"] = 8
+
+    monkeypatch.setattr(sdk, "set", write)
+    with pytest.raises(RuntimeError, match="geometry or exposure"):
+        cam.set_bit_depth(10)
+    assert cam.snapshot_advanced_settings() == before
+    assert "set:Height" in sdk.events
+
+
+def test_failed_height_write_restores_actual_partial_change(camera, monkeypatch):
+    cam, sdk, *_ = camera
+    before = cam.snapshot_advanced_settings()
+    original_set = sdk.set
+
+    def write(name, value):
+        original_set(name, value)
+        if name == "Height" and value == 8:
+            raise RuntimeError("partial height write")
+
+    monkeypatch.setattr(sdk, "set", write)
+    with pytest.raises(RuntimeError, match="partial height write"):
+        cam.set_ROI(16, 8, 8, 4)
+    assert cam.snapshot_advanced_settings() == before
+
+
+def external_frame(sdk, identifier, value=17):
+    """Inject a received image independently of the software-trigger command."""
+    dtype = "uint8" if sdk.get("PixelFormat") == "Mono8" else "uint16"
+    frame = Frame(
+        np.full((sdk.get("Height"), sdk.get("Width")), value, dtype=dtype), identifier
+    )
+    frame.offsets = sdk.get("OffsetX"), sdk.get("OffsetY")
+    sdk.frames.append(frame)
+
+
+@pytest.mark.parametrize("depth", [8, 10])
+def test_external_capture_and_switch_back_to_software(camera, depth):
+    cam, sdk, *_ = camera
+    cam.set_bit_depth(depth)
+    cam.set_trigger_mode("External")
+    buffers = arm(cam)
+    assert sdk.get("TriggerSource") == "Hardware"
+    assert sdk.get("GPI_End_Exp_Mode") == "Internal"
+    assert sdk.get("GPI_Start_Exp_Event") == "Rising_Edge"
+    assert sdk.get("Trigger_Delay") == 0
+    assert cam.get_new_frame() == []
+    with pytest.raises(RuntimeError, match="disabled"):
+        cam.generate_new_frame()
+    for i in range(5):
+        external_frame(sdk, 101 + i)
+        assert cam.get_new_frame() == [i % 3]
+        assert np.all(buffers[i % 3] == 17)
+    assert cam.requested == 0 and cam.delivered == 5
+    assert "TriggerSoftware" not in sdk.events
+    cam.request_acquisition_stop()
+    assert cam.get_new_frame() == []
+    cam.close_image_series()
+    cam.set_trigger_mode("Software")
+    arm(cam)
+    cam.generate_new_frame()
+    assert cam.get_new_frame() == [0]
+
+
+def test_external_receipts_stable_copy_and_generation(camera):
+    from navigate.model.frame_pipeline import FrameStream
+
+    cam, sdk, *_ = camera
+    cam.set_trigger_mode("External")
+    stream = FrameStream("acq", "sweep", 0, "emergent")
+    cam.arm_frame_receipts(stream)
+    cam.initialize_image_series(None, 2)
+    assert cam.get_frame_receipts().camera_count == 0
+    with pytest.raises(RuntimeError, match="Legacy"):
+        cam.get_new_frame()
+    for i in range(3):
+        external_frame(sdk, 41 + i, i + 5)
+    batch = cam.get_frame_receipts(max_frames=1)
+    first = batch.receipts[0]
+    assert first.camera_sequence == 0
+    assert first.timestamp.source == "receipt_poll"
+    target = np.empty((16, 32), "uint8")
+    cam.copy_frame(first, target)
+    assert np.all(target == 5)
+    with pytest.raises(ValueError, match="independent"):
+        cam.copy_frame(first, cam._buffers[0])
+    assert len(cam.get_frame_receipts(max_frames=2).receipts) == 2
+    assert np.all(target == 5)
+    with pytest.raises(RuntimeError, match="overwritten"):
+        cam.copy_frame(first, target)
+    cam.close_image_series()
+    cam.disarm_frame_receipts()
+    with pytest.raises(ValueError, match="reused"):
+        cam.arm_frame_receipts(stream)
+
+
+@pytest.mark.parametrize("ids", [(2, 4), (2, 2), (2, 1)])
+def test_external_receipt_counter_failure_latches(camera, ids):
+    from navigate.model.frame_pipeline import FrameStream
+
+    cam, sdk, *_ = camera
+    cam.set_trigger_mode("External")
+    cam.arm_frame_receipts(FrameStream("a", "s", 0, "c"))
+    cam.initialize_image_series(None, 3)
+    for identifier in ids:
+        external_frame(sdk, identifier)
+    batch = cam.get_frame_receipts()
+    assert batch.status == "error"
+    assert "counter" in batch.issues[0].detail
+    assert cam.get_frame_receipts().issues == batch.issues
+    assert cam.failed == 1
+
+
+def test_external_config_failure_blocks_acquisition(camera):
+    cam, sdk, connection, *_ = camera
+    sdk.fail["set:GPI_End_Exp_Mode"] = RuntimeError("GPIO failed")
+    with pytest.raises(RuntimeError, match="GPIO failed"):
+        cam.set_trigger_mode("External")
+    assert connection.fault
+    with pytest.raises(RuntimeError, match="unavailable"):
+        arm(cam)
+    assert "AcquisitionStart" not in sdk.events
+
+
+def test_external_stop_unblocks_empty_poll(camera):
+    cam, sdk, *_ = camera
+    cam.set_trigger_mode("External")
+    arm(cam)
+    thread = Thread(target=cam.get_new_frame)
+    thread.start()
+    cam.request_acquisition_stop()
+    thread.join(1)
+    assert not thread.is_alive()
+
+
+def test_emergent_slab_lifecycle_restores_software(camera):
+    from types import SimpleNamespace
+    from navigate.model.frame_pipeline import FrameStream
+    from navigate.model.devices.camera.slab_emergent import EmergentSlabAdapter
+
+    cam, sdk, *_ = camera
+    cam.set_bit_depth(10)
+    cam.set_trigger_mode("Software")
+    before = cam.snapshot_advanced_settings()
+    triggers = cam.snapshot_trigger_settings()
+    profile = SimpleNamespace(
+        to_dict=lambda: {
+            "camera": {
+                "transport": "emergent-esdk",
+                "serial_number": "02017643",
+                "shape": [16, 32],
+                "dtype": "uint16",
+                "trigger_polarity": "positive",
+                "adapter_settings": {
+                    "PixelFormat": "Mono10",
+                    "OffsetX": 0,
+                    "OffsetY": 0,
+                },
+                "exposure_output": {"source": "GPO_0", "polarity": "positive"},
+            }
+        }
+    )
+    adapter = EmergentSlabAdapter(camera=cam, profile=profile)
+    adapter.preflight(exposure_ms=1, interval_ms=100)
+    evidence = {}
+    capture = adapter.create_capture(
+        SimpleNamespace(stream=FrameStream("a", "s", 0, "c")), 3, evidence
+    )
+    capture.arm()
+    assert sdk.get("GPO_0_Polarity") is True
+    external_frame(sdk, 5)
+    batch = cam.get_frame_receipts(max_frames=1)
+    assert len(batch.receipts) == 1
+    with pytest.raises(RuntimeError, match="Stop"):
+        capture.restore()
+    assert capture.stop_capture()
+    capture.restore()
+    capture.restore()
+    assert cam.snapshot_advanced_settings() == before
+    assert cam.snapshot_trigger_settings() == triggers
+    arm(cam)
+    cam.generate_new_frame()
+    assert cam.get_new_frame() == [0]
+
+
+def test_frame_identifier_is_owned_before_sdk_requeue(camera, monkeypatch):
+    cam, sdk, *_ = camera
+    cam.set_trigger_mode("External")
+    arm(cam)
+    original = sdk.queue
+
+    def queue_and_overwrite(frame):
+        original(frame)
+        frame.frame_id = 999
+
+    monkeypatch.setattr(sdk, "queue", queue_and_overwrite)
+    for identifier in (4, 5):
+        external_frame(sdk, identifier)
+        assert cam.get_new_frame()
+    assert cam._last_id == 5
+
+
+def test_receipt_stop_reports_late_frame_and_preserves_stop_obligation(camera):
+    from navigate.model.frame_pipeline import FrameStream
+
+    cam, sdk, *_ = camera
+    cam.set_trigger_mode("External")
+    cam.arm_frame_receipts(FrameStream("a", "s", 0, "c"))
+    cam.initialize_image_series(None, 2)
+    external_frame(sdk, 1)
+    sdk.fail["AcquisitionStop"] = RuntimeError("stop failed")
+    with pytest.raises(RuntimeError, match="stop failed"):
+        cam.close_image_series()
+    with pytest.raises(RuntimeError, match="Stop"):
+        cam.disarm_frame_receipts()
+    cam.close_image_series()
+    batch = cam.get_frame_receipts()
+    assert batch.issues[0].code == "late_frames_on_stop"
+    cam.disarm_frame_receipts()

@@ -869,9 +869,9 @@ class CameraSettingController(GUIController):
         self.framerate_widgets["max_framerate"].widget["state"] = "disabled"
 
         # set binning options
-        self.roi_widgets["Binning"].widget["values"] = [
-            "{}x{}".format(i, i) for i in [1, 2, 4]
-        ]
+        self.roi_widgets["Binning"].widget["values"] = camera_config_dict.get(
+            "supported_binning", ["1x1", "2x2", "4x4"]
+        )
         self.roi_widgets["Binning"].widget["state"] = "readonly"
 
         # FOV
@@ -961,6 +961,11 @@ class CameraSettingController(GUIController):
             self.roi_widgets["Binning"].set("1x1")
 
         # Camera Binning
+        if (
+            self.roi_widgets["Binning"].get()
+            not in self.roi_widgets["Binning"].widget["values"]
+        ):
+            return "The selected camera binning is unsupported."
         self.camera_setting_dict["binning"] = self.roi_widgets["Binning"].get()
 
         # Camera FOV Size.
@@ -970,10 +975,10 @@ class CameraSettingController(GUIController):
             bottom_x = self.roi_widgets["Bottom_X"].get()
             bottom_y = self.roi_widgets["Bottom_Y"].get()
             if (
-                top_x % self.step_width
-                or top_y % self.step_height
-                or bottom_x % self.step_width
-                or bottom_y % self.step_height
+                top_x % self.offset_step_width
+                or top_y % self.offset_step_height
+                or (bottom_x - top_x) % self.step_width
+                or (bottom_y - top_y) % self.step_height
                 or top_x >= bottom_x
                 or top_y >= bottom_y
                 or bottom_x > self.default_width
@@ -1036,16 +1041,16 @@ class CameraSettingController(GUIController):
             return "The camera ROI size is invalid for the current mode and binning."
 
         for center, size, sensor_size, step in (
-            (center_x, x_pixels, self.default_width, self.step_width),
-            (center_y, y_pixels, self.default_height, self.step_height),
+            (center_x, x_pixels, self.default_width, self.offset_step_width),
+            (center_y, y_pixels, self.default_height, self.offset_step_height),
         ):
             start, end = center - size // 2, center + size // 2
-            if start < 0 or end > sensor_size or start % step or end % step:
+            if start < 0 or end > sensor_size or start % step:
                 return (
                     "The camera ROI boundaries are invalid for the current mode. "
-                    "For a centered ROI, choose Width and Height so both edges "
-                    f"are divisible by {self.step_width} (X) and "
-                    f"{self.step_height} (Y), or disable centering and enter "
+                    "Choose an ROI whose starting offsets "
+                    f"are divisible by {self.offset_step_width} (X) and "
+                    f"{self.offset_step_height} (Y), or disable centering and enter "
                     "valid boundaries."
                 )
 
@@ -1191,12 +1196,16 @@ class CameraSettingController(GUIController):
             return
 
         self.set_roi_widgets_state()
+        if self.mode != "stop":
+            return
         self.camera_setting_dict["is_centered"] = self.roi_widgets["is_centered"].get()
         if not self.roi_widgets["is_centered"].get():
             error_flag = False
             for widget_name in ["Top_X", "Top_Y", "Bottom_X", "Bottom_Y"]:
                 step_value = (
-                    self.step_width if widget_name.endswith("X") else self.step_height
+                    self.offset_step_width
+                    if widget_name.endswith("X")
+                    else self.offset_step_height
                 )
                 max_value = (
                     self.default_width
@@ -1240,7 +1249,7 @@ class CameraSettingController(GUIController):
             self.roi_widgets["Height"].widget.set(height)
         self.calculate_physical_dimensions()
 
-    def set_mode(self, mode):
+    def set_mode(self, mode: str) -> None:
         """Set widget configuration based upon imaging mode.
 
         This function will change state of widgets according to different mode
@@ -1272,12 +1281,27 @@ class CameraSettingController(GUIController):
         else:
             self.set_roi_widgets_state()
         self.roi_widgets["Binning"].widget["state"] = state_readonly
+        self.roi_widgets["is_centered"].widget["state"] = state
         for btn_name in self.roi_btns:
-            self.roi_btns[btn_name]["state"] = state
+            self.roi_btns[btn_name]["state"] = (
+                state if self._valid_centered_preset(btn_name) else "disabled"
+            )
 
-    def set_roi_widgets_state(self):
+    def set_roi_widgets_state(self) -> None:
         """Set the status of ROI widgets"""
 
+        if self.mode != "stop":
+            for name in (
+                "Width",
+                "Height",
+                "Top_X",
+                "Top_Y",
+                "Bottom_X",
+                "Bottom_Y",
+                "is_centered",
+            ):
+                self.roi_widgets[name].widget["state"] = "disabled"
+            return
         roi_boundary_state = (
             "disabled" if self.roi_widgets["is_centered"].get() else "normal"
         )
@@ -1402,6 +1426,34 @@ class CameraSettingController(GUIController):
             ),
         )
 
+    def _valid_centered_preset(self, name: str) -> bool:
+        """Return whether a preset respects sensor size and offset constraints."""
+        width = self.max_width if name == "All" else min(int(name), self.max_width)
+        height = self.max_height if name == "All" else min(int(name), self.max_height)
+        return all(
+            minimum <= size <= maximum
+            and size % step == 0
+            and (sensor - size) % (2 * offset_step) == 0
+            for size, sensor, minimum, maximum, step, offset_step in (
+                (
+                    width,
+                    self.default_width,
+                    self.min_width,
+                    self.max_width,
+                    self.step_width,
+                    self.offset_step_width,
+                ),
+                (
+                    height,
+                    self.default_height,
+                    self.min_height,
+                    self.max_height,
+                    self.step_height,
+                    self.offset_step_height,
+                ),
+            )
+        )
+
     def update_camera_geometry(self, geometry: dict) -> None:
         """Update confirmed ROI constraints on Tk without repopulating user edits.
 
@@ -1423,6 +1475,14 @@ class CameraSettingController(GUIController):
             geometry["x_pixels_max"],
             geometry["y_pixels_max"],
         )
+        self.offset_step_width = geometry.get("x_offset_step", self.step_width)
+        self.offset_step_height = geometry.get("y_offset_step", self.step_height)
+        for name in self.roi_btns:
+            self.roi_btns[name]["state"] = (
+                "normal"
+                if self.mode == "stop" and self._valid_centered_preset(name)
+                else "disabled"
+            )
         for name, minimum, maximum, step in (
             ("Width", self.min_width, self.max_width, self.step_width),
             ("Height", self.min_height, self.max_height, self.step_height),
@@ -1432,11 +1492,11 @@ class CameraSettingController(GUIController):
             )
         for name in ("Top_X", "Bottom_X"):
             self.roi_widgets[name].widget.configure(
-                to=self.default_width, increment=self.step_width
+                to=self.default_width, increment=self.offset_step_width
             )
         for name in ("Top_Y", "Bottom_Y"):
             self.roi_widgets[name].widget.configure(
-                to=self.default_height, increment=self.step_height
+                to=self.default_height, increment=self.offset_step_height
             )
         # Keep valid in-progress edits. Only values outside the newly confirmed
         # bounds need clamping; normal ROI validation applies the new steps.
@@ -1481,6 +1541,12 @@ class CameraSettingController(GUIController):
 
         self.update_camera_geometry(
             {
+                "x_offset_step": camera_config_dict.get(
+                    "x_offset_step", self.step_width
+                ),
+                "y_offset_step": camera_config_dict.get(
+                    "y_offset_step", self.step_height
+                ),
                 "x_pixels_min": self.min_width,
                 "y_pixels_min": self.min_height,
                 "x_pixels_step": self.step_width,

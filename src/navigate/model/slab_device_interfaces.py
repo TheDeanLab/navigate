@@ -177,9 +177,11 @@ def make_slab_adapters(
 ) -> tuple[SlabStageAdapter, SlabCameraAdapter]:
     """Resolve explicit adapter identifiers; never guess by available attributes."""
     from navigate.model.devices.camera.slab_hamamatsu import HamamatsuSlabAdapter
+    from navigate.model.devices.camera.slab_emergent import EmergentSlabAdapter
 
     _register_stage_adapters()
     register_slab_adapter("hamamatsu", HamamatsuSlabAdapter, category="camera")
+    register_slab_adapter("emergent", EmergentSlabAdapter, category="camera")
     data = profile.to_dict()
     try:
         stage_type = _STAGE_ADAPTERS[data["stage"]["adapter"]]

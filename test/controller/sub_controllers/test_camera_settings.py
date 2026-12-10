@@ -661,3 +661,71 @@ class TestCameraSettingController:
 
         camera_config["x_pixels"] = default_x_pixels
         camera_config["y_pixels"] = default_y_pixels
+
+
+@pytest.fixture
+def emergent_settings(dummy_controller):
+    c = CameraSettingController(
+        dummy_controller.view.settings.camera_settings_tab, dummy_controller
+    )
+    c.default_width, c.default_height = 5120, 4096
+    c.update_camera_geometry(
+        dict(
+            x_pixels_min=64,
+            y_pixels_min=32,
+            x_pixels_step=64,
+            y_pixels_step=32,
+            x_pixels_max=5120,
+            y_pixels_max=4096,
+            x_offset_step=64,
+            y_offset_step=4,
+        )
+    )
+    c.roi_widgets["Binning"].widget["values"] = ["1x1"]
+    c.roi_widgets["Binning"].set("1x1")
+    c.calculate_physical_dimensions = lambda: True
+    c.mode_widgets["Sensor"].set("Normal")
+    return c
+
+
+def test_emergent_centered_roi_uses_offset_constraints(emergent_settings):
+    c = emergent_settings
+    c.roi_widgets["is_centered"].set(True)
+    c.roi_widgets["Width"].set(640)
+    c.roi_widgets["Height"].set(480)
+    assert not c.update_experiment_values()
+    assert c.camera_setting_dict["y_pixels"] == 480
+    c.roi_widgets["Width"].set(1600)
+    assert c.update_experiment_values()
+    c.set_mode("stop")
+    assert str(c.roi_btns["1600"]["state"]) == "disabled"
+    assert str(c.roi_btns["512"]["state"]) == "normal"
+
+
+@pytest.mark.parametrize("centered", [True, False])
+def test_roi_trace_cannot_unlock_acquisition(emergent_settings, centered):
+    c = emergent_settings
+    c.set_mode("live")
+    c.roi_widgets["is_centered"].set(centered)
+    c.set_roi_widgets_state()
+    for name in (
+        "Width",
+        "Height",
+        "Top_X",
+        "Top_Y",
+        "Bottom_X",
+        "Bottom_Y",
+        "is_centered",
+    ):
+        assert str(c.roi_widgets[name].widget["state"]) == "disabled"
+    c.set_mode("stop")
+    assert str(c.roi_widgets["is_centered"].widget["state"]) == "normal"
+    assert (
+        str(c.roi_widgets["Width" if centered else "Top_X"].widget["state"]) == "normal"
+    )
+
+
+def test_unsupported_binning_rejected_before_geometry(emergent_settings):
+    c = emergent_settings
+    c.roi_widgets["Binning"].set("2x2")
+    assert "binning is unsupported" in c.update_experiment_values()

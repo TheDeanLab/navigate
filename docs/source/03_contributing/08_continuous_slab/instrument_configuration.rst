@@ -10,7 +10,9 @@ It does not open a second camera or stage connection. Physical acquisition has
 no implicit bench-profile fallback.
 
 The implementation supports the ASI motion adapter, Hamamatsu DCAM
-capture adapter and the existing NI encoder executors. The
+capture adapter, an :ref:`Emergent eSDK commissioning adapter <emergent_hz21000>`
+and the existing NI encoder executors. Emergent external capture still requires
+physical qualification. The
 :ref:`Zaber motion adapter <zaber_slab_motion>` supports motion-only commissioning;
 its encoder-to-frame event path remains blocked pending implementation and PXI
 qualification. Additional stage and

@@ -512,11 +512,18 @@ class Controller:
 
         def finish(result: dict) -> None:
             self._stage_servo_pending -= 1
+            if "homing" in result:
+                self._stage_home_active = result["homing"]["active"]
             callback(result)
 
         def worker() -> None:
             try:
-                if busy and request.get("operation") != "discover":
+                if busy and request.get("operation") not in {
+                    "discover",
+                    "home_status",
+                    "home_stop",
+                    "home_recover",
+                }:
                     raise RuntimeError(
                         "Stop acquisition before accessing servo settings"
                     )
@@ -1398,7 +1405,10 @@ class Controller:
             "acquire_and_save",
             "autofocus",
             "tony_wilson",
-        ) and getattr(self, "_stage_servo_pending", 0):
+        ) and (
+            getattr(self, "_stage_servo_pending", 0)
+            or getattr(self, "_stage_home_active", False)
+        ):
             if command in ("acquire", "acquire_and_save"):
                 self.acquire_bar_controller.stop_acquire()
             messagebox.showinfo(

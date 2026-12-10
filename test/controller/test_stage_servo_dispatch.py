@@ -14,6 +14,7 @@ from navigate.controller.controller import Controller
 def controller():
     c = Controller.__new__(Controller)
     c.model = Mock()
+    c.model.stage_servo_settings.return_value = {"error": None}
     c.acquire_bar_controller = SimpleNamespace(is_acquiring=False, stop_acquire=Mock())
     c.threads_pool = Mock()
     c._run_on_main_thread = Mock()
@@ -111,3 +112,34 @@ def test_active_acquisition_allows_metadata_only_discovery(controller):
     controller.threads_pool.createThread.call_args.args[1]()
     controller.model.stage_servo_settings.assert_called_once_with(request)
     assert controller._stage_servo_pending == 0
+
+
+def test_home_latch_persists_between_polls_and_through_errors(controller, monkeypatch):
+    controller._run_on_main_thread.side_effect = lambda fn, *a, **kw: fn(*a)
+    message = Mock()
+    monkeypatch.setattr("navigate.controller.controller.messagebox.showinfo", message)
+    for response, expected in [
+        ({"homing": {"active": True}}, True),
+        ({"error": "read timeout"}, True),
+        ({"homing": {"active": False}}, False),
+    ]:
+        controller.model.stage_servo_settings.return_value = response
+        controller.dispatch_stage_servo_settings({"operation": "home_status"}, Mock())
+        controller.threads_pool.createThread.call_args.args[1]()
+        assert controller._stage_servo_pending == 0
+        assert controller._stage_home_active is expected
+        if expected:
+            controller.execute("acquire")
+    assert message.call_count == 2
+
+
+@pytest.mark.parametrize("operation", ["home_status", "home_stop", "home_recover"])
+def test_home_cleanup_remains_accessible_with_stale_acquisition_flag(
+    controller, operation
+):
+    controller.acquire_bar_controller.is_acquiring = True
+    controller._run_on_main_thread.side_effect = lambda fn, *a, **kw: fn(*a)
+    request = {"operation": operation, "home_id": "known"}
+    controller.dispatch_stage_servo_settings(request, Mock())
+    controller.threads_pool.createThread.call_args.args[1]()
+    controller.model.stage_servo_settings.assert_called_once_with(request)

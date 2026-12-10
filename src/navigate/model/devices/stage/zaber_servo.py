@@ -1,8 +1,9 @@
 """Read-only motion guards and explicit Zaber servo preset transactions.
 
-No routine here writes acceleration, individual tuning parameters, or motion
-commands. Explicit preset actions copy parameter sets inside the controller,
-avoiding decimal conversion through a file or GUI.
+No preset routine here writes acceleration or individual tuning parameters.
+Explicit homing is delegated to a cancellable motion worker. Preset actions copy
+parameter sets inside the controller, avoiding decimal conversion through a
+file or GUI.
 """
 
 from __future__ import annotations
@@ -302,6 +303,7 @@ class ZaberServoProfiles:
         }
         return {
             "axes": statuses,
+            "hardware_home_supported": True,
             "revision": fingerprint(
                 [
                     self.token,
@@ -331,6 +333,11 @@ class ZaberServoProfiles:
         from zaber_motion.ascii import ServoTuner, ServoTuningParamset as P
 
         operation = request.get("operation", "read")
+        if operation in {"home", "home_status", "home_stop", "home_recover"}:
+            return self._hardware_home(request)
+        session = self.stage.controller.home_session
+        if operation == "read" and session is not None and session.active:
+            return {"homing": session.status()}
         if operation not in {
             "read",
             "export",
@@ -535,3 +542,37 @@ class ZaberServoProfiles:
                 raise RuntimeError(
                     self.stage.controller.servo_operation_error
                 ) from error
+
+    def _hardware_home(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Route nonblocking home commands using the existing controller owner."""
+        from navigate.model.devices.stage.zaber_home import ZaberHardwareHome
+
+        controller = self.stage.controller
+        with controller.lock:
+            self.stage._check_open()
+            operation = request["operation"]
+            if operation == "home":
+                controller.require_motion_owner(None)
+                session = ZaberHardwareHome(self, request)
+                controller.home_session = session
+                controller.servo_revision += 1
+                for manager in controller.servo_managers:
+                    manager.last_verification = None
+                try:
+                    session.launch()
+                except Exception:
+                    controller.home_session = None
+                    raise
+            else:
+                session = controller.home_session
+                if session is None or request.get("home_id") != session.id:
+                    raise RuntimeError(
+                        "Hardware homing session changed; refresh its status"
+                    )
+                if operation == "home_stop":
+                    session.cancel.set()
+                elif operation == "home_recover":
+                    if session.status()["state"] != "recovery_required":
+                        raise RuntimeError("No failed homing cleanup to recover")
+                    session.launch(recovery=True)
+            return {"homing": session.status()}

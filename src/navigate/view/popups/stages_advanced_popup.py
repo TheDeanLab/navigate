@@ -499,6 +499,9 @@ class AdvancedStageParametersPopup:
                 ("use_profile", "Use approved profile…"),
                 ("save_preset", "Save LIVE to startup…"),
                 ("restore", "Restore approved LIVE…"),
+                ("home", "Hardware home axis…"),
+                ("home_stop", "Stop hardware home"),
+                ("home_recover", "Recover homing cleanup"),
             )
         ):
             button = ttk.Button(actions, text=label, state="disabled")

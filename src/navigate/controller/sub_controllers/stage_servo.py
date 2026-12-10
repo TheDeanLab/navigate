@@ -76,6 +76,12 @@ class StageServoController:
         self.snapshot: dict[str, Any] | None = None
         #: str or None: Selection token used to discard stale replies.
         self.request_id: str | None = None
+        #: dict or None: Active hardware home, retained until verified cleanup.
+        self.homing: dict[str, Any] | None = None
+        #: str: Last completed homing outcome, retained through refresh.
+        self.home_notice = ""
+        #: str or None: Single Tk timer for the next nonblocking progress request.
+        self.home_poll_after = None
 
     @property
     def view(self) -> Any:
@@ -97,20 +103,43 @@ class StageServoController:
 
     def _controls(self, busy: bool) -> None:
         self.busy = busy
-        self.view.microscope.widget.configure(state="disabled" if busy else "readonly")
-        self.view.servo_axis.configure(state="disabled" if busy else "readonly")
-        self.view.servo_preset.configure(state="disabled" if busy else "readonly")
+        active = bool(self.homing and self.homing.get("active"))
+        locked = busy or active
+        self.view.microscope.widget.configure(
+            state="disabled" if locked else "readonly"
+        )
+        self.view.servo_axis.configure(state="disabled" if locked else "readonly")
+        self.view.servo_preset.configure(state="disabled" if locked else "readonly")
         axis = self.view.servo_axis.get()
         supported = bool(
             self.snapshot
             and self.snapshot.get("axes", {}).get(axis, {}).get("supported")
         )
         for operation, button in self.view.servo_buttons.items():
-            enabled = not busy and (operation == "read" or supported)
+            enabled = not busy and (operation == "read" or (supported and not active))
             if operation in ("approve", "use_profile") and self.snapshot:
                 enabled = enabled and all(
                     record.get("supported")
                     for record in self.snapshot.get("axes", {}).values()
+                )
+            if operation == "home":
+                enabled = (
+                    enabled
+                    and bool(self.snapshot.get("hardware_home_supported"))
+                    and axis != "theta"
+                    and all(
+                        record.get("status") == "Verified"
+                        for record in self.snapshot["axes"].values()
+                    )
+                )
+            elif operation in ("home_stop", "home_recover"):
+                recovery = bool(
+                    self.homing and self.homing.get("state") == "recovery_required"
+                )
+                enabled = (
+                    not busy
+                    and active
+                    and (recovery if operation == "home_recover" else not recovery)
                 )
             button.configure(state="normal" if enabled else "disabled")
 
@@ -118,6 +147,9 @@ class StageServoController:
         """Capture widget values before dispatching an asynchronous model call."""
         if self.busy:
             return
+        if self.home_poll_after is not None:
+            self.view.popup.after_cancel(self.home_poll_after)
+            self.home_poll_after = None
         self.request_id = uuid4().hex
         request = {
             "microscope": self.owner.current_microscope,
@@ -126,6 +158,7 @@ class StageServoController:
             "request_id": self.request_id,
             "operation": operation,
             "revision": self.snapshot.get("revision") if self.snapshot else None,
+            "home_id": self.homing.get("id") if self.homing else None,
             **fields,
         }
         self._controls(True)
@@ -153,6 +186,33 @@ class StageServoController:
         if result.get("error"):
             self.view.servo_status.set(result["error"])
             return
+        if "homing" in result:
+            self.homing = result["homing"]
+            self.snapshot = None
+            self._controls(False)
+            state = self.homing["state"]
+            self.view.servo_status.set(
+                f"Hardware home {self.homing['axis'].upper()}: {state} | "
+                f"{self.homing.get('elapsed_s', 0):.1f} s | "
+                f"Position: {self.homing.get('position_um')} µm"
+                + (f" | {self.homing['error']}" if self.homing.get("error") else "")
+            )
+            if self.homing["active"]:
+                if state != "recovery_required":
+                    self.home_poll_after = self.view.popup.after(
+                        500, lambda: self.request("home_status")
+                    )
+            else:
+                self.home_notice = f"Last hardware home: {state}"
+                if self.homing.get("error"):
+                    self.home_notice += f" ({self.homing['error']})"
+                if self.homing.get("position_error"):
+                    self.home_notice += (
+                        f" | Position refresh failed: {self.homing['position_error']}"
+                    )
+                self.homing = None
+                self.request("read")
+            return
         available = result.get("available_axes", [])
         if not available:
             self.view.servo_frame.grid_remove()
@@ -179,6 +239,7 @@ class StageServoController:
                 if result.get("operation_error")
                 else ""
             )
+            + (f" | {self.home_notice}" if self.home_notice else "")
         )
         self.view.servo_details.configure(state="normal")
         self.view.servo_details.delete("1.0", "end")
@@ -216,6 +277,9 @@ class StageServoController:
         if operation == "read":
             self.request("read")
             return
+        if operation in ("home_stop", "home_recover"):
+            self.request(operation)
+            return
         if not self.snapshot:
             return
         fields = {}
@@ -233,7 +297,16 @@ class StageServoController:
                 return
             fields["path"] = path
         else:
-            if operation == "approve":
+            if operation == "home":
+                axis = self.view.servo_axis.get().upper()
+                if not messagebox.askyesno(
+                    "Hardware reference selected axis",
+                    f"Home {axis} using the controller's reference procedure? Confirm the travel envelope is clear. "
+                    "The approved tuning will be verified first. Speed is temporarily capped at 1 mm/s, then restored. "
+                    "Acceleration and tuning are unchanged. This is different from moving to the software Home position.",
+                ):
+                    return
+            elif operation == "approve":
                 description = simpledialog.askstring(
                     "Commission servo profile",
                     "Describe the validated load and mounting (for example, bottom Y carrying X):",
@@ -263,6 +336,10 @@ class StageServoController:
             if not path:
                 return
             fields[
-                "backup_path" if operation in ("save_preset", "restore") else "path"
+                (
+                    "backup_path"
+                    if operation in ("save_preset", "restore", "home")
+                    else "path"
+                )
             ] = path
         self.request(operation, **fields)

@@ -265,10 +265,12 @@ class AdvancedStageParametersController:
 
     def close_popup(self) -> None:
         """Close the popup window."""
-        if getattr(self, "servo_controller", None) and self.servo_controller.busy:
+        if getattr(self, "servo_controller", None) and (
+            self.servo_controller.busy or self.servo_controller.homing
+        ):
             messagebox.showinfo(
                 "Stage servo settings",
-                "Wait for the current request to finish before closing.",
+                "Wait for the current request or stop/recover hardware homing before closing.",
             )
             return
         self.save_stage_parameters()

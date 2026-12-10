@@ -68,6 +68,8 @@ class ZaberController:
         self.servo_operation_axis: tuple[int, int] | None = None
         #: int: Invalidates reviewed settings across all wrappers after mutations.
         self.servo_revision = 0
+        #: ZaberHardwareHome or None: Shared homing progress and retained cleanup.
+        self.home_session = None
         self.units = Units
         self.axis_type = AxisType
         self._closed = False
@@ -117,10 +119,14 @@ class ZaberController:
                 self._closed = True
 
     def require_motion_owner(self, owner: object | None) -> None:
-        """Reject foreign writes/close while a slab retains the shared connection.
+        """Reject foreign writes/close while homing or a slab owns the connection.
 
         The caller must hold ``lock`` through the associated transaction.
         """
+        if self.home_session is not None and self.home_session.active:
+            raise RuntimeError(
+                "Zaber hardware homing owns the controller; stop or recover it first"
+            )
         if self.slab_owner is not None and self.slab_owner is not owner:
             raise RuntimeError(
                 "Zaber slab session owns the controller; finish recovery first."
@@ -129,6 +135,10 @@ class ZaberController:
     def verify_servo_profiles(self) -> None:
         """Verify every active owner's commissioned profile under the port lock."""
         with self.lock:
+            if self.home_session is not None and self.home_session.active:
+                raise RuntimeError(
+                    "Finish Zaber hardware homing before acquisition or motion"
+                )
             if self.servo_operation_error:
                 raise RuntimeError(self.servo_operation_error)
             for manager in self.servo_managers:
@@ -141,7 +151,8 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback, StageServoSetti
 
     Positions use micrometres for linear axes and degrees for ``theta``. Startup
     never homes, activates, unparks, or retunes a peripheral. The controller must
-    already be configured and referenced using Zaber Launcher.
+    already be configured. Referencing is explicit in Zaber Launcher or the
+    optional advanced-stage hardware homing controls.
     """
 
     use_shared_connection = True
@@ -348,6 +359,18 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback, StageServoSetti
         result = self._servo_profiles.execute(request)
         return {**result, "hardware_index": self._servo_device_id}
 
+    def finish_hardware_home(self) -> None:
+        """Cancel and join homing before application shutdown; retain failed cleanup."""
+        session = self.controller.home_session
+        if session is not None and session.active:
+            session.cancel.set()
+            if session.worker is not None:
+                session.worker.join(timeout=15.0)
+            if session.active:
+                raise RuntimeError(
+                    "Zaber homing cleanup is unresolved; recover before shutdown"
+                )
+
     def verify_servo_profile(self) -> None:
         """Verify all shared owners; absent profiles preserve legacy behavior."""
         self.controller.verify_servo_profiles()
@@ -494,7 +517,8 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback, StageServoSetti
                 for axis in targets:
                     if not self._axes[axis].is_homed():
                         raise RuntimeError(
-                            f"Zaber {axis} is not referenced; home it in Zaber Launcher."
+                            f"Zaber {axis} is not referenced; use Hardware home axis in "
+                            "Advanced Stage Parameters or home it in Zaber Launcher."
                         )
                 for axis, target in targets.items():
                     versions[axis] = self._invalidate_move(axis)
@@ -549,6 +573,12 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback, StageServoSetti
         error = None
         with self.controller.lock:
             self._check_open()
+            if (
+                self.controller.home_session is not None
+                and self.controller.home_session.active
+            ):
+                self.controller.home_session.cancel.set()
+                return
             self.controller.require_motion_owner(None)
             for axis, handle in self._axes.items():
                 self._invalidate_move(axis)

@@ -930,12 +930,46 @@ hardware write when closing the popup. The ordinary :guilabel:`Save` button save
 software configuration only. A new load or firmware requires renewed validation
 and an explicitly approved profile.
 
-.. note::
+Hardware referencing from Advanced Stage Parameters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-   The stage tab's :guilabel:`Home` button moves to the configured home coordinates.
-   It does not execute Zaber hardware referencing. Reference an unhomed axis in
-   Zaber Launcher after checking the loaded servo profile and the clear travel
-   envelope. Hardware homing is not added by these preset controls.
+The stage tab's :guilabel:`Home` button moves to the configured home coordinates.
+To reference an unhomed linear Zaber axis using its controller's homing procedure:
+
+1. Stop acquisition and all stage motion. Open the advanced stage parameters
+   popup and select the microscope and axis to reference.
+2. Refresh the servo settings. Select an approved profile or explicitly approve
+   the validated LIVE/startup tuning for the mounted load, as described above.
+   Every axis in that hardware entry must show :guilabel:`Verified`.
+3. Choose :guilabel:`Hardware home axis…`, confirm that the full physical travel
+   envelope is clear, and choose a new JSON backup filename.
+4. Watch the status and position readback. Only the selected axis is commanded
+   to home. Speed is temporarily limited to the lower of its current maximum
+   speed and 1 mm/s. Acceleration, servo tuning and startup presets are unchanged.
+5. Wait for completion. **navigate** restores the original maximum speed and
+   checks the controller settings, LIVE tuning, startup tuning and acceleration
+   against the pre-home backup before allowing other motion or acquisition.
+
+Homing runs in the background. Use :guilabel:`Stop hardware home` or the ordinary
+stage Stop control to cancel it. Cancellation does not imply that the axis is
+referenced. Other stage moves, preset writes and acquisitions remain blocked
+until cleanup finishes; keep the popup open to monitor progress. An already
+referenced axis is rejected without issuing another home.
+
+If a stop, readback or speed restoration fails, ownership remains reserved.
+Inspect the error and hardware connection, then choose
+:guilabel:`Recover homing cleanup`. This retries stop and settings verification;
+it never restarts homing, clears warnings or reapplies tuning. A settings mismatch
+must be investigated against the backup before recovery can succeed. Shutdown
+also requests cancellation and requires confirmed cleanup before releasing devices.
+
+Hardware referencing uses the controller's physical limits, because coordinates
+before referencing may not represent the actual location. The worker monitors
+warnings, finite positions, other outputs and following error (aborts at 300 µm),
+with a deadline derived from travel and the capped speed. These checks do not
+establish collision clearance or certify homing accuracy for a particular load.
+
+.. note::
 
    An out-of-range target and an unreferenced axis are separate refusals. For a
    300 mm stage, 300500 micrometres is outside the configured travel range even

@@ -18,6 +18,9 @@ class StageServoSettings(ABC):
     def verify_servo_profile(self) -> None:
         """Reject unverified commissioned settings before motion or acquisition."""
 
+    def finish_hardware_home(self) -> None:
+        """Finish optional homing cleanup before shutdown; default devices have none."""
+
     @abstractmethod
     def servo_settings(self, request: dict[str, Any]) -> dict[str, Any]:
         """Read settings or perform one reviewed, revision-bound operation.
@@ -27,6 +30,9 @@ class StageServoSettings(ABC):
         request : dict
             Operation (read, export, approve, use_profile, save_preset or restore),
             axis, preset, expected revision and operation-specific file paths.
+            Optional homing providers also accept home, home_status, home_stop,
+            and home_recover with a session token. Homing must return promptly
+            and retain ownership until stop and settings restoration are verified.
 
         Returns
         -------

@@ -3,6 +3,7 @@
 from typing import Any
 
 from navigate.model.devices.stage.servo import StageServoSettings
+from navigate.tools.common_dict_tools import update_stage_dict
 
 
 def stage_servo_settings(model: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -37,6 +38,29 @@ def stage_servo_settings(model: Any, request: dict[str, Any]) -> dict[str, Any]:
         # Capability discovery is local metadata, so an active acquisition must
         # not hide the popup's controls and prevent a later explicit refresh.
         if request.get("operation", "read") == "discover":
+            return result
+        if request.get("operation") in {"home_status", "home_stop", "home_recover"}:
+            axis = request.get("axis")
+            if axis not in result["available_axes"]:
+                raise ValueError("Selected stage does not provide homing controls")
+            result.update(stages[axis].servo_settings(request))
+            homing = result.get("homing", {})
+            if homing and not homing["active"] and not model.is_acquiring:
+                # Homing changes the reference coordinates even when optional
+                # idle polling is disabled. Refresh the active stage display
+                # through the normal model-to-Tk event path, without moving it.
+                try:
+                    positions = model.get_stage_position(require_fresh=True)
+                    update_stage_dict(model, positions)
+                    model.event_queue.put(("update_stage", positions))
+                except Exception as error:
+                    homing["position_error"] = str(error)
+                    model.event_queue.put(
+                        (
+                            "warning",
+                            f"Hardware homing cleanup finished, but position refresh failed: {error}",
+                        )
+                    )
             return result
         model._require_slab_idle()
         scopes = (

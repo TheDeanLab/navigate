@@ -72,6 +72,7 @@ class SlabCommandBridge:
                         "_camera_settings_pending",
                         "_laser_settings_pending",
                         "_stage_servo_pending",
+                        "_stage_home_active",
                     )
                 ):
                     raise RuntimeError(

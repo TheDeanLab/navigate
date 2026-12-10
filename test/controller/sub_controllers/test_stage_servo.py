@@ -29,6 +29,7 @@ def popup():
         microscope=SimpleNamespace(widget=Mock()),
         servo_status=Value(),
         servo_frame=Mock(),
+        popup=Mock(),
         servo_details=Mock(),
         servo_buttons={
             name: Mock()
@@ -39,6 +40,9 @@ def popup():
                 "use_profile",
                 "save_preset",
                 "restore",
+                "home",
+                "home_stop",
+                "home_recover",
             )
         },
     )
@@ -171,6 +175,9 @@ def test_long_travel_fields_and_explicit_servo_controls(tk_root):
             "use_profile",
             "save_preset",
             "restore",
+            "home",
+            "home_stop",
+            "home_recover",
         }
         assert not view.servo_frame.winfo_ismapped()
         old_frame = view.servo_frame
@@ -194,3 +201,92 @@ def test_mixed_unsupported_entry_disables_profile_binding(popup):
         popup.view.servo_buttons["save_preset"].configure.call_args.kwargs["state"]
         == "normal"
     )
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_home_enabled_only_for_verified_linear_axes(popup, verified):
+    popup.snapshot["hardware_home_supported"] = True
+    popup.snapshot["axes"]["y"]["status"] = "Verified" if verified else "Mismatch"
+    popup._controls(False)
+    assert popup.view.servo_buttons["home"].configure.call_args.kwargs["state"] == (
+        "normal" if verified else "disabled"
+    )
+
+
+@pytest.mark.parametrize(
+    "confirmed,backup", [(False, "home.json"), (True, ""), (True, "home.json")]
+)
+def test_home_requires_confirmation_and_new_backup(
+    popup, monkeypatch, confirmed, backup
+):
+    monkeypatch.setattr(
+        "navigate.controller.sub_controllers.stage_servo.messagebox.askyesno",
+        lambda *a, **k: confirmed,
+    )
+    monkeypatch.setattr(
+        "navigate.controller.sub_controllers.stage_servo.filedialog.asksaveasfilename",
+        lambda **k: backup,
+    )
+    popup.action("home")
+    if confirmed and backup:
+        request = popup.owner.parent_controller.execute.call_args.args[1]
+        assert request["axis"] == "y" and request["backup_path"] == backup
+        assert request["operation"] == "home" and request["revision"] == "fresh"
+    else:
+        popup.owner.parent_controller.execute.assert_not_called()
+
+
+def test_home_progress_polls_without_unlocking_selection_and_stop_cancels_timer(popup):
+    popup.request("home")
+    popup.receive(
+        {
+            "request_id": popup.request_id,
+            "microscope": "scope",
+            "homing": {
+                "id": "session",
+                "axis": "y",
+                "active": True,
+                "state": "homing",
+            },
+        }
+    )
+    assert not popup.busy and popup.homing
+    assert popup.view.servo_axis.configure.call_args.kwargs["state"] == "disabled"
+    assert (
+        popup.view.servo_buttons["home_stop"].configure.call_args.kwargs["state"]
+        == "normal"
+    )
+    popup.view.popup.after.assert_called_once()
+    popup.action("home_stop")
+    popup.view.popup.after_cancel.assert_called_once()
+    request = popup.owner.parent_controller.execute.call_args.args[1]
+    assert request["operation"] == "home_stop" and request["home_id"] == "session"
+
+
+def test_failed_cleanup_requires_explicit_recovery_instead_of_polling(popup):
+    popup.request("home")
+    popup.receive(
+        {
+            "request_id": popup.request_id,
+            "microscope": "scope",
+            "homing": {
+                "id": "session",
+                "axis": "y",
+                "active": True,
+                "state": "recovery_required",
+                "error": "stop timeout",
+            },
+        }
+    )
+    popup.view.popup.after.assert_not_called()
+    assert (
+        popup.view.servo_buttons["home_recover"].configure.call_args.kwargs["state"]
+        == "normal"
+    )
+    assert (
+        popup.view.servo_buttons["approve"].configure.call_args.kwargs["state"]
+        == "disabled"
+    )
+    popup.action("home_recover")
+    request = popup.owner.parent_controller.execute.call_args.args[1]
+    assert request["operation"] == "home_recover" and request["home_id"] == "session"

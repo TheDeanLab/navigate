@@ -179,6 +179,16 @@ class NIEncoderExecutor:
         self._identities: dict[str, NIEncoderDevice] = {}
         self._counter_channels: dict[str, Any] = {}
         self._expected_devices: dict[str, tuple[str, int]] | None = None
+        self._quadrature = None
+        if getattr(program, "quadrature_source", None) is not None:
+            from navigate.model.devices.daq.ni_quadrature import NIQuadratureSource
+
+            self._quadrature = NIQuadratureSource(self)
+
+    def quadrature_evidence(self) -> dict[str, Any] | None:
+        """Return hardware-latched source positions, including after cleanup."""
+        with self._lock:
+            return self._quadrature.evidence() if self._quadrature else None
 
     @property
     def state(self) -> str:
@@ -237,6 +247,11 @@ class NIEncoderExecutor:
         return (
             self._trigger_terminal(),
             *[item.terminal for item in self.program.counters],
+            *(
+                (self._quadrature.spec.a_terminal, self._quadrature.spec.b_terminal)
+                if self._quadrature
+                else ()
+            ),
         )
 
     def _expected_count(self, role: str) -> int:
@@ -295,6 +310,8 @@ class NIEncoderExecutor:
             self.driver = importlib.import_module("nidaqmx")
         self._system = self.driver.system.System.local()
         self._device = self._system.devices[self.program.device]
+        if self._quadrature is not None:
+            self._quadrature.discover()
         self._record_device(self.program.device, self._device)
         if self._device.product_type not in ("PXIe-6363", "PXIe-6738"):
             raise NIEncoderError(
@@ -497,10 +514,14 @@ class NIEncoderExecutor:
                 ):
                     raise NIEncoderError("DO waveform preload was incomplete")
                 self._configure_counter_tasks()
+                if self._quadrature is not None:
+                    self._quadrature.prepare()
                 for role, task in self._tasks.items():
                     if role != "inhibit":
                         task.control(constants.TaskMode.TASK_COMMIT)
                 self._verify_readbacks()
+                if self._quadrature is not None:
+                    self._quadrature.verify()
                 self._state = "prepared"
             except Exception as error:
                 self._error("prepare", error)
@@ -601,6 +622,7 @@ class NIEncoderExecutor:
                     *self._input_task_roles(),
                     "do",
                     "ao",
+                    *(self._quadrature.roles if self._quadrature else ()),
                 ):
                     self._started.add(role)
                     self._tasks[role].start()
@@ -662,6 +684,12 @@ class NIEncoderExecutor:
             if not self._armed or self._released:
                 return self._snapshot()
             failed = False
+            if self._quadrature is not None:
+                try:
+                    self._quadrature.poll()
+                except Exception as error:
+                    self._error("poll quadrature source", error)
+                    failed = True
             for counter in self.program.counters:
                 task = self._tasks.get(counter.role)
                 if task is None:
@@ -798,6 +826,18 @@ class NIEncoderExecutor:
                 except Exception as error:
                     self._error("cleanup inhibit", error)
                 self.poll()
+            if self._quadrature is not None:
+                # Suppress new edges first, then drain the final position latch
+                # before clearing its receiver. A frame can arrive during the
+                # interval between the last poll and the source stop.
+                self._close_task("quad_divider")
+                self._close_task("quad_pulses")
+                self.poll()
+                try:
+                    self._quadrature.drain(self._counts.get("position"))
+                except Exception as error:
+                    self._error("drain quadrature source", error)
+                self._close_task("quad_position")
             for role in ("ao", "do", *self._input_task_roles()):
                 self._close_task(role)
             self._armed = False
@@ -838,6 +878,11 @@ class NIEncoderExecutor:
                 pass
             status = self.poll()
             self._validate_completion()
+            if self._quadrature is not None:
+                try:
+                    self._quadrature.finish()
+                except Exception as error:
+                    self._error("finish quadrature source", error)
             if not self._armed or not status.do_done:
                 self._error("finish", "Finite digital output has not completed")
             expected_samples = (

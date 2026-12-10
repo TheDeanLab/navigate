@@ -185,6 +185,11 @@ class PhysicalEncoderBackend:
             raise ValueError("The shared DAQ does not implement this capture mode")
         if self.native_raster and not self.motion_adapter.supports_native_raster:
             raise ValueError("Stage adapter does not support native row timing")
+        if self.program(2).quadrature_source is not None and (
+            self.native_raster
+            or not self.motion_adapter.supports_quadrature_frame_source
+        ):
+            raise ValueError("Stage adapter does not support this NI quadrature source")
         if not self.motion_adapter.supports_encoder_frame_events:
             raise ValueError(
                 "Stage adapter supports motion-only commissioning; finite encoder "
@@ -325,9 +330,11 @@ class PhysicalEncoderSession:
         return self.spec.sweep.frame_count
 
     def _create_ni(self) -> Any:
-        return self.backend.daq.create_encoder_sweep(
-            self.backend.program(self.frame_count)
-        )
+        program = self.backend.program(self.frame_count)
+        if program.quadrature_source is not None:
+            program = self.motion.bind_frame_source(program)
+            self.evidence["ni_program"] = program.to_dict()
+        return self.backend.daq.create_encoder_sweep(program)
 
     def set_cancel_check(self, check: Callable[[], None]) -> None:
         self._check_cancel = check
@@ -434,6 +441,7 @@ class PhysicalEncoderSession:
                     self.motion.wait_until_stopped()
                     self.evidence["before_ni_finish"] = asdict(self.ni.poll())
                     self._status = status = self.ni.finish()
+                    self._record_source_evidence()
                     self.evidence["after_ni_finish"] = asdict(status)
                     self._ni_closed = status.state == "finished"
                     if status.errors or status.state != "finished":
@@ -519,10 +527,19 @@ class PhysicalEncoderSession:
         elif not self._ni_closed:
             # The request line is UNCONNECTED in this profile. Closing tasks
             # and writing verified safe values is necessary to suppress TTL.
-            if not self.ni.close():
+            try:
+                closed = self.ni.close()
+            finally:
+                self._record_source_evidence()
+            if not closed:
                 raise RuntimeError("NI scope outputs could not be made safe")
             self._status = self.ni.poll()
             self._ni_closed = True
+
+    def _record_source_evidence(self) -> None:
+        """Copy the finite position record once at stop, not on every poll."""
+        if self.ni is not None and self.ni.program.quadrature_source is not None:
+            self.evidence["quadrature_frame_source"] = self.ni.quadrature_evidence()
 
     def _require_camera_stop_acknowledged(self) -> None:
         operation = self._camera_stop_operation

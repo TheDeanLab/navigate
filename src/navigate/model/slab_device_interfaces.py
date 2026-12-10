@@ -11,12 +11,35 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import Any, Callable, Mapping
 from navigate.config.slab_instrument import SlabInstrument
+from navigate.model.devices.daq.encoder_program import EncoderProgram
 from navigate.model.sweep_contract import SweepSpec
 from navigate.tools.slab_geometry import SlabPlan
 
 
 class SlabMotionSession(ABC):
     """One retained motion owner; failed cleanup must remain recoverable."""
+
+    def bind_frame_source(self, program: EncoderProgram) -> EncoderProgram:
+        """Bind an optional NI position source after finite positioning.
+
+        Vendor adapters opt in explicitly; existing stage-generated event
+        sources retain their original program and lifecycle.
+
+        Parameters
+        ----------
+        program : EncoderProgram
+            Validated output program with an optional unbound position source.
+
+        Returns
+        -------
+        EncoderProgram
+            Immutable program with the source anchored to the prepared row.
+        """
+        if getattr(program, "quadrature_source", None) is not None:
+            raise ValueError(
+                "This motion adapter cannot bind a quadrature frame source"
+            )
+        return program
 
     @abstractmethod
     def set_cancel_check(self, check: Callable[[], None]) -> None:
@@ -65,6 +88,8 @@ class SlabStageAdapter(ABC):
     supports_native_raster = False
     #: bool: Opt in only when finite, divided position events reach the DAQ.
     supports_encoder_frame_events = False
+    #: bool: May bind a separate NI quadrature source after positioning.
+    supports_quadrature_frame_source = False
     #: bool: A fixed geometric height need not correspond to a physical motor.
     supports_fixed_height = False
 

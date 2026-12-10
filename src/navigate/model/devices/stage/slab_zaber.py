@@ -1,6 +1,6 @@
 # Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
 # All rights reserved. See LICENSE.md for license terms.
-"""Finite Zaber slab motion, independent of the unqualified encoder/DAQ route.
+"""Finite Zaber slab motion with opt-in NI quadrature frame events.
 
 Only finite ``move abs position velocity`` and ``stop`` commands are written.
 Acceleration, servo tuning, global speeds and encoder outputs are never set.
@@ -9,7 +9,7 @@ An IDLE response alone is not evidence that this stacked linear motor has settle
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.devices.stage.zaber import ZaberStage
+from navigate.model.devices.daq.encoder_program import EncoderProgram
 from navigate.model.slab_device_interfaces import SlabMotionSession, SlabStageAdapter
 from navigate.model.sweep_contract import SweepSpec
 from navigate.tools.slab_geometry import SlabPlan, SweepPlan
@@ -97,7 +98,7 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
             "following_error_limit_um",
             "speed_tolerance_ppm",
         }
-        if set(self.settings) != policies | {
+        if set(self.settings) - {"frame_trigger"} != policies | {
             "controller_serial_number",
             "peripheral_serial_numbers",
         }:
@@ -126,6 +127,41 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
             ):
                 raise ValueError("Zaber serial numbers must be positive integers")
         self.motion = self.config["motion"]
+        self.frame_trigger = self.settings.get("frame_trigger")
+        self.frame_source = profile.program(2).quadrature_source
+        if (self.frame_trigger is None) != (self.frame_source is None):
+            raise ValueError(
+                "Zaber frame_trigger and NI quadrature_source must be configured together"
+            )
+        if self.frame_trigger is not None:
+            if config["encoder_output"] != "T8":
+                raise ValueError(
+                    "Zaber quadrature frame triggering requires an explicit T8 output"
+                )
+            if not isinstance(self.frame_trigger, dict) or set(self.frame_trigger) != {
+                "encoder_port",
+                "interpolation",
+                "output_width_ns",
+            }:
+                raise ValueError(
+                    "Zaber frame_trigger requires encoder_port, interpolation and output_width_ns"
+                )
+            if self.frame_trigger["encoder_port"] != 2:
+                raise ValueError(
+                    "Only the T8 port-2 analog encoder output is supported"
+                )
+            for name in ("interpolation", "output_width_ns"):
+                if (
+                    type(self.frame_trigger[name]) is not int
+                    or self.frame_trigger[name] <= 0
+                ):
+                    raise ValueError(f"Invalid Zaber frame_trigger {name}")
+            if self.frame_source.first_distance_um is not None:
+                raise ValueError(
+                    "Profiles must leave the frame-source position anchor unbound"
+                )
+            self.supports_encoder_frame_events = True
+            self.supports_quadrature_frame_source = True
         self.device = self.controller.devices[stage.device_number]
         self.plan: SlabPlan | None = None
         self.limits: dict[str, tuple[float, float]] = {}
@@ -133,6 +169,54 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
         self.parameters: dict[str, dict[str, float]] = {}
         self.programs: list[tuple[_Move, _Move]] = []
         self.snapshot: dict[str, Any] | None = None
+
+    def _verify_frame_output(self) -> None:
+        """Read the T8 scale/timing; never enable or reconfigure it implicitly."""
+        if self.frame_trigger is None:
+            return
+        if self.stage._servo_profiles.last_verification is None:
+            raise ValueError(
+                "Zaber frame triggering requires an approved servo profile"
+            )
+        handle = self.stage._axes[self.axes["fast"]]
+        s, config, source = handle.settings, self.frame_trigger, self.frame_source
+        expected = {
+            "encoder.port.default": 2,
+            "encoder.2.mode": 3,
+            "encoder.2.out.enable": 1,
+            "encoder.2.out.interpolation": config["interpolation"],
+            "encoder.2.out.width": config["output_width_ns"],
+        }
+        for key, value in expected.items():
+            if s.get(key) != value:
+                raise ValueError(
+                    f"Zaber frame output requires {key}={value}; configure and qualify it before acquisition"
+                )
+        pitch = s.convert_from_native_units(
+            "encoder.2.pos",
+            s.get("encoder.2.interpolation"),
+            self.controller.units.LENGTH_MICROMETRES,
+        )
+        cycle = 4 * pitch / config["interpolation"]
+        if not math.isclose(cycle, source.cycle_um, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError("NI quadrature scale disagrees with the T8 readback")
+        if not math.isclose(
+            self.config["stage"]["encoder_counts_per_mm"], 4000 / cycle, rel_tol=1e-9
+        ):
+            raise ValueError(
+                "Stage encoder_counts_per_mm must describe X4 output counts"
+            )
+        if not 0 < source.input_filter_ns < config["output_width_ns"]:
+            raise ValueError(
+                "NI quadrature filter must be shorter than the T8 minimum edge interval"
+            )
+        if (
+            self.motion["return_speed_um_s"] * config["output_width_ns"] / 1e9
+            >= cycle / 4
+        ):
+            raise ValueError(
+                "Zaber approach/return speed exceeds the enabled T8 output throughput"
+            )
 
     def _identity(self, *, require_homed: bool = True) -> None:
         """Verify the frozen motor binding and supported command dialect."""
@@ -302,6 +386,7 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
             self.stage.verify_servo_profile()
             self._identity()
             self._manual_inputs_disabled()
+            self._verify_frame_output()
             units = self.controller.units
             for axis, handle in self.stage._axes.items():
                 params = {
@@ -359,6 +444,34 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
                         "Zaber requires bounded sweeps without physical focus commands"
                     )
                 _positive(sweep.speed_um_s, "sweep speed")
+                if self.frame_source is not None:
+                    if not math.isclose(
+                        abs(sweep.signed_step_um),
+                        self.frame_source.spacing_um,
+                        rel_tol=1e-9,
+                    ):
+                        raise ValueError(
+                            "Zaber image spacing disagrees with the NI divider"
+                        )
+                    if sweep.speed_um_s / abs(sweep.signed_step_um) > 10.0 + 1e-6:
+                        raise ValueError(
+                            "Initial Zaber frame-trigger commissioning is limited to 10 Hz"
+                        )
+                    if not math.isclose(
+                        plan.calibration.encoder_step_um or 0,
+                        self.frame_source.cycle_um / 4,
+                        rel_tol=1e-9,
+                    ):
+                        raise ValueError(
+                            "Calibration must use the measured T8 X4 count size"
+                        )
+                    if (
+                        sweep.speed_um_s * self.frame_trigger["output_width_ns"] / 1e9
+                        >= self.frame_source.cycle_um / 4
+                    ):
+                        raise ValueError(
+                            "Sweep speed exceeds the T8 encoder output throughput"
+                        )
                 if not math.isfinite(sweep.signed_step_um) or sweep.signed_step_um == 0:
                     raise ValueError("Zaber requires finite nonzero image spacing")
                 expected_end = sweep.frame_position(sweep.frame_count - 1)
@@ -483,9 +596,13 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
                 else None
             ),
             "servo_profile_verification": self.stage._servo_profiles.last_verification,
-            "encoder_frame_events_supported": False,
+            "encoder_frame_events_supported": self.supports_encoder_frame_events,
             "encoder_output_qualified": False,
-            "position_quality": "motion_only_command_and_encoder_readback",
+            "position_quality": (
+                "NI_latched_quadrature"
+                if self.frame_source
+                else "motion_only_command_and_encoder_readback"
+            ),
             "end_position_policy": "Fast returns only after successful durable close; other motors stay at the last row",
             "settings_policy": "No acceleration, tuning, speed, manual-input or encoder-output settings are written",
         }
@@ -510,6 +627,7 @@ class ZaberSlabMotion(SlabMotionSession):
         self._stable_since: float | None = None
         self._anchor: dict[str, float] = {}
         self._deadline = 0.0
+        self.frame_anchor_um: float | None = None
         self.evidence.setdefault("motion_commands", [])
         self.evidence.setdefault("transitions", [])
 
@@ -528,10 +646,21 @@ class ZaberSlabMotion(SlabMotionSession):
     def _settled(self, readings: dict[str, dict[str, Any]], *, targets: bool) -> bool:
         """Require actual encoder stability and endpoint agreement over time."""
         settings = self.adapter.settings
+        position_tolerance = settings["position_tolerance_um"]
+        stationary_tolerance = settings["stationary_tolerance_um"]
+        if self.adapter.frame_source is not None and not self.started:
+            # Leave room for both endpoint observations and the initial A/B
+            # phase. A motion-only endpoint tolerance can accept the long tail
+            # of a loaded stage's approach transient far too early to anchor
+            # a submicrometre image grid.
+            source = self.adapter.frame_source
+            anchor_margin = (source.anchor_tolerance_um - source.cycle_um) / 2
+            position_tolerance = min(position_tolerance, anchor_margin)
+            stationary_tolerance = min(stationary_tolerance, anchor_margin)
         if any(r["busy"] for r in readings.values()) or (
             targets
             and any(
-                abs(r[key] - self.targets[axis]) > settings["position_tolerance_um"]
+                abs(r[key] - self.targets[axis]) > position_tolerance
                 for axis, r in readings.items()
                 for key in ("command_um", "encoder_um")
             )
@@ -540,8 +669,7 @@ class ZaberSlabMotion(SlabMotionSession):
             return False
         now = time.monotonic()
         if self._stable_since is None or any(
-            abs(r["encoder_um"] - self._anchor[axis])
-            > settings["stationary_tolerance_um"]
+            abs(r["encoder_um"] - self._anchor[axis]) > stationary_tolerance
             for axis, r in readings.items()
         ):
             self._stable_since = now
@@ -650,6 +778,45 @@ class ZaberSlabMotion(SlabMotionSession):
         self._reset_settling()
         self._deadline = time.monotonic() + self.adapter.settings["settle_timeout_s"]
         self._wait(targets=True, cancel=True)
+        if self.frame_anchor_um is not None:
+            with self.controller.lock:
+                current = self.adapter._read()[self.adapter.axes["fast"]]["encoder_um"]
+                tolerance = self.adapter.frame_source.anchor_tolerance_um
+                if (
+                    abs(current - self.frame_anchor_um)
+                    + self.adapter.frame_source.cycle_um
+                    > tolerance
+                ):
+                    raise RuntimeError(
+                        "Zaber encoder moved outside the frame-source anchor tolerance before scan"
+                    )
+
+    def bind_frame_source(self, program: EncoderProgram) -> EncoderProgram:
+        """Anchor the finite NI source to this positioned row and scan direction."""
+        self.verify_ready()
+        b, sweep = self.adapter, self.spec.sweep
+        if program.quadrature_source != b.frame_source:
+            raise ValueError(
+                "NI frame source differs from the preflighted configuration"
+            )
+        with self.controller.lock:
+            self._owned()
+            b._verify_frame_output()
+            self.frame_anchor_um = b._read()[b.axes["fast"]]["encoder_um"]
+        direction = 1 if sweep.signed_step_um > 0 else -1
+        source = replace(
+            program.quadrature_source,
+            direction=direction,
+            first_distance_um=direction * (sweep.fast_start_um - self.frame_anchor_um),
+        )
+        self.evidence["frame_source_anchor"] = {
+            "encoder_um": self.frame_anchor_um,
+            "first_image_um": sweep.fast_start_um,
+            "direction": direction,
+            "phase_uncertainty_um": source.cycle_um,
+            "anchor_tolerance_um": source.anchor_tolerance_um,
+        }
+        return replace(program, quadrature_source=source)
 
     def start(self) -> None:
         """Start the finite velocity move after the caller has armed receivers."""

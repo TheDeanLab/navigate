@@ -101,6 +101,7 @@ class AdvancedStageParametersController:
         #: dict: Stage configuration dictionary for the current microscope.
         self.stage_dict = self.local_config_controller.microscope_config["stage"]
 
+        #: StageServoController: Optional servo-profile popup controls.
         self.servo_controller = StageServoController(self)
         self.update_microscope(in_initialization=True)
 

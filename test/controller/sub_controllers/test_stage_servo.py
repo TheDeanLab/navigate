@@ -173,5 +173,24 @@ def test_long_travel_fields_and_explicit_servo_controls(tk_root):
             "restore",
         }
         assert not view.servo_frame.winfo_ismapped()
+        old_frame = view.servo_frame
+        view.clear_view()
+        assert not old_frame.winfo_exists()
+        view.populate_view(["x"], {"x": 0}, {"x": 300000}, {}, {}, {})
+        assert view.servo_frame is not old_frame
     finally:
         view.popup.destroy()
+
+
+def test_mixed_unsupported_entry_disables_profile_binding(popup):
+    popup.snapshot["axes"]["z"] = {"supported": False}
+    popup._controls(False)
+    for operation in ("approve", "use_profile"):
+        assert (
+            popup.view.servo_buttons[operation].configure.call_args.kwargs["state"]
+            == "disabled"
+        )
+    assert (
+        popup.view.servo_buttons["save_preset"].configure.call_args.kwargs["state"]
+        == "normal"
+    )

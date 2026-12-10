@@ -531,6 +531,9 @@ class AdvancedStageParametersPopup:
 
     def clear_view(self) -> None:
         """Clear the view by destroying all widgets and resetting variables."""
+        if getattr(self, "servo_frame", None) is not None:
+            self.servo_frame.destroy()
+            self.servo_frame = None
         for widget_type in [self.spinboxes, self.buttons, self.flip_button]:
             for widget in widget_type.values():
                 widget.destroy()

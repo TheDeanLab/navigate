@@ -22,14 +22,38 @@ if TYPE_CHECKING:
 
 
 def fingerprint(value: Any) -> str:
-    """Hash detached, finite JSON readbacks without rounding their values."""
+    """Hash detached, finite JSON readbacks without rounding their values.
+
+    Parameters
+    ----------
+    value : object
+        JSON-serializable readback or revision inputs.
+
+    Returns
+    -------
+    str
+        SHA256 digest of the canonical JSON representation.
+    """
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, allow_nan=False).encode("utf-8")
     ).hexdigest()
 
 
 def tuning_readback(tuner: Any, preset: Any) -> dict[str, Any]:
-    """Canonicalize SDK parameter ordering without rounding or rewriting values."""
+    """Canonicalize SDK parameters without rounding or rewriting values.
+
+    Parameters
+    ----------
+    tuner : ServoTuner
+        Existing axis's SDK tuning reader.
+    preset : ServoTuningParamset
+        Parameter set to inspect.
+
+    Returns
+    -------
+    dict
+        Type, version and exact values indexed by parameter name.
+    """
     value = tuner.get_tuning(preset).to_dict()
     parameters = {item["name"]: item["value"] for item in value["params"]}
     if len(parameters) != len(value["params"]) or not parameters:
@@ -47,7 +71,20 @@ def tuning_readback(tuner: Any, preset: Any) -> dict[str, Any]:
 
 
 def write_new_json(path: str, value: dict[str, Any]) -> Path:
-    """Durably write a new backup/profile; never overwrite an existing file."""
+    """Durably write a new backup/profile without overwriting existing files.
+
+    Parameters
+    ----------
+    path : str
+        New destination filename.
+    value : dict
+        Finite JSON data to preserve.
+
+    Returns
+    -------
+    pathlib.Path
+        Resolved path after flushing the file to disk.
+    """
     target = Path(path).expanduser().resolve()
     with target.open("x", encoding="utf-8") as stream:
         json.dump(value, stream, indent=2, allow_nan=False)
@@ -69,9 +106,13 @@ class ZaberServoProfiles:
     """
 
     def __init__(self, stage: ZaberStage, hardware: Any) -> None:
+        #: ZaberStage: Wrapper owning the existing shared connection.
         self.stage = stage
+        #: mapping: Profile binding in the wrapper's hardware configuration.
         self.hardware = hardware
+        #: str: Connection-instance token rejecting stale requests.
         self.token = uuid4().hex
+        #: dict or None: Most recent successful full verification.
         self.last_verification: dict[str, Any] | None = None
 
     def _read(self, preset: int | None = None) -> dict[str, Any]:
@@ -97,9 +138,7 @@ class ZaberServoProfiles:
                 axes[axis] = {"supported": False, "reason": "Servo presets unavailable"}
                 continue
             startup = int(tuner.get_startup_paramset().value)
-            if not 1 <= startup <= 9:
-                raise RuntimeError(f"Invalid Zaber {axis} startup preset")
-            saved = tuning_readback(tuner, P(startup))
+            saved = tuning_readback(tuner, P(startup)) if 1 <= startup <= 9 else None
             acceleration = {
                 name: float(handle.settings.get(name))
                 for name in (
@@ -231,6 +270,8 @@ class ZaberServoProfiles:
             return "Mismatch"
         if has_profile:
             return "Verified"
+        if not 1 <= value["startup"] <= 9:
+            return "Startup preset not numbered"
         if value["live"] != value["startup_tuning"]:
             return "Unsaved live changes"
         return "Not commissioned"
@@ -363,7 +404,14 @@ class ZaberServoProfiles:
                 ).hexdigest()
                 self.last_verification = None
                 self.stage.controller.servo_revision += 1
-                if self.stage.controller.servo_operation_error:
+                covered_outputs = {
+                    (self.stage.device_number, output)
+                    for output in self.stage.axes_mapping.values()
+                }
+                if (
+                    self.stage.controller.servo_operation_error
+                    and self.stage.controller.servo_operation_axis in covered_outputs
+                ):
                     try:
                         for manager in self.stage.controller.servo_managers:
                             if not manager.stage._closed:
@@ -386,6 +434,20 @@ class ZaberServoProfiles:
                     "Reconcile the unconfirmed preset operation on its affected axis first"
                 )
             profile = self._profile()
+            # An uncommissioned wrapper cannot overwrite another owner's
+            # approved output. Resolve conflicts through the owning microscope.
+            for manager in self.stage.controller.servo_managers:
+                if manager is self or manager.stage._closed:
+                    continue
+                if manager.stage.device_number != self.stage.device_number:
+                    continue
+                if physical_axis[1] not in manager.stage.axes_mapping.values():
+                    continue
+                if manager._profile() is not None:
+                    raise RuntimeError(
+                        "Another microscope has an approved profile for this output; "
+                        "close that owner before changing its presets"
+                    )
             if profile:
                 expected = profile["axes"][axis]
                 for key in ("identity", "acceleration"):

@@ -900,6 +900,13 @@ clients first. Virtual Devices mode does not open the physical controller.
 
 Profiles cover all axes mapped by one Zaber hardware entry. Another microscope
 sharing the same connection cannot bypass an active owner's profile guard.
+All axes in that entry must support servo presets to approve or select a profile;
+put non-servo motors in separate hardware entries. Preset writes are refused if
+another open wrapper has an approved profile for the same physical output. Use a
+configuration with only the owning microscope for preset maintenance.
+Changing an approved startup selection requires explicit approval of a new profile
+before motion resumes. A non-numbered startup selection can be inspected and
+backed up, and LIVE can be saved to a numbered preset before commissioning.
 Configurations without a profile retain the existing behavior and are shown as
 :guilabel:`Not commissioned` or :guilabel:`Unsaved live changes`. Choose
 :guilabel:`Use approved profile…` to attach an existing profile to matching
@@ -929,6 +936,14 @@ and an explicitly approved profile.
    It does not execute Zaber hardware referencing. Reference an unhomed axis in
    Zaber Launcher after checking the loaded servo profile and the clear travel
    envelope. Hardware homing is not added by these preset controls.
+
+   An out-of-range target and an unreferenced axis are separate refusals. For a
+   300 mm stage, 300500 micrometres is outside the configured travel range even
+   when homed. Keep software limits enabled; disabling them does not reference
+   the stage. The pre-motion profile check deliberately reads hardware each time:
+   a cache based only on **navigate** writes cannot detect external tuning changes
+   or a controller restart. Stop latency during these reads still needs hardware
+   measurement before adopting a cached verification policy.
 
 Offline deployment
 ~~~~~~~~~~~~~~~~~~

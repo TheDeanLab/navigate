@@ -25,6 +25,7 @@ class Paramset(IntEnum):
     P_7 = 7
     P_8 = 8
     P_9 = 9
+    DEFAULT = 11
 
 
 @pytest.fixture
@@ -130,6 +131,78 @@ def approve(servo):
         path=str(servo.path / "approved.json"),
         load_description="Y carrying X",
     )
+
+
+@pytest.mark.parametrize("operation", ["approve", "use_profile"])
+def test_unrelated_profile_cannot_clear_failed_output(servo, monkeypatch, operation):
+    other = ZaberStage(
+        "scope", servo.stage.controller, configuration(axes=["x"], axes_mapping=[1])
+    )
+    path = str(servo.path / "x-only.json")
+
+    def select(op, destination):
+        snapshot = other.servo_settings({})
+        return other.servo_settings(
+            dict(
+                operation=op,
+                revision=snapshot["revision"],
+                path=destination,
+                load_description="X",
+            )
+        )
+
+    try:
+        if operation == "use_profile":
+            select("approve", path)
+        monkeypatch.setattr(
+            servo.tuners[1],
+            "set_startup_paramset",
+            Mock(side_effect=TimeoutError("no reply")),
+        )
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            action(servo, "save_preset", backup_path=str(servo.path / "partial.json"))
+        select(operation, path)
+        assert servo.stage.controller.servo_operation_error
+        assert servo.stage.controller.servo_operation_axis == (2, 2)
+        assert not servo.stage.move_absolute({"y_abs": 20})
+        servo.stage.stop()
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("operation", ["save_preset", "restore"])
+def test_peer_profile_protects_output_from_uncommissioned_wrapper(servo, operation):
+    approve(servo)
+    other = ZaberStage("scope", servo.stage.controller, configuration())
+    try:
+        servo.sets[1][0]["parameters"]["gain"] += 1
+        snapshot = other.servo_settings({})
+        with pytest.raises(RuntimeError, match="Another microscope"):
+            other.servo_settings(
+                dict(
+                    operation=operation,
+                    axis="y",
+                    revision=snapshot["revision"],
+                    backup_path=str(servo.path / "blocked.json"),
+                )
+            )
+        assert not servo.writes
+        assert not (servo.path / "blocked.json").exists()
+    finally:
+        other.close()
+
+
+def test_non_numbered_startup_can_be_inspected_and_saved(servo):
+    servo.startup[1] = 11
+    readback = servo.stage.servo_settings({})
+    assert readback["axes"]["y"]["status"] == "Startup preset not numbered"
+    assert readback["axes"]["y"]["startup_tuning"] is None
+    action(servo, "export", path=str(servo.path / "default.json"))
+    with pytest.raises(ValueError, match="unsaved"):
+        approve(servo)
+    action(servo, "save_preset", backup_path=str(servo.path / "before-save.json"))
+    assert servo.startup[1] == 1
+    assert approve(servo)["axes"]["y"]["status"] == "Verified"
 
 
 def test_read_export_and_approval_never_write_hardware(servo):

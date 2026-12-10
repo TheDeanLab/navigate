@@ -10,7 +10,20 @@ from uuid import uuid4
 def format_servo_details(
     record: dict[str, Any], approved: dict[str, Any] | None
 ) -> str:
-    """Format read-only identities and exact parameter values for inspection."""
+    """Format read-only identities and exact parameter values for inspection.
+
+    Parameters
+    ----------
+    record : dict
+        Selected axis's confirmed readback and status.
+    approved : dict or None
+        Approved axis record, when a profile is selected.
+
+    Returns
+    -------
+    str
+        Human-readable identity and parameter comparison.
+    """
     if not record.get("supported"):
         return record.get("reason", "Servo presets unavailable")
     identity = record["identity"]
@@ -30,7 +43,7 @@ def format_servo_details(
     ]
     sources = [
         record["live"],
-        record["startup_tuning"],
+        record["startup_tuning"] or {},
         record["selected_tuning"],
         approved["live"] if approved else {},
     ]
@@ -55,9 +68,13 @@ class StageServoController:
     """
 
     def __init__(self, owner: Any) -> None:
+        #: AdvancedStageParametersController: Popup owning these controls.
         self.owner = owner
+        #: bool: Whether a model-worker request is outstanding.
         self.busy = False
+        #: dict or None: Current reviewed readback, invalidated on errors.
         self.snapshot: dict[str, Any] | None = None
+        #: str or None: Selection token used to discard stale replies.
         self.request_id: str | None = None
 
     @property
@@ -90,6 +107,11 @@ class StageServoController:
         )
         for operation, button in self.view.servo_buttons.items():
             enabled = not busy and (operation == "read" or supported)
+            if operation in ("approve", "use_profile") and self.snapshot:
+                enabled = enabled and all(
+                    record.get("supported")
+                    for record in self.snapshot.get("axes", {}).values()
+                )
             button.configure(state="normal" if enabled else "disabled")
 
     def request(self, operation: str, **fields: Any) -> None:
@@ -227,7 +249,7 @@ class StageServoController:
             elif operation in ("save_preset", "restore"):
                 axis = self.view.servo_axis.get().upper()
                 message = (
-                    f"Save {axis} LIVE tuning to preset {self.view.servo_preset.get()} and use it at power-up? Confirm that LIVE is appropriate for the mounted load. A backup is required."
+                    f"Save {axis} LIVE tuning to preset {self.view.servo_preset.get()} and use it at power-up? Confirm that LIVE is appropriate for the mounted load. A backup is required. Changing the approved startup preset blocks motion until you approve a new profile."
                     if operation == "save_preset"
                     else f"Apply {axis}'s approved stored preset to LIVE? Servo holding behavior changes immediately. A backup is required."
                 )

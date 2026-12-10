@@ -227,6 +227,20 @@ class AdvancedStageParametersPopup:
         # Create a row for each stage
         for i, stage_name in enumerate(sorted_stages):
 
+            # Preserve editing headroom while accommodating long-travel stages.
+            values = [
+                value
+                for value in (
+                    min_dict.get(stage_name),
+                    max_dict.get(stage_name),
+                    offsets.get(stage_name),
+                    home_dict.get(stage_name),
+                )
+                if isinstance(value, (int, float))
+            ]
+            lower = min([-100000, *values])
+            upper = max([100000, *values])
+
             # Capitalize the first letter of the stage name
             display_name = stage_name.capitalize()
 
@@ -250,8 +264,8 @@ class AdvancedStageParametersPopup:
             # Column 2: Minimum limit spinbox
             self.spinboxes[stage_name + "_min"] = ValidatedSpinbox(
                 self.column_frames["min"],
-                from_=-100000,
-                to=100000,
+                from_=lower,
+                to=upper,
                 width=10,
                 format="%.0f",
                 increment=1,
@@ -281,8 +295,8 @@ class AdvancedStageParametersPopup:
             # Column 4: Maximum limit spinbox
             self.spinboxes[stage_name + "_max"] = ValidatedSpinbox(
                 self.column_frames["max"],
-                from_=-100000,
-                to=100000,
+                from_=lower,
+                to=upper,
                 width=10,
                 format="%.0f",
                 increment=1,
@@ -312,8 +326,8 @@ class AdvancedStageParametersPopup:
             # Column 6: Home position spinbox
             self.spinboxes[stage_name + "_home"] = ValidatedSpinbox(
                 self.column_frames["home"],
-                from_=-100000,
-                to=100000,
+                from_=lower,
+                to=upper,
                 width=10,
                 format="%.0f",
                 increment=1,
@@ -351,8 +365,8 @@ class AdvancedStageParametersPopup:
             # Column 8: Offsets
             self.spinboxes[stage_name + "_offset"] = ValidatedSpinbox(
                 self.column_frames["offset"],
-                from_=-100000,
-                to=100000,
+                from_=lower,
+                to=upper,
                 width=10,
                 format="%.0f",
                 increment=1,
@@ -454,9 +468,75 @@ class AdvancedStageParametersPopup:
 
         # Center the flip flag checkboxes inside their column
         self.column_frames["flip"].grid_columnconfigure(0, weight=1)
+        self._create_servo_controls()
+
+    def _create_servo_controls(self) -> None:
+        """Create optional profile controls; capability discovery controls visibility."""
+        self.servo_frame = ttk.LabelFrame(self.frame, text="Servo profiles")
+        self.servo_frame.grid(
+            row=3, column=0, columnspan=6, sticky="nsew", padx=10, pady=10
+        )
+        self.servo_frame.columnconfigure(0, weight=1)
+        controls = ttk.Frame(self.servo_frame)
+        controls.grid(row=0, column=0, sticky="w")
+        ttk.Label(controls, text="Axis").pack(side="left", padx=5)
+        self.servo_axis = ttk.Combobox(controls, width=7, state="readonly")
+        self.servo_axis.pack(side="left")
+        ttk.Label(controls, text="Preset").pack(side="left", padx=5)
+        self.servo_preset = ttk.Combobox(
+            controls, values=list(range(1, 10)), width=4, state="readonly"
+        )
+        self.servo_preset.set("1")
+        self.servo_preset.pack(side="left")
+        self.servo_buttons = {}
+        actions = ttk.Frame(self.servo_frame)
+        actions.grid(row=1, column=0, sticky="w")
+        for index, (operation, label) in enumerate(
+            (
+                ("read", "Refresh"),
+                ("export", "Export backup…"),
+                ("approve", "Approve current profile…"),
+                ("use_profile", "Use approved profile…"),
+                ("save_preset", "Save LIVE to startup…"),
+                ("restore", "Restore approved LIVE…"),
+                ("home", "Hardware home axis…"),
+                ("home_stop", "Stop hardware home"),
+                ("home_recover", "Recover homing cleanup"),
+            )
+        ):
+            button = ttk.Button(actions, text=label, state="disabled")
+            button.grid(row=index // 3, column=index % 3, padx=4, pady=3, sticky="ew")
+            self.servo_buttons[operation] = button
+        self.servo_status = tk.StringVar(
+            master=self.frame, value="Discovering servo support…"
+        )
+        ttk.Label(
+            self.servo_frame, textvariable=self.servo_status, wraplength=850
+        ).grid(row=2, column=0, sticky="w", padx=5, pady=5)
+        details = ttk.Frame(self.servo_frame)
+        details.grid(row=3, column=0, sticky="nsew")
+        details.columnconfigure(0, weight=1)
+        self.servo_details = tk.Text(
+            details, height=10, width=100, state="disabled", wrap="word"
+        )
+        self.servo_details.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(
+            details, orient="vertical", command=self.servo_details.yview
+        )
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.servo_details.configure(yscrollcommand=scroll.set)
+        ttk.Label(
+            self.servo_frame,
+            text="Preset writes are explicit. Ordinary Save and closing this window never write hardware tuning.",
+            wraplength=850,
+        ).grid(row=4, column=0, sticky="w", padx=5, pady=5)
+        self.servo_frame.grid_remove()
 
     def clear_view(self) -> None:
         """Clear the view by destroying all widgets and resetting variables."""
+        if getattr(self, "servo_frame", None) is not None:
+            self.servo_frame.destroy()
+            self.servo_frame = None
         for widget_type in [self.spinboxes, self.buttons, self.flip_button]:
             for widget in widget_type.values():
                 widget.destroy()

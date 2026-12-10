@@ -347,6 +347,8 @@ def test_terminate_stops_and_joins_active_resolution_worker():
 
     model = Model.__new__(Model)
     model.active_microscope = MagicMock()
+    model.active_microscope.stages = {}
+    model.microscopes = {"former": model.active_microscope}
     model.virtual_microscopes = {}
     task = _ResolutionChangeTask(
         task_id=1,

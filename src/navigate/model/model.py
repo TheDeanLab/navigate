@@ -474,6 +474,24 @@ class Model:
             self._stage_position_monitor.start()
 
     @suspend_stage_polling
+    def stage_servo_settings(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Route idle servo operations on existing stage connections.
+
+        Parameters
+        ----------
+        request : dict
+            Selection, operation and fresh settings revision from the popup.
+
+        Returns
+        -------
+        dict
+            Confirmed settings or an actionable error; never starts motion.
+        """
+        from navigate.model.stage_servo_settings import stage_servo_settings
+
+        return stage_servo_settings(self, request)
+
+    @suspend_stage_polling
     def laser_advanced_settings(self, request: dict) -> dict:
         """Read or change laser settings while acquisition is idle.
 
@@ -3010,11 +3028,17 @@ class Model:
 
     def terminate(self) -> None:
         """Terminate the model."""
+        from navigate.model.devices.stage.servo import StageServoSettings
+
         slab = getattr(self, "_slab_service", None)
         if slab is not None:
             slab.cancel()
             if not slab.join(timeout=5.0):
                 raise RuntimeError("Slab cleanup is unresolved; devices remain owned")
+        for scope in (*self.microscopes.values(), *self.virtual_microscopes.values()):
+            for stage in {id(s): s for s in scope.stages.values()}.values():
+                if isinstance(stage, StageServoSettings):
+                    stage.finish_hardware_home()
         monitor = getattr(self, "_stage_position_monitor", None)
         if monitor is not None:
             monitor.close()

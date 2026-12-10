@@ -299,6 +299,7 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
             raise ValueError("Resolve a new Zaber adapter for a different frozen plan")
         with self.controller.lock:
             self.controller.require_motion_owner(None)
+            self.stage.verify_servo_profile()
             self._identity()
             self._manual_inputs_disabled()
             units = self.controller.units
@@ -481,6 +482,7 @@ class ZaberSlabStageAdapter(SlabStageAdapter):
                 if self.snapshot is not None
                 else None
             ),
+            "servo_profile_verification": self.stage._servo_profiles.last_verification,
             "encoder_frame_events_supported": False,
             "encoder_output_qualified": False,
             "position_quality": "motion_only_command_and_encoder_readback",
@@ -566,6 +568,7 @@ class ZaberSlabMotion(SlabMotionSession):
         """Write exactly a finite position/velocity command, never acceleration."""
         with self.controller.lock:
             self._owned()
+            self.adapter.stage.verify_servo_profile()
             start = self.adapter._read()[axis]["command_um"]
             command = f"move abs {move.position} {move.velocity}"
             self.adapter.stage._invalidate_move(axis)
@@ -604,6 +607,7 @@ class ZaberSlabMotion(SlabMotionSession):
         b = self.adapter
         with self.controller.lock:
             self.controller.require_motion_owner(None)
+            b.stage.verify_servo_profile()
             b._unchanged()
             readings = b._read()
             if any(r["busy"] for r in readings.values()):
@@ -641,6 +645,7 @@ class ZaberSlabMotion(SlabMotionSession):
             raise RuntimeError("Zaber finite sweep is not ready to arm")
         with self.controller.lock:
             self._owned()
+            self.adapter.stage.verify_servo_profile()
             self.adapter._unchanged()
         self._reset_settling()
         self._deadline = time.monotonic() + self.adapter.settings["settle_timeout_s"]

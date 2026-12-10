@@ -1,0 +1,177 @@
+"""Preset controls require fresh selection, explicit actions and file backups."""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from navigate.controller.sub_controllers.stage_servo import StageServoController
+from navigate.view.popups.stages_advanced_popup import AdvancedStageParametersPopup
+
+
+class Value(Mock):
+    def __init__(self, value="", **kwargs):
+        super().__init__(**kwargs)
+        self.value = value
+
+    def get(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+@pytest.fixture
+def popup():
+    view = SimpleNamespace(
+        servo_axis=Value("y"),
+        servo_preset=Value("1"),
+        microscope=SimpleNamespace(widget=Mock()),
+        servo_status=Value(),
+        servo_frame=Mock(),
+        servo_details=Mock(),
+        servo_buttons={
+            name: Mock()
+            for name in (
+                "read",
+                "export",
+                "approve",
+                "use_profile",
+                "save_preset",
+                "restore",
+            )
+        },
+    )
+    owner = SimpleNamespace(
+        view=view,
+        parent_controller=Mock(),
+        current_microscope="scope",
+        stage_dict={"hardware": [{}]},
+        save_stage_parameters=Mock(),
+    )
+    c = StageServoController(owner)
+    c.snapshot = {"revision": "fresh", "axes": {"y": {"supported": True}}}
+    return c
+
+
+def test_read_is_dispatched_with_detached_selection_and_writes_disabled(popup):
+    popup.request("read")
+    command, request, callback = popup.owner.parent_controller.execute.call_args.args
+    assert command == "stage_servo_settings"
+    assert request["axis"] == "y" and request["preset"] == 1
+    assert popup.busy
+    for button in popup.view.servo_buttons.values():
+        assert button.configure.call_args.kwargs["state"] == "disabled"
+
+
+def test_stale_reply_cannot_replace_current_settings(popup):
+    popup.request("read")
+    current = popup.snapshot
+    popup.receive({"request_id": "older", "microscope": "scope", "error": "old error"})
+    assert popup.snapshot is current and popup.busy
+
+
+def test_error_invalidates_snapshot_and_requires_refresh(popup):
+    popup.request("read")
+    popup.receive(
+        {"request_id": popup.request_id, "microscope": "scope", "error": "timeout"}
+    )
+    assert popup.snapshot is None and not popup.busy
+    assert (
+        popup.view.servo_buttons["save_preset"].configure.call_args.kwargs["state"]
+        == "disabled"
+    )
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_preset_write_requires_confirmation_and_backup_path(
+    popup, monkeypatch, approve
+):
+    monkeypatch.setattr(
+        "navigate.controller.sub_controllers.stage_servo.messagebox.askyesno",
+        lambda *a, **k: approve,
+    )
+    monkeypatch.setattr(
+        "navigate.controller.sub_controllers.stage_servo.filedialog.asksaveasfilename",
+        lambda **k: "backup.json",
+    )
+    popup.action("save_preset")
+    if not approve:
+        popup.owner.parent_controller.execute.assert_not_called()
+    else:
+        request = popup.owner.parent_controller.execute.call_args.args[1]
+        assert request["operation"] == "save_preset" and request["revision"] == "fresh"
+        assert request["backup_path"] == "backup.json"
+
+
+def test_cancelled_backup_dialog_never_dispatches_write(popup, monkeypatch):
+    monkeypatch.setattr(
+        "navigate.controller.sub_controllers.stage_servo.messagebox.askyesno",
+        lambda *a, **k: True,
+    )
+    monkeypatch.setattr(
+        "navigate.controller.sub_controllers.stage_servo.filedialog.asksaveasfilename",
+        lambda **k: "",
+    )
+    popup.action("restore")
+    popup.owner.parent_controller.execute.assert_not_called()
+
+
+def test_successful_binding_is_saved_as_config_only(popup):
+    popup.request("read")
+    popup.receive(
+        {
+            "request_id": popup.request_id,
+            "microscope": "scope",
+            "error": None,
+            "available_axes": ["y"],
+            "axes": {
+                "y": {
+                    "status": "Verified",
+                    "supported": True,
+                    "startup": 1,
+                    "identity": {
+                        "controller_serial": "1",
+                        "peripheral_serial": "2",
+                        "output": 2,
+                        "firmware": [7, 62, 1],
+                    },
+                    "acceleration": {"accel": 486769},
+                    "live": {},
+                    "startup_tuning": {},
+                    "selected_tuning": {},
+                    "selected_preset": 1,
+                }
+            },
+            "profile_binding": {
+                "servo_profile": "profile.json",
+                "servo_profile_sha256": "hash",
+            },
+            "hardware_index": 0,
+            "binding_changed": True,
+        }
+    )
+    assert popup.owner.stage_dict["hardware"][0]["servo_profile"] == "profile.json"
+    popup.owner.save_stage_parameters.assert_called_once()
+    # The only dispatched command was the explicit read above.
+    assert popup.owner.parent_controller.execute.call_count == 1
+
+
+def test_long_travel_fields_and_explicit_servo_controls(tk_root):
+    view = AdvancedStageParametersPopup(tk_root)
+    try:
+        view.populate_view(
+            ["x", "y"], {"x": 0, "y": 0}, {"x": 300000, "y": 300000}, {}, {}, {}
+        )
+        assert float(view.spinboxes["y_max"].cget("to")) >= 300000
+        assert set(view.servo_buttons) == {
+            "read",
+            "export",
+            "approve",
+            "use_profile",
+            "save_preset",
+            "restore",
+        }
+        assert not view.servo_frame.winfo_ismapped()
+    finally:
+        view.popup.destroy()

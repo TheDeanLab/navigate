@@ -13,11 +13,14 @@ import time
 from multiprocessing.managers import ListProxy
 from threading import RLock
 from typing import Any
+from weakref import WeakSet
 
 from navigate.config.configuration_schema import SettingSpec
 from navigate.model.devices.device_types import SerialDevice
 from navigate.model.devices.stage.base import StageBase
 from navigate.model.devices.stage.readback import StagePositionReadback
+from navigate.model.devices.stage.servo import StageServoSettings
+from navigate.model.devices.stage.zaber_servo import ZaberServoProfiles
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +60,14 @@ class ZaberController:
         self.motion_versions: dict[tuple[int, int], int] = {}
         #: object or None: Retained slab owner, protected by the transaction lock.
         self.slab_owner: object | None = None
+        #: WeakSet: All wrapper profiles guard this physical connection's moves.
+        self.servo_managers: WeakSet[ZaberServoProfiles] = WeakSet()
+        #: str or None: Failed preset transaction requires explicit reconciliation.
+        self.servo_operation_error: str | None = None
+        #: tuple or None: Device/output requiring explicit preset reconciliation.
+        self.servo_operation_axis: tuple[int, int] | None = None
+        #: int: Invalidates reviewed settings across all wrappers after mutations.
+        self.servo_revision = 0
         self.units = Units
         self.axis_type = AxisType
         self._closed = False
@@ -115,8 +126,17 @@ class ZaberController:
                 "Zaber slab session owns the controller; finish recovery first."
             )
 
+    def verify_servo_profiles(self) -> None:
+        """Verify every active owner's commissioned profile under the port lock."""
+        with self.lock:
+            if self.servo_operation_error:
+                raise RuntimeError(self.servo_operation_error)
+            for manager in self.servo_managers:
+                if not manager.stage._closed:
+                    manager.verify()
 
-class ZaberStage(StageBase, SerialDevice, StagePositionReadback):
+
+class ZaberStage(StageBase, SerialDevice, StagePositionReadback, StageServoSettings):
     """Map Navigate axes to outputs on a Zaber ASCII controller.
 
     Positions use micrometres for linear axes and degrees for ``theta``. Startup
@@ -127,6 +147,18 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback):
     use_shared_connection = True
 
     configuration_schema = {
+        "servo_profile": SettingSpec(
+            str,
+            default="",
+            label="Approved Servo Profile",
+            help_text="JSON profile selected in Advanced Stage Parameters. A mismatch blocks new motion.",
+        ),
+        "servo_profile_sha256": SettingSpec(
+            str,
+            default="",
+            label="Servo Profile SHA256",
+            help_text="Checksum saved when approving or selecting a servo profile; do not edit manually.",
+        ),
         "device_number": SettingSpec(
             int,
             default=1,
@@ -248,6 +280,9 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback):
                         if rotary
                         else self.controller.units.LENGTH_MICROMETRES
                     )
+            self._servo_device_id = device_id
+            self._servo_profiles = ZaberServoProfiles(self, hardware)
+            self.controller.servo_managers.add(self._servo_profiles)
         except Exception:
             try:
                 self.close()
@@ -307,6 +342,15 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback):
         """Reject commands through a released wrapper."""
         if self._closed:
             raise RuntimeError("Zaber stage is closed.")
+
+    def servo_settings(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Delegate explicit preset operations to the shared-lock settings service."""
+        result = self._servo_profiles.execute(request)
+        return {**result, "hardware_index": self._servo_device_id}
+
+    def verify_servo_profile(self) -> None:
+        """Verify all shared owners; absent profiles preserve legacy behavior."""
+        self.controller.verify_servo_profiles()
 
     def _read_positions(self) -> dict[str, float]:
         """Read a complete snapshot while the caller holds the connection lock."""
@@ -446,6 +490,7 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback):
             with self.controller.lock:
                 self._check_open()
                 self.controller.require_motion_owner(None)
+                self.verify_servo_profile()
                 for axis in targets:
                     if not self._axes[axis].is_homed():
                         raise RuntimeError(

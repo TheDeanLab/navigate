@@ -494,6 +494,43 @@ class Controller:
             self.data_buffer = data
             self.img_height, self.img_width = data[0].shape
 
+    def dispatch_stage_servo_settings(self, request: dict, callback: Callable) -> None:
+        """Serialize servo I/O on the model worker and deliver results on Tk.
+
+        Parameters
+        ----------
+        request : dict
+            Explicit operation and reviewed settings revision.
+        callback : callable
+            Main-thread completion handler, including errors.
+        """
+        request = dict(request)
+        busy = self.acquire_bar_controller.is_acquiring or bool(
+            getattr(getattr(self, "slab_command_bridge", None), "busy", False)
+        )
+        self._stage_servo_pending = getattr(self, "_stage_servo_pending", 0) + 1
+
+        def finish(result: dict) -> None:
+            self._stage_servo_pending -= 1
+            callback(result)
+
+        def worker() -> None:
+            try:
+                if busy and request.get("operation") != "discover":
+                    raise RuntimeError(
+                        "Stop acquisition before accessing servo settings"
+                    )
+                result = self.model.stage_servo_settings(request)
+            except Exception as error:
+                result = dict(request, error=str(error))
+            self._run_on_main_thread(finish, result, wait=False)
+
+        try:
+            self.threads_pool.createThread("model", worker)
+        except Exception:
+            self._stage_servo_pending -= 1
+            raise
+
     def dispatch_laser_advanced_settings(
         self, request: dict, callback: Callable
     ) -> None:
@@ -1340,6 +1377,10 @@ class Controller:
             as ``"get_stage_position"``, return structured data.
         """
 
+        # Settings requests always need a completion, even if a slab blocks I/O.
+        if command == "stage_servo_settings":
+            self.dispatch_stage_servo_settings(*args)
+            return
         slab_bridge = getattr(self, "slab_command_bridge", None)
         if slab_bridge is not None:
             if command in slab_bridge.COMMANDS:
@@ -1352,6 +1393,18 @@ class Controller:
             self.menu_controller.popup_continuous_slab()
             return
 
+        if command in (
+            "acquire",
+            "acquire_and_save",
+            "autofocus",
+            "tony_wilson",
+        ) and getattr(self, "_stage_servo_pending", 0):
+            if command in ("acquire", "acquire_and_save"):
+                self.acquire_bar_controller.stop_acquire()
+            messagebox.showinfo(
+                "Stage servo settings", "Wait for the servo settings request to finish."
+            )
+            return
         if command == "camera_advanced_settings":
             self.dispatch_camera_advanced_settings(*args)
             return

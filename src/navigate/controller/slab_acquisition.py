@@ -68,7 +68,11 @@ class SlabCommandBridge:
                     )
                 if any(
                     getattr(self.parent, name, 0)
-                    for name in ("_camera_settings_pending", "_laser_settings_pending")
+                    for name in (
+                        "_camera_settings_pending",
+                        "_laser_settings_pending",
+                        "_stage_servo_pending",
+                    )
                 ):
                     raise RuntimeError(
                         "Wait for pending device settings before starting a slab"

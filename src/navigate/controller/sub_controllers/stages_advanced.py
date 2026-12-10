@@ -31,6 +31,7 @@
 # Standard Library Imports
 import logging
 import time
+from tkinter import messagebox
 from typing import Optional, TYPE_CHECKING
 
 # Third Party Imports
@@ -41,6 +42,7 @@ from navigate.config.stage_settings import stage_position_polling_supported
 from navigate.tools.file_functions import write_to_yaml
 from navigate.view.popups.stages_advanced_popup import AdvancedStageParametersPopup
 from navigate.controller.configuration_controller import ConfigurationController
+from navigate.controller.sub_controllers.stage_servo import StageServoController
 
 if TYPE_CHECKING:
     from navigate.controller.controller import Controller
@@ -99,6 +101,7 @@ class AdvancedStageParametersController:
         #: dict: Stage configuration dictionary for the current microscope.
         self.stage_dict = self.local_config_controller.microscope_config["stage"]
 
+        self.servo_controller = StageServoController(self)
         self.update_microscope(in_initialization=True)
 
         # Add a trace to the microscope dropdown to detect microscope changes.
@@ -261,6 +264,12 @@ class AdvancedStageParametersController:
 
     def close_popup(self) -> None:
         """Close the popup window."""
+        if getattr(self, "servo_controller", None) and self.servo_controller.busy:
+            messagebox.showinfo(
+                "Stage servo settings",
+                "Wait for the current request to finish before closing.",
+            )
+            return
         self.save_stage_parameters()
         self.view.popup.destroy()
 
@@ -329,6 +338,8 @@ class AdvancedStageParametersController:
 
         # Reconfigure traces for the new widgets
         self._configure_widget_traces()
+        if getattr(self, "servo_controller", None):
+            self.servo_controller.populate()
 
     def update_spinboxes(self, axis: str) -> None:
         """Update the spinboxes for the stage limits.

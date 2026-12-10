@@ -249,6 +249,70 @@ def test_passive_preflight_and_truthful_fixed_height_context(bench):
     assert_no_settings_writes(bench)
 
 
+def test_slab_preflight_rejects_unapproved_initial_tuning_before_motion(
+    bench, monkeypatch
+):
+    def mismatch():
+        raise RuntimeError("Zaber servo profile mismatch: y.live.parameters.gain")
+
+    monkeypatch.setattr(bench.stage._servo_profiles, "verify", mismatch)
+    adapter = bench.adapter()
+    with pytest.raises(RuntimeError, match="servo profile mismatch"):
+        adapter.preflight(plan_for(), native=False)
+    assert adapter.snapshot is None
+    for axis in bench.sdk.axes:
+        axis.generic_command.assert_not_called()
+    assert_no_settings_writes(bench)
+
+
+def test_changed_profile_after_preflight_rejects_prepare_without_claim(
+    bench, monkeypatch
+):
+    adapter, plan = bench.adapter(), plan_for()
+    adapter.preflight(plan, native=False)
+
+    def mismatch():
+        raise RuntimeError("Zaber servo profile mismatch")
+
+    monkeypatch.setattr(bench.stage._servo_profiles, "verify", mismatch)
+    session = adapter.create_session((spec_for(plan),), {})
+    with pytest.raises(RuntimeError, match="profile mismatch"):
+        session.prepare()
+    assert bench.stage.controller.slab_owner is None
+    for axis in bench.sdk.axes:
+        axis.generic_command.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", ["sweep", "success_return"])
+def test_unavailable_profile_blocks_new_motion_but_allows_stopped_cleanup(
+    bench, monkeypatch, phase
+):
+    _, session = prepared(bench)
+    if phase == "success_return":
+        session.start()
+        session.stop(natural=True)
+        session.restore()
+    for axis in bench.sdk.axes:
+        axis.generic_command.reset_mock()
+
+    def missing():
+        raise FileNotFoundError("Approved profile is unavailable")
+
+    monkeypatch.setattr(bench.stage._servo_profiles, "verify", missing)
+    with pytest.raises(FileNotFoundError, match="profile is unavailable"):
+        if phase == "sweep":
+            session.start()
+        else:
+            session.finalize_position(success=True)
+    session.stop(natural=False)
+    session.restore()
+    session.release()
+    assert bench.stage.controller.slab_owner is None
+    for axis in bench.sdk.axes:
+        axis.generic_command.assert_not_called()
+    assert_no_settings_writes(bench)
+
+
 def test_repeated_preflight_cannot_walk_the_frozen_travel_window(bench):
     adapter, plan = bench.adapter(), plan_for()
     adapter.preflight(plan, native=False)

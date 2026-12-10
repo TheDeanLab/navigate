@@ -474,6 +474,24 @@ class Model:
             self._stage_position_monitor.start()
 
     @suspend_stage_polling
+    def stage_servo_settings(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Route idle servo operations on existing stage connections.
+
+        Parameters
+        ----------
+        request : dict
+            Selection, operation and fresh settings revision from the popup.
+
+        Returns
+        -------
+        dict
+            Confirmed settings or an actionable error; never starts motion.
+        """
+        from navigate.model.stage_servo_settings import stage_servo_settings
+
+        return stage_servo_settings(self, request)
+
+    @suspend_stage_polling
     def laser_advanced_settings(self, request: dict) -> dict:
         """Read or change laser settings while acquisition is idle.
 

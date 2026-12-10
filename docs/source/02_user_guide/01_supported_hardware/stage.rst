@@ -853,6 +853,83 @@ are respected. ``motion_timeout`` bounds blocking moves and stops the
 affected outputs if the deadline expires. Multi-axis moves start each output
 before waiting, but do not provide hardware-synchronized trajectories.
 
+.. _zaber_servo_profiles:
+
+Servo profiles and power-up persistence
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For a direct-drive stage, the correct servo tuning depends on its mounted load.
+For example, the bottom motor of a stacked pair carries both the upper stage and
+its payload. Verify that load's tuning before moving or referencing the motors.
+
+Zaber's LIVE tuning is used immediately but is lost on power-up. Numbered presets
+1--9 are stored in the controller. A separate startup selection determines which
+preset is copied into LIVE on power-up. Saving **navigate** configuration does
+not save LIVE tuning into a controller preset. See the vendor's
+`servo parameter-set documentation
+<https://www.zaber.com/protocol-manual?protocol=ASCII#servo>`_.
+
+Open :guilabel:`Advanced Stage Parameters` and select the microscope. The
+:guilabel:`Servo profiles` section is available for connected stage adapters that
+provide this capability. It uses the existing connection; close other serial
+clients first. Virtual Devices mode does not open the physical controller.
+
+1. Select an axis and numbered preset, then choose :guilabel:`Refresh`. Inspect
+   the controller and peripheral identities, LIVE values, startup preset contents,
+   selected preset contents, and acceleration readbacks. Unsupported axes and
+   failed reads are reported explicitly.
+2. Choose :guilabel:`Export backup…` to save a new JSON evidence file. Exporting
+   does not configure hardware. Keep the backup with the instrument's records.
+3. After validating LIVE tuning for the mounted load, choose
+   :guilabel:`Save LIVE to startup…` for the selected axis if needed. This explicit
+   action backs up the reviewed state to a new file, copies LIVE into the chosen
+   numbered preset, verifies its contents, selects it for power-up, and verifies
+   readbacks. It does not change LIVE or acceleration. The chosen preset's previous
+   contents are overwritten; inspect them before confirming.
+4. Once LIVE matches the startup preset on **every mapped axis**, choose
+   :guilabel:`Approve current profile…`. Describe the load and mounting and select
+   a new JSON file. Approval records the observed settings; it does not tune the
+   stage or demonstrate physical performance. **navigate** saves the profile path
+   and checksum in that hardware entry's ``servo_profile`` and
+   ``servo_profile_sha256`` fields.
+5. On subsequent connections, the profile is checked before ordinary moves and
+   acquisition preparation. :guilabel:`Verified` means the complete readback
+   matches the approved profile, including identities, firmware, LIVE tuning,
+   startup selection/contents and acceleration. A missing or edited file also
+   blocks motion. Stop remains available.
+
+Profiles cover all axes mapped by one Zaber hardware entry. Another microscope
+sharing the same connection cannot bypass an active owner's profile guard.
+Configurations without a profile retain the existing behavior and are shown as
+:guilabel:`Not commissioned` or :guilabel:`Unsaved live changes`. Choose
+:guilabel:`Use approved profile…` to attach an existing profile to matching
+hardware; this pins the file's checksum without applying hardware settings.
+Move the profile together with its configuration when transferring a lab PC.
+
+If LIVE differs from an approved profile, :guilabel:`Restore approved LIVE…`
+can explicitly copy the approved stored preset back into LIVE after a backup.
+This changes servo holding behavior immediately. The stored preset must still
+match the approved values, and identities and acceleration must match. If the
+preset itself has changed, use Zaber Launcher for recovery and reverify; this
+interface does not reconstruct tuning by writing individual parameters from JSON.
+Copying presets within the controller avoids decimal conversion during restore.
+
+Preset actions require idle motors, a fresh reviewed readback, and no acquisition
+or retained slab ownership. Failed or partially acknowledged writes invalidate
+verification and block new motion. Refresh and inspect the backup before an
+explicit corrective operation or selection of a fully matching approved profile.
+There is no automatic retry, retuning, warning clearing, acceleration change, or
+hardware write when closing the popup. The ordinary :guilabel:`Save` button saves
+software configuration only. A new load or firmware requires renewed validation
+and an explicitly approved profile.
+
+.. note::
+
+   The stage tab's :guilabel:`Home` button moves to the configured home coordinates.
+   It does not execute Zaber hardware referencing. Reference an unhomed axis in
+   Zaber Launcher after checking the loaded servo profile and the clear travel
+   envelope. Hardware homing is not added by these preset controls.
+
 Offline deployment
 ~~~~~~~~~~~~~~~~~~
 

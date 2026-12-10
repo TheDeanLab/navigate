@@ -1,7 +1,7 @@
 .. _zaber_slab_motion:
 
-Zaber continuous-slab motion adapter
-========================================
+Zaber continuous-slab adapter
+===============================
 
 The Zaber adapter implements ``SlabStageAdapter`` and ``SlabMotionSession`` using
 the already connected :ref:`Zaber stage <zaber_stages>` device. It targets the X-MCC controller with
@@ -10,7 +10,7 @@ second time, home the motors, or change acceleration, live servo tuning, saved
 speed, encoder output, or manual-input settings.
 
 Supported scope
----------------
+-----------------
 
 The adapter prepares and executes one finite row at a time, in either direction.
 It uses a finite ``move abs <position> <velocity>`` command with no acceleration
@@ -89,7 +89,7 @@ adapter must implement ownership and recovery for both vendors; the current
 implementation does not silently coordinate unrelated controllers.
 
 Explicit motion policies
-------------------------
+--------------------------
 
 ``stage.adapter_settings`` requires these entries:
 
@@ -131,13 +131,15 @@ such as ``'1'`` and ``'2'``. ``motion.acceleration_ms`` remains an ASI profile f
 the Zaber adapter never applies it or derives an acceleration write from it.
 
 Encoder observations and remaining acquisition work
----------------------------------------------------
+-----------------------------------------------------
 
-The motion adapter deliberately reports ``supports_encoder_frame_events=False``
-and ``supports_native_raster=False``. The physical acquisition backend rejects
-it before preparing DAQ tasks or arming the camera. A supplied encoder scale or
-terminal name is a declaration, not verified output calibration. Internal
-nanometre position units are not the external quadrature-output scale.
+Without an explicit frame-source configuration, the adapter reports
+``supports_encoder_frame_events=False`` and the physical acquisition backend
+rejects it before preparing DAQ tasks or arming a camera. The opt-in NI source
+described in :ref:`zaber_slab_frames` adds finite position events. Native raster
+remains unsupported. A supplied scale or terminal name is a declaration, not
+verified output calibration. Internal position units are not the external
+quadrature-output scale.
 
 The PXI connection and terminated Y wiring are now available. Bench count tests
 on December 10, 2026 used Y only, with three 120 ohm differential terminations,
@@ -184,19 +186,15 @@ gating remain necessary; these peaks are not recommended error limits. Accelerat
 and the restored load-specific tuning were preserved. Interpolation was returned
 to 4 with output disabled after testing; production configuration was not changed.
 
-Remaining work for the separate frame-trigger integration:
+Remaining instrument qualification:
 
 1. Resolve the Y displacement discrepancy and qualify the other motor's electrical
    levels, polarity, scale and direction. Keep axis/load-specific qualification
    evidence rather than applying Y's results to X.
-2. Implement a hardware position-event source that divides encoder positions to
-   the requested image spacing and gates a finite scan window. Exclude approach,
-   startup, departure, return and reversal edges. Host polling must not generate
-   acquisition triggers. Raw A/B transitions do not satisfy the PR's one-event-
-   per-frame contract. Seven signed counts nominally represent 1.4 micrometres at
-   interpolation 100. Repeated boundary crossings must not generate duplicate
-   frames. Establish whether the installed hardware can generate the required
-   direction-aware events before selecting its implementation.
+2. Qualify the finite NI source with actual T8 signals, including stationary
+   boundary recrossings, startup, both directions, departure and return. The
+   internal electrical checks below establish NI behavior with generated
+   quadrature; they do not establish stage displacement or camera timing.
 3. Verify first/last image positions, exactly one event per frame, finite pulse
    counts, pulse width, camera exposure feedback and missing/duplicate-event
    detection at approximately 1.4 micrometres and 10 Hz (14 micrometres/second).
@@ -209,9 +207,12 @@ Remaining work for the separate frame-trigger integration:
 
 Keep quadrature A/B filtering separate from the existing ``EncoderProgram``
 frame-event input filter used for ASI signals. Filtering event pulses does not
-convert quadrature into one event per image. The engineer-reported 10 kHz limit
-also remains to be identified as an edge, cycle or fresh-position update limit;
-the configured electrical spacing does not settle that question. No 5 kHz camera
+convert quadrature into one event per image. The `Zaber protocol manual
+<https://www.zaber.com/protocol-manual>`_ specifies a 10 kHz maximum for firmware
+distance triggers. T8 quadrature has a separate throughput limit determined by
+interpolation, analog encoder pitch and minimum edge spacing. The NI source
+does not use firmware distance triggers. This distinction does not independently
+establish what the engineer's quoted limit referred to. No 5 kHz camera
 qualification has been performed.
 
 The December 10 recovery also exposed a persistence gap: sixteen Y LIVE parameters
@@ -227,8 +228,189 @@ These tasks require additional integration and physical qualification. Passing
 the motion-session software tests or a motion-only hardware run does not prove
 electrical timing, image spacing, optical accuracy or image acquisition.
 
+.. _zaber_slab_frames:
+
+Finite NI frame events (2026-12-10)
+-------------------------------------
+
+This opt-in implementation uses the existing physical-sweep interfaces and
+shared NI resource lease. It is initially restricted to a nominal rate of at
+most 10 Hz. For 1.4 micrometre image spacing, use 14 micrometres/second. An
+approved servo profile is mandatory. No encoder, acceleration, tuning, speed,
+or startup-preset setting is written by the adapter.
+
+The source operates as follows:
+
+1. A PXIe-6612 counter decodes direction from both quadrature inputs in X1 mode.
+   Its terminal-count output reloads the count through the Z-index input at
+   the fixed A-high/B-low phase. Retreating across a previous boundary counts
+   backwards; it does not produce another forward frame event.
+2. A finite counter divides these intermediate events and exports exactly the
+   requested frame budget to one reserved PXI trigger line. The first event is
+   offset into the image window, after the configured run-in distance. The
+   counter stops in hardware after the finite budget, even if motion continues.
+3. An independent X4 counter latches position at each frame event. Every
+   successive latch must advance by exactly the configured image spacing.
+   Missing reloads, duplicate events, wrong first-event offsets, incomplete
+   budgets and input-buffer failures invalidate acquisition.
+4. The existing NI executor consumes those position events and produces its
+   finite camera/illumination waveform. Camera launch, exposure feedback and
+   delivered images still require their existing independent checks. The
+   position-event signal is not itself the final camera pulse.
+
+The source starts after the other receivers and stops before their tasks are
+cleared. Cleanup allows a bounded 100 ms DMA delivery tail for the last position
+latches, checking them against the independently observed event count. An
+unconfirmed task clear retains the shared NI lease. Acceleration, live tuning
+and startup presets remain under the existing Zaber verification guard.
+
+For the 20 micrometre analog encoder pitch on the commissioned LDQ stack, a T8
+output interpolation of 2000 gives a full A/B cycle of 0.04 micrometres and an
+X4 count of 0.01 micrometres. These are digital output increments, not claims
+of mechanical accuracy. The NI source emits an intermediate event every seven
+cycles and divides by five: 35 cycles, or 140 X4 counts, per image. A 6400 ns
+T8 minimum edge interval and 1000 ns NI A/B filters retain the previously
+commissioned filter margin. The source verifies the scale against the
+controller's internal interpolation and native position conversion.
+
+The first event has up to one A/B cycle of phase uncertainty relative to the
+host-read encoder anchor. This does not accumulate between frames. A separate
+anchor tolerance also bounds encoder drift before starting motion; a changed
+anchor blocks the scan. Before anchoring, the position and stationary tolerances
+are tightened to half the remaining anchor margin after allowing one A/B cycle
+(0.03 micrometres for the example below). This waits out the approach transient
+without changing servo tuning. The evidence records the anchor, direction, cycle size
+and every latched X4 count. Absolute image registration still needs comparison
+against an independent stage-position measurement.
+
+Configuration and wiring
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Keep the existing terminated Y wiring: A+ to PXIe-6612 PFI23, B+ to PFI21, and
+encoder ground to NI digital ground. The analog encoder remains connected to
+the Zaber controller. Do not connect the physical encoder index to the NI
+source's Z input; the NI reload uses an internal signal. Camera/illumination
+outputs and feedback wiring need separate confirmation before enabling a real
+acquisition. A synthetic camera does not qualify the physical camera adapter.
+
+After separately configuring and verifying the T8 output, add this mapping to
+the stage adapter settings in the instrument profile:
+
+.. code-block:: yaml
+
+    frame_trigger:
+      encoder_port: 2
+      interpolation: 2000
+      output_width_ns: 6400
+
+Set ``stage.encoder_output`` to ``T8``, ``stage.encoder_counts_per_mm`` to
+``100000``, and the calibration's ``encoder_step_um`` to ``0.01``. Select Y as
+the fast axis for the presently wired stack. Configure the NI source under
+``daq.program`` using declared device aliases:
+
+.. code-block:: yaml
+
+    quadrature_source:
+      encoder_counter: counter/ctr4
+      position_counter: counter/ctr5
+      pulse_counter: counter/ctr0
+      pulse_counter_partner: counter/ctr1
+      a_terminal: /counter/PFI23
+      b_terminal: /counter/PFI21
+      output_terminal: /counter/PXI_Trig1
+      cycle_um: 0.04
+      spacing_um: 1.4
+      pulse_divisor: 5
+      input_filter_ns: 1000
+      anchor_tolerance_um: 0.1
+      first_distance_um: null
+      direction: 1
+
+The runtime binds ``first_distance_um`` and ``direction`` after positioning;
+leave the profile anchor null. The AO encoder input and independent position
+monitor must both select ``PXI_Trig1`` on their own boards. The four source
+counters, including the finite counter's adjacent partner, cannot also serve
+as feedback counters. Device identities are resolved by model and serial number,
+not solely by slot names. Retain the complete camera, exposure-feedback,
+illumination-inhibit and motion policies required by the existing slab profile.
+Set ``native`` to null.
+
+At this interpolation and edge width the calculated sustained T8 limit is
+1562.5 micrometres/second. Approach and return moves must also stay below that
+limit while the output is enabled. Begin commissioning with 500 micrometres/
+second approach/return speed, preserving margin for actual velocity transients;
+the 14 micrometres/second scan speed is unchanged. The adapter rejects an
+incompatible configured return speed. It does not reduce hardware acceleration
+or modify the controller's saved maximum speed to compensate.
+
+Electrical checks and limits
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On December 10, 2026, controller 157208 and the loaded Y stage (peripheral
+157459) drove the terminated T8 A/B inputs on PXIe-6612 serial 44885443. A
+PXIe-6363, serial 44718255, independently timestamped the exported PXI events.
+The source used the configuration above, 14 micrometres/second, 500 micrometres/
+second approach/return, a 140 micrometre image window and 47 micrometre run-in
+and run-out distances. The test used real motion and real NI counters; it did
+not drive camera, AO, DO or illumination outputs or capture new scope traces.
+
+Eight complete sweeps (four per direction) produced 808 events, 808 independent
+position latches and exactly 140 X4 counts for all 800 inter-frame intervals.
+Two cancellation runs each stopped at ten events, with no additional events
+during stage stopping. Ten three-second stationary holds at the run-in position
+produced zero frame events; raw position varied by one or two X4 counts
+(0.01--0.02 micrometres peak to peak). These holds do not qualify reversal at
+an image boundary.
+
+.. list-table:: Measured finite-source behavior
+   :header-rows: 1
+
+   * - Measurement
+     - Forward
+     - Reverse
+   * - Mean frame interval
+     - 99.809 ms
+     - 99.836 ms
+   * - Minimum / maximum interval
+     - 93.159 / 104.147 ms
+     - 92.590 / 103.652 ms
+   * - Maximum absolute following error in the image window
+     - 0.372 micrometres
+     - 0.341 micrometres
+   * - Maximum absolute following error over the complete move
+     - 3.401 micrometres
+     - 3.408 micrometres
+
+Following errors are asynchronous controller readbacks, whereas frame intervals
+are NI hardware timestamps. Position-triggered frames remain equally spaced
+while their time intervals vary with actual stage velocity. The first latch
+was -0.028 to +0.026 micrometres from its nominal relative NI anchor, within
+the one-cycle allowance. This is not independent absolute image registration.
+
+The real-input tests caught two issues before qualification: anchoring during
+the approach's settling tail, and a terminal-count reload offset. An initial
+internal-PXI stimulus passed, but the filtered physical PFI path produced
+120 rather than 140 X4 counts per frame; the independent position guard rejected
+it. The corrected filtered-PFI reload is ``2**32 - cycles_per_tick - 1``.
+The results above use that correction. Internal stimulus results are not a
+substitute for this physical input qualification.
+
+Full controller configuration, live tuning, startup values and acceleration
+matched their pre-test snapshots. Temporary encoder-output and knob settings
+were restored. X and Y finished homed, idle and warning-free at their original
+commanded positions, 25000 and 42500 micrometres. The application configuration
+was unchanged.
+
+Before enabling a physical acquisition, qualify the camera pulse width and
+polarity, launch and exposure feedback, delivered-image counts, independent
+inhibit behavior, first/last image registration and boundary reversals on the
+actual wiring. Repeat for X once its encoder is wired. Higher rates, native
+multirow execution and the eventual third physical axis remain unqualified.
+The current application profile remains motion-only; this opt-in source does
+not silently convert a synthetic camera into physical imaging evidence.
+
 Motion-only adapter check
--------------------------
+---------------------------
 
 On December 4, 2026, the adapter completed eight finite motion sessions on
 controller 157208 with peripherals 157460 and 157459: each motor, both directions,

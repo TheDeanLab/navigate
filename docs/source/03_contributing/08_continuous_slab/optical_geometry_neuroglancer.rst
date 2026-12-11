@@ -256,8 +256,9 @@ single slice layout, hide unneeded strip layers, or zoom in. In
 :guilabel:`Settings`, :guilabel:`Show chunk statistics` distinguishes pending
 or failed requests from loaded chunks. A loaded dark region is different from
 an unloaded region. Overlaps are not fused: the opaque foreground strip may
-cover signal in another strip. Multiscale overview generation and optical
-reconstruction of older acquisitions remain separate work.
+cover signal in another strip. Multiscale overview generation and overlap
+fusion remain separate work. The separate derived-optics workflow below can
+change the camera geometry used to view an older acquisition.
 
 .. _slab_neuroglancer_missing_optics:
 
@@ -274,8 +275,142 @@ afterward changes future plans; it does not rewrite the saved acquisition.
 A single global registration is not a general repair for this error across
 multiple heights. It would transform the camera vectors and the stage's row and
 height displacements together, even though only the camera sampling basis was
-wrong. Such data need an explicitly versioned, derived reconstruction that uses
-measured optical geometry while preserving the acquired trajectory and placing
-each strip separately. The current viewer does not silently apply this override.
-Preserve the raw data and original metadata, and label an uncorrected view as
-approximate rather than presenting a nominal angle as a measured calibration.
+wrong. Use a separate derived-optics reconstruction to replace the camera row
+and column vectors independently within each recorded strip.
+
+.. _slab_neuroglancer_derived_optics:
+
+Create a separate optical reconstruction
+--------------------------------------------
+
+This workflow writes a named package under
+:file:`reconstructions/<reconstruction-name>/` inside the acquisition folder.
+It leaves the original :file:`visualization/neuroglancer/` package and frozen
+acquisition metadata intact. The new package records its source acquisition
+identity, separate optical assumptions, timing profile, and omitted strips.
+Existing output names are not overwritten.
+
+The reconstruction is an affine view of the raw pixels: Neuroglancer applies
+the transform while drawing. It does not create a resampled Cartesian image
+volume, copy the full pixel array, or fuse overlaps. Keep the reconstruction
+inside its acquisition folder when moving the dataset; it still reads those raw
+images. Neither export nor viewing initializes microscope devices.
+
+For each strip, the reconstruction retains the recorded origin, fast direction,
+encoder spacing, frame count, stage row and height positions, speed, valid-frame
+interval, and image crop. It replaces only the camera pixel vectors. Camera
+centers and image dimensions must match the source. The launcher recomputes the
+derived transforms from the verified acquisition and separate optical document,
+instead of trusting edited matrices in a viewer-state file. The ordinary viewer
+export continues to reject changes to the frozen optical geometry.
+
+Prepare a separate versioned optical JSON document for the acquisition's views.
+Use measured geometry when available. For a nominal geometry, keep its
+qualification status :code:`nominal` and state which angle and camera signs are
+assumptions. The current left-illumination/right-detection preset uses a camera
+row at −45 degrees from specimen +X toward +Z, zero camera roll, and explicit
+row and column signs of +1. This choice does not establish the physical camera
+polarity from the arm labels. At 0.2337 µm pixels, the nominal vectors are::
+
+   camera row:    (+0.165250854763, 0, -0.165250854763) µm/pixel
+   camera column: (0, +0.2337, 0) µm/pixel
+
+After saving the optical document, create and launch a named reconstruction::
+
+   PYTHONPATH=src python -m navigate.model.slab_neuroglancer \
+       /path/to/acquisition --export \
+       --derive-optics /path/to/nominal45-optics.json \
+       --reconstruction-name nominal45-20261211 --skip-incomplete
+
+Omit :code:`--skip-incomplete` to require a complete acquisition. Include it only
+when intentionally viewing the verified completed subset; missing strips remain
+explicitly listed. Add :code:`--profile /path/to/reconstruction-profile.json`
+for an acquisition-bound timing and saved-image orientation profile. Its
+registration matrix must be identity: this camera-basis-only workflow rejects
+an additional global registration that would move the recorded stage placement.
+Without a physical timing profile, the geometric preview retains the assumed
+global exposure timing and zero-latency warnings described in
+:ref:`slab_neuroglancer_launch`.
+
+To create the package without starting a viewer, use the Python interface::
+
+   PYTHONPATH=src python - <<'PY'
+   import json
+   from pathlib import Path
+   from navigate.model.slab_neuroglancer import export_optical_reconstruction
+
+   source = Path("/path/to/acquisition")
+   optics = json.loads(Path("/path/to/nominal45-optics.json").read_text())
+   package = export_optical_reconstruction(
+       source,
+       "nominal45-20261211",
+       optics,
+       incomplete_policy="skip",
+   )
+   print(package)
+   PY
+
+Reopen that package by passing its directory, rather than the acquisition root::
+
+   PYTHONPATH=src python -m navigate.model.slab_neuroglancer \
+       /path/to/acquisition/reconstructions/nominal45-20261211
+
+The launcher normally opens the public Neuroglancer client. Use
+:code:`--no-browser` to print the viewer link without opening a browser, or
+:code:`--viewer-url http://localhost:PORT` for an already running, self-hosted
+client. The source service remains read-only and local. Stop it with
+:kbd:`Ctrl+C` when finished to release the acquisition lease.
+
+Interpret changed coverage carefully
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Replacing the camera geometry changes the reconstructed footprint, not the
+physical trajectory that was acquired. It cannot recover missing planes or
+make a previously chosen height spacing appropriate for the new geometry.
+
+For the 2026-12-11 acquisition, the eight completed strips contain 9,608 frames
+at two rows and four heights. Their absolute height targets remain −35499,
+−35125, −34750, and −34375 µm, with increments of 374, 375, and 375 µm.
+The two empty strips at the last planned height are omitted. With the nominal
+45-degree row vector, 2304 camera rows span approximately 380.573 µm between
+their outer pixel centers in specimen Z. Adjacent heights therefore overlap by
+only about 5.6–6.6 µm under these assumptions. The wider overlap implied by the
+old orthogonal camera basis must not be retained as a coverage claim.
+
+Check identifiable structures in individual strips and their overlaps before
+using a nominal reconstruction for measurements. Successful rendering verifies
+the software's application of the chosen geometry; it does not turn assumed
+camera orientation, timing, or registration into measured calibration.
+
+.. _slab_neuroglancer_nominal45_qualification:
+
+2026-12-11 nominal reconstruction check
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The physical acquisition received a separate
+:file:`20261211/reconstructions/nominal45-20261211/` package using the nominal
+vectors above. It contains eight completed strips and explicitly omits the two
+empty strips at the last planned height. Its approximately 100 KB of derived
+metadata references the original pixels; no image resampling or overlap fusion
+was performed.
+
+In the official Neuroglancer 2.41.2 client served locally, an XZ view at
+specimen Y = −421 µm and Z = −691 µm rendered the first strip with the expected
+45-degree shear. The second row also rendered tissue at Y = +421 µm and
+Z = −691 µm. The last acquired strip rendered its near-background signal at
+Y = +421 µm and Z = +433 µm. No browser errors were observed during these checks.
+The four acquired heights' oblique bounding boxes retained their recorded height
+offsets. An independent transform check found image-center
+positions differed from the original viewer by at most 2.84 × 10⁻¹⁴ µm,
+consistent with floating-point rounding rather than a translated trajectory.
+
+Before/after checks preserved all 28,925 existing file-stat records and 100
+metadata SHA256 hashes. This is not a full checksum of the 169 GiB raw image
+payload. The derived view remains labelled nominal: increasing camera row is
+assumed to point toward +specimen X and −specimen Z, and increasing camera column
+is assumed to point toward +specimen Y. This rendering check does not measure
+those polarities or correct unmeasured rolling-row timing.
+
+The package's :file:`verification/` directory retains the browser screenshots,
+pre-reconstruction source baseline, and comparison results separately from the
+viewer metadata. This audit evidence does not contain another raw image volume.

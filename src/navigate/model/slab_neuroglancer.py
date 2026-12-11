@@ -34,6 +34,10 @@ from navigate.model.slab_export import (
     synthetic_reconstruction_profile,
 )
 from navigate.model.slab_reader import SavedSlab, SavedSweep, open_saved_slab
+from navigate.model.slab_manifest import plan_to_dict
+from navigate.tools.slab_derived_optics import DerivedOpticalGeometry
+from navigate.tools.slab_geometry import SweepPlan
+from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
 from navigate.tools.slab_reconstruction import (
     ReconstructionCalibration,
     SweepTiming,
@@ -45,6 +49,7 @@ _DATA_ROOT = "__NAVIGATE_DATA_ROOT__"
 _DIMENSIONS = {axis: [1e-6, "m"] for axis in "xyz"}
 _INPUT_DIMENSIONS = {axis: [1e-6, "m"] for axis in ("frame", "row", "column")}
 _SCHEMA = "navigate.neuroglancer"
+_DERIVED_SCHEMA = "navigate.neuroglancer.optical-reconstruction"
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -116,9 +121,16 @@ def _default_profile(source: SavedSlab) -> tuple[ReconstructionProfile, list[str
     )
 
 
-def _describe(saved: SavedSweep, profile: ReconstructionProfile) -> dict[str, Any]:
+def _describe(
+    saved: SavedSweep,
+    profile: ReconstructionProfile,
+    *,
+    sweep: SweepPlan | None = None,
+) -> dict[str, Any]:
     """Describe a cropped Zarr source, including the voxel-center convention."""
-    transform = SweepTransform(saved.sweep, profile.calibration_for(saved.sweep))
+    transform = SweepTransform(
+        saved.sweep if sweep is None else sweep, profile.calibration_for(saved.sweep)
+    )
     if transform.affine_xyz_from_zyx is None:
         raise ValueError(
             "Exact grouped row timing is nonaffine; provide an explicitly assumed "
@@ -151,7 +163,12 @@ def _describe(saved: SavedSweep, profile: ReconstructionProfile) -> dict[str, An
     }
 
 
-def _state(descriptions: list[dict[str, Any]], warnings: list[str]) -> dict[str, Any]:
+def _state(
+    descriptions: list[dict[str, Any]],
+    warnings: list[str],
+    *,
+    derived_geometry_id: str | None = None,
+) -> dict[str, Any]:
     """Create standard viewer state with one separately inspectable layer per strip."""
     # All strips from the same camera/channel must display identical intensities
     # identically. Independent auto-contrast would introduce artificial seams.
@@ -204,6 +221,7 @@ def _state(descriptions: list[dict[str, Any]], warnings: list[str]) -> dict[str,
         "layout": "4panel",
         "layers": layers,
         "title": "Navigate slab"
+        + (f" — derived optics: {derived_geometry_id}" if derived_geometry_id else "")
         + (" — approximate/incomplete preview" if warnings else ""),
     }
 
@@ -271,6 +289,125 @@ def export_neuroglancer(
     pathlib.Path
         Package directory under the acquisition's visualization directory.
     """
+    return _export_package(source_dir, profile, optical_geometry, incomplete_policy)
+
+
+def export_optical_reconstruction(
+    source_dir: str | Path,
+    reconstruction_name: str,
+    optical_geometry: dict[str, Any],
+    profile: ReconstructionProfile | None = None,
+    *,
+    incomplete_policy: str = "error",
+) -> Path:
+    """Save separate camera-basis reconstruction metadata over unchanged raw pixels.
+
+    Parameters
+    ----------
+    source_dir : str or pathlib.Path
+        Original acquisition directory or manifest.
+    reconstruction_name : str
+        New directory name under the acquisition's ``reconstructions`` folder.
+    optical_geometry : dict
+        Explicit optical authoring document, including qualification and signs.
+        Only row and column sampling vectors may change; centers remain frozen.
+    profile : ReconstructionProfile, optional
+        Acquisition-bound timing and saved-image orientation. Registration must
+        be identity so stage placement is not transformed a second time.
+    incomplete_policy : {'error', 'skip'}
+        Reject incomplete acquisition or explicitly retain its completed subset.
+
+    Returns
+    -------
+    pathlib.Path
+        Separate derived package. Pixels are neither copied nor resampled.
+    """
+    if (
+        not isinstance(reconstruction_name, str)
+        or not reconstruction_name.strip()
+        or reconstruction_name.startswith(".")
+        or Path(reconstruction_name).name != reconstruction_name
+        or "\\" in reconstruction_name
+    ):
+        raise ValueError("Reconstruction name must be a single new directory name")
+    geometry = OpticalGeometryDocument.from_dict(optical_geometry)
+    return _export_package(
+        source_dir,
+        profile,
+        None,
+        incomplete_policy,
+        derived_geometry=geometry,
+        reconstruction_name=reconstruction_name,
+    )
+
+
+def _derived_warnings(
+    source: SavedSlab,
+    profile: ReconstructionProfile,
+    derived: DerivedOpticalGeometry,
+) -> list[str]:
+    """Validate camera-only derivation and retain its independent provenance."""
+    if derived.source_manifest_identity != source.manifest.identity_hash:
+        raise ValueError("Derived optical geometry belongs to another acquisition")
+    if any(
+        not np.array_equal(b.calibration.registration_xyz, np.eye(4))
+        for b in profile.bindings
+    ):
+        raise ValueError(
+            "Derived optics requires identity registration to preserve stage positions"
+        )
+    views = derived.geometry.to_dict()["views"]
+    serial = source.manifest.confirmed_context.get("camera_serial")
+    if len(views) == 1 and serial is not None and views[0]["camera_identity"]:
+        if views[0]["camera_identity"] != str(serial):
+            raise ValueError(
+                "Derived optical camera identity differs from acquired camera"
+            )
+    warnings = [
+        "Separate derived optical reconstruction: camera sampling vectors changed; "
+        "recorded strip origins and stage trajectory preserved. No replanning, "
+        "pixel resampling, or overlap fusion.",
+    ]
+    for view in views:
+        status = view["qualification"]["status"]
+        if status != "measured":
+            warnings.append(
+                f"Derived optics for {view['view_id']} is {status}, not measured; "
+                "angle, camera polarity and pixel scale require physical qualification."
+            )
+    return warnings
+
+
+def _descriptions(
+    source: SavedSlab,
+    profile: ReconstructionProfile,
+    derived: DerivedOpticalGeometry | None = None,
+) -> list[dict[str, Any]]:
+    """Recompute strip transforms, applying derived optics only when explicit."""
+    return [
+        _describe(
+            saved,
+            profile,
+            sweep=(
+                None
+                if derived is None
+                else derived.apply(saved.sweep, source.manifest.plan.calibration)
+            ),
+        )
+        for saved in source.sweeps
+    ]
+
+
+def _export_package(
+    source_dir: str | Path,
+    profile: ReconstructionProfile | None,
+    optical_geometry: dict[str, Any] | None,
+    incomplete_policy: str,
+    *,
+    derived_geometry: OpticalGeometryDocument | None = None,
+    reconstruction_name: str | None = None,
+) -> Path:
+    """Publish a frozen or explicitly derived package without touching acquisition files."""
     if incomplete_policy not in ("error", "skip"):
         raise ValueError("incomplete_policy must be error or skip")
     with open_saved_slab(
@@ -291,6 +428,13 @@ def export_neuroglancer(
             raise ValueError(
                 "Profile bindings must exactly cover planned views/channels"
             )
+        derived = (
+            None
+            if derived_geometry is None
+            else DerivedOpticalGeometry(source.manifest.identity_hash, derived_geometry)
+        )
+        if derived is not None:
+            warnings.extend(_derived_warnings(source, profile, derived))
         if any(b.calibration.timing.provenance == "assumed" for b in profile.bindings):
             warnings.append(
                 "Timing includes assumptions; this is not measured optical reconstruction."
@@ -299,9 +443,9 @@ def export_neuroglancer(
             warnings.append(
                 f"Incomplete acquisition; omitted sweeps {list(source.skipped_sweep_indices)}"
             )
-        descriptions = [_describe(s, profile) for s in source.sweeps]
+        descriptions = _descriptions(source, profile, derived)
         document = {
-            "schema": _SCHEMA,
+            "schema": _SCHEMA if derived is None else _DERIVED_SCHEMA,
             "schema_version": 1,
             "source_root": "../..",
             "source_manifest_identity": source.manifest.identity_hash,
@@ -313,9 +457,19 @@ def export_neuroglancer(
             "warnings": warnings,
             "sources": descriptions,
         }
+        if derived is not None:
+            document["derivation_fingerprint"] = derived.fingerprint
         files = {
             "sources.json": _json_bytes(document),
-            "state.template.json": _json_bytes(_state(descriptions, warnings)),
+            "state.template.json": _json_bytes(
+                _state(
+                    descriptions,
+                    warnings,
+                    derived_geometry_id=(
+                        derived.geometry.to_dict()["geometry_id"] if derived else None
+                    ),
+                )
+            ),
             "calibration.json": _json_bytes(source.manifest.plan.calibration.to_dict()),
             "reconstruction-profile.json": _json_bytes(profile.to_dict()),
             "optical-geometry.json": _json_bytes(optical_geometry),
@@ -336,10 +490,24 @@ def export_neuroglancer(
                 + "\n"
             ).encode(),
         }
-        parent = source.root / "visualization"
+        if derived is not None:
+            files["derivation.json"] = _json_bytes(derived.to_dict())
+            files["source-plan.json"] = _json_bytes(plan_to_dict(source.manifest.plan))
+            files["README.txt"] = files["README.txt"].replace(
+                b"/path/to/acquisition\n",
+                b"/path/to/acquisition/reconstructions/NAME\n",
+                1,
+            )
+        parent = source.root / (
+            "visualization" if derived is None else "reconstructions"
+        )
+        if derived is not None and parent.resolve() != parent:
+            raise ValueError(
+                "Reconstruction directory must remain inside the acquisition"
+            )
         parent.mkdir(exist_ok=True)
-        output = parent / "neuroglancer"
-        if output.exists():
+        output = parent / ("neuroglancer" if derived is None else reconstruction_name)
+        if output.exists() or output.is_symlink():
             raise FileExistsError(
                 "Neuroglancer package already exists; preserve or remove it explicitly"
             )
@@ -409,14 +577,28 @@ def start_viewer(
     if (package / "slab_manifest.json").is_file():
         package = package / "visualization" / "neuroglancer"
     document = json.loads((package / "sources.json").read_text())
-    if document.get("schema") != _SCHEMA or document.get("schema_version") != 1:
+    if (
+        document.get("schema") not in (_SCHEMA, _DERIVED_SCHEMA)
+        or type(document.get("schema_version")) is not int
+        or document.get("schema_version") != 1
+    ):
         raise ValueError("Unsupported Neuroglancer package")
+    is_derived = document["schema"] == _DERIVED_SCHEMA
+    if document.get("incomplete_policy") not in ("error", "skip"):
+        raise ValueError("Unsupported viewer incomplete policy")
     if document.get("source_root") != "../..":
         raise ValueError("Package source root must be its enclosing acquisition")
     root = (package / document["source_root"]).resolve()
-    if package != root / "visualization" / "neuroglancer":
+    if is_derived:
+        valid_location = (
+            package.parent == root / "reconstructions"
+            and not package.name.startswith(".")
+        )
+    else:
+        valid_location = package == root / "visualization" / "neuroglancer"
+    if not valid_location:
         raise ValueError(
-            "Package must remain under its acquisition/visualization directory"
+            "Package must remain in its acquisition visualization or reconstructions directory"
         )
     source = None
     server = None
@@ -440,11 +622,30 @@ def start_viewer(
         )
         if profile.source_manifest_identity != source.manifest.identity_hash:
             raise ValueError("Reconstruction profile belongs to another acquisition")
+        keys = {(s.view.view_id, s.channel) for s in source.manifest.plan.sweeps}
+        if {(b.view_id, b.channel_id) for b in profile.bindings} != keys:
+            raise ValueError(
+                "Profile bindings must exactly cover planned views/channels"
+            )
         geometry = json.loads((package / "optical-geometry.json").read_text())
         _, warnings = _optical_snapshot(source, geometry)
         if profile.profile_id == "geometric-preview-assumed-global-timing":
             _, physical_warnings = _default_profile(source)
             warnings = physical_warnings + warnings
+        derived = None
+        if is_derived:
+            derived = DerivedOpticalGeometry.from_dict(
+                json.loads((package / "derivation.json").read_text())
+            )
+            if document.get("derivation_fingerprint") != derived.fingerprint:
+                raise ValueError(
+                    "Derived optical geometry fingerprint differs from package"
+                )
+            if json.loads((package / "source-plan.json").read_text()) != json.loads(
+                _json_bytes(plan_to_dict(source.manifest.plan))
+            ):
+                raise ValueError("Derived source plan differs from frozen acquisition")
+            warnings.extend(_derived_warnings(source, profile, derived))
         if any(b.calibration.timing.provenance == "assumed" for b in profile.bindings):
             warnings.append(
                 "Timing includes assumptions; this is not measured optical reconstruction."
@@ -461,7 +662,7 @@ def start_viewer(
             raise ValueError(
                 "Viewer provenance or qualification warnings differ from verified source"
             )
-        expected = [_describe(s, profile) for s in source.sweeps]
+        expected = _descriptions(source, profile, derived)
         if expected != document["sources"]:
             raise ValueError(
                 "Viewer sources or transforms differ from verified acquisition"
@@ -596,7 +797,13 @@ def start_viewer(
         data_url = f"http://127.0.0.1:{server.server_port}{prefix}"
         # Rebuild from verified descriptors rather than trusting executable URLs
         # or shader code in a modified state template.
-        state = _state(expected, document["warnings"])
+        state = _state(
+            expected,
+            document["warnings"],
+            derived_geometry_id=(
+                derived.geometry.to_dict()["geometry_id"] if derived else None
+            ),
+        )
         for layer in state["layers"]:
             layer["source"]["url"] = layer["source"]["url"].replace(
                 _DATA_ROOT, data_url
@@ -648,6 +855,15 @@ def main(argv: list[str] | None = None) -> int:
         help="Acquisition-bound reconstruction profile JSON for export",
     )
     parser.add_argument(
+        "--derive-optics",
+        type=Path,
+        help="Explicit optical geometry JSON for a separate derived reconstruction",
+    )
+    parser.add_argument(
+        "--reconstruction-name",
+        help="New name under SOURCE/reconstructions; requires --derive-optics",
+    )
+    parser.add_argument(
         "--viewer-url",
         default=_VIEWER,
         help="Neuroglancer client URL (may be self-hosted)",
@@ -655,6 +871,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.profile is not None and not args.export:
         parser.error("--profile requires --export")
+    if args.derive_optics is not None and (
+        not args.export or args.reconstruction_name is None
+    ):
+        parser.error("--derive-optics requires --export and --reconstruction-name")
+    if args.reconstruction_name is not None and args.derive_optics is None:
+        parser.error("--reconstruction-name requires --derive-optics")
     stopped = threading.Event()
 
     def request_stop(_signum: int, _frame: Any) -> None:
@@ -677,11 +899,19 @@ def main(argv: list[str] | None = None) -> int:
                     json.loads(args.profile.read_text())
                 )
             )
-            package = export_neuroglancer(
-                package,
-                profile,
-                incomplete_policy="skip" if args.skip_incomplete else "error",
-            )
+            incomplete_policy = "skip" if args.skip_incomplete else "error"
+            if args.derive_optics is None:
+                package = export_neuroglancer(
+                    package, profile, incomplete_policy=incomplete_policy
+                )
+            else:
+                package = export_optical_reconstruction(
+                    package,
+                    args.reconstruction_name,
+                    json.loads(args.derive_optics.read_text()),
+                    profile,
+                    incomplete_policy=incomplete_policy,
+                )
         service = start_viewer(
             package, open_browser=not args.no_browser, viewer_url=args.viewer_url
         )

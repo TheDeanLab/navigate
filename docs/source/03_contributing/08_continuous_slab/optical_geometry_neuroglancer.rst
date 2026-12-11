@@ -61,6 +61,8 @@ from the saved simulator configuration. Physical data without an explicit
 reconstruction profile uses an explicitly labelled assumed-global timing model;
 this is not an optical or camera-timing qualification.
 
+.. _slab_neuroglancer_launch:
+
 Save and open a viewer
 ----------------------
 
@@ -88,6 +90,12 @@ use an acquisition-bound timing and registration profile. Existing viewer
 packages are not silently overwritten. Stop a standalone launcher with
 :kbd:`Ctrl+C`.
 
+Large acquisitions may take time to verify before the browser opens. On systems
+with SIGTERM, stopping the launcher during this preparation also releases its
+dataset lease, just as stopping an active viewer does. Wait for
+:guilabel:`Stop viewer` to confirm shutdown before resuming acquisition. Closing
+the browser tab alone does not cancel preparation or release that lease.
+
 The launcher serves verified completed strips through a read-only localhost
 service. It does not initialize microscope devices. Keep that process running
 while browsing. The initial implementation loads the public Neuroglancer client
@@ -114,6 +122,14 @@ without duplicating the full-resolution raw image data or changing raw metadata.
 It preserves camera dtype and excludes padding and coverage crop from the
 exposed source.
 
+Strips from the same camera view and channel share one initial display contrast
+range. The range combines bounded pixel samples across their rows and heights,
+so identical stored intensities display identically in neighboring strips.
+Different views and channels retain separate ranges. This prevents independent
+automatic contrast from creating artificial brightness seams; it does not
+normalize the data or fuse overlapping strips. To compare an overlap, toggle
+the individual strip layers or use the same manual contrast range for each.
+
 The exporter rejects incomplete acquisitions by default. Explicit completed-strip
 subset viewing records omissions; missing regions must not silently appear as
 valid black tissue. Conflicting attempts and unverified cleanup are not silently
@@ -134,3 +150,132 @@ Software validation uses synthetic forward/reverse, multi-row, multi-height
 acquisitions and checks saved pixels, per-strip transforms, server responses,
 source identity, and failure handling. These tests do not qualify the optical
 geometry of a physical microscope.
+
+.. _slab_neuroglancer_synthetic_validation:
+
+Reproduce the synthetic geometry check
+------------------------------------------
+
+The analytic test specimen contains a spatial intensity ramp, four bright beads,
+and bars crossing strip boundaries. It is sampled in specimen XYZ coordinates
+before passing through the simulated camera, normal acquisition coordinator,
+and disk writer. No physical devices are opened or moved.
+
+From the repository root, with the development environment active, run::
+
+   PYTHONPATH=src python -m pytest -p no:cov -o addopts= \
+       test/model/test_slab_neuroglancer_landmarks.py
+
+To retain a fresh pair of acquisitions for browsing, run::
+
+   PYTHONPATH=src python - <<'PY'
+   from pathlib import Path
+   from tempfile import mkdtemp
+   from test.model.test_slab_neuroglancer_landmarks import create_landmark_run
+
+   root = Path(mkdtemp(prefix="navigate-viewer-landmarks-"))
+   for name, direction in (("forward", 1), ("reverse", -1)):
+       acquisition = root / name
+       create_landmark_run(acquisition, direction)
+       print(acquisition)
+   PY
+
+Each printed directory has two spatial rows and two heights: four strips of
+23 frames, with 32 camera rows and 48 columns per frame. Open each printed
+directory with :command:`navigate-slab-view` or the source-checkout command
+in :ref:`slab_neuroglancer_launch`. Stop one viewer before opening
+the other through the Continuous Slab popup.
+
+Set the Neuroglancer specimen coordinates to these slice positions. The listed
+points are the bead centers in micrometers; coarse sampling can place a brightest
+voxel slightly away from the mathematical center.
+
+.. list-table:: Expected bead positions in orthogonal slices
+   :header-rows: 1
+   :widths: 20 25 55
+
+   * - Slice
+     - Fixed coordinate (µm)
+     - Bead centers in the displayed plane (µm)
+   * - XY
+     - Z = −7
+     - (X, Y) = (−4, −16), (+4, +16)
+   * - XY
+     - Z = +7
+     - (X, Y) = (+4, −16), (−4, +16)
+   * - XZ
+     - Y = −16
+     - (X, Z) = (−4, −7), (+4, +7)
+   * - XZ
+     - Y = +16
+     - (X, Z) = (+4, −7), (−4, +7)
+
+All four beads have the same specimen coordinates in forward and reverse scans.
+No single ordinary XY or XZ slice contains all four non-coplanar centers. At
+Y = 0 the row fields overlap; the crossing bars, rather than the beads, reveal
+whether that overlap is positioned consistently.
+
+The expected geometry is deliberately asymmetric:
+
+* One camera-row increment adds approximately (+0.707107, 0, −0.707107) µm
+  to specimen XYZ. Therefore the oblique strip edges in XZ have slope
+  ``ΔX/ΔZ = −1`` in both scan directions.
+* One frame increment adds (+2, 0, 0) µm in the forward acquisition and
+  (−2, 0, 0) µm in reverse. Reversing the scan must not reverse the camera-row
+  shear or exchange the spatial rows and heights.
+* Adjacent row origins differ by (0, 32, 0) µm. Adjacent height origins differ
+  by approximately (0, 0, 13.372583) µm.
+
+The tests compare every saved pixel and every exported voxel-center coordinate
+against an independent analytic formula. They also locate bead peaks in the
+saved pixels and require both the absolute position error and the forward/reverse
+peak difference to remain below 1.5 µm, appropriate to the 2 µm frame pitch and
+1 µm camera pixels. Numeric agreement is separate from a browser rendering check.
+
+On 2026-12-11, both fixtures were also rendered in the official Neuroglancer
+2.41.2 client served locally. Forward inspection included XZ at Y = −16 and
+XY at Z = −7; reverse inspection included XZ at Y = −16 and Y = +16. The
+beads occupied the expected specimen positions, and the oblique strip edges
+retained the same shear direction. Across the saved arrays, bead localization
+errors were at most 0.902 µm and the forward/reverse peak difference was
+0.985 µm. These observations do not establish the optical calibration of a
+real instrument.
+
+A separate read-only check of the 2026-12-11 physical acquisition rendered
+recorded tissue from its eight completed strips (two rows at four heights,
+9,608 frames). The two strips at the last planned height were empty after an
+``Unconfirmed X busy response: ':A'`` failure and were explicitly omitted.
+The package retained its incomplete-coverage and assumed-timing warnings.
+Its frozen camera basis was orthogonal and unqualified; this check verified
+image delivery and faithful placement under that saved basis, not a physical
+45-degree reconstruction. No raw images or acquisition metadata were changed.
+
+Full-resolution overview browsing of that acquisition approached the client's
+default 1 GB GPU cache limit. If an overview remains partially drawn, choose a
+single slice layout, hide unneeded strip layers, or zoom in. In
+:guilabel:`Settings`, :guilabel:`Show chunk statistics` distinguishes pending
+or failed requests from loaded chunks. A loaded dark region is different from
+an unloaded region. Overlaps are not fused: the opaque foreground strip may
+cover signal in another strip. Multiscale overview generation and optical
+reconstruction of older acquisitions remain separate work.
+
+.. _slab_neuroglancer_missing_optics:
+
+Viewing older data without the correct optical geometry
+------------------------------------------------------------
+
+A successful image display does not establish a correct shear. Check the saved
+calibration vectors and optical qualification status before interpreting a
+physical acquisition. An acquisition made with an aligned or otherwise
+unqualified camera basis retains that basis in its frozen plan, even if the
+microscope actually used oblique detection. Entering 45 degrees in the GUI
+afterward changes future plans; it does not rewrite the saved acquisition.
+
+A single global registration is not a general repair for this error across
+multiple heights. It would transform the camera vectors and the stage's row and
+height displacements together, even though only the camera sampling basis was
+wrong. Such data need an explicitly versioned, derived reconstruction that uses
+measured optical geometry while preserving the acquired trajectory and placing
+each strip separately. The current viewer does not silently apply this override.
+Preserve the raw data and original metadata, and label an uncorrected view as
+approximate rather than presenting a nominal angle as a measured calibration.

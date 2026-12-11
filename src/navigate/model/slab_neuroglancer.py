@@ -153,6 +153,17 @@ def _describe(saved: SavedSweep, profile: ReconstructionProfile) -> dict[str, An
 
 def _state(descriptions: list[dict[str, Any]], warnings: list[str]) -> dict[str, Any]:
     """Create standard viewer state with one separately inspectable layer per strip."""
+    # All strips from the same camera/channel must display identical intensities
+    # identically. Independent auto-contrast would introduce artificial seams.
+    ranges: dict[tuple[str, str], list[float]] = {}
+    for source in descriptions:
+        key = source["view_id"], source["channel_id"]
+        low, high = source["contrast_range"]
+        if key not in ranges:
+            ranges[key] = [low, high]
+        else:
+            ranges[key][0] = min(ranges[key][0], low)
+            ranges[key][1] = max(ranges[key][1], high)
     layers, corners = [], []
     for source in descriptions:
         matrix = np.asarray(source["matrix"])
@@ -174,7 +185,11 @@ def _state(descriptions: list[dict[str, Any]], warnings: list[str]) -> dict[str,
                     },
                 },
                 "shader": "#uicontrol invlerp intensity\nvoid main() { emitGrayscale(intensity()); }",
-                "shaderControls": {"intensity": {"range": source["contrast_range"]}},
+                "shaderControls": {
+                    "intensity": {
+                        "range": list(ranges[source["view_id"], source["channel_id"]])
+                    }
+                },
                 "opacity": 1,
                 "visible": True,
             }
@@ -403,14 +418,16 @@ def start_viewer(
         raise ValueError(
             "Package must remain under its acquisition/visualization directory"
         )
-    source = open_saved_slab(
-        root,
-        incomplete_policy=(
-            "skip" if document["incomplete_policy"] == "skip" else "reject"
-        ),
-    )
+    source = None
     server = None
+    thread = None
     try:
+        source = open_saved_slab(
+            root,
+            incomplete_policy=(
+                "skip" if document["incomplete_policy"] == "skip" else "reject"
+            ),
+        )
         if source.manifest.identity_hash != document["source_manifest_identity"]:
             raise ValueError("Acquisition identity differs from viewer package")
         if (
@@ -458,6 +475,14 @@ def start_viewer(
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_args: Any) -> None:
                 pass
+
+            def handle(self) -> None:
+                try:
+                    super().handle()
+                except (BrokenPipeError, ConnectionResetError):
+                    # Moving through a volume cancels obsolete browser requests.
+                    # A disconnected reader is not a failed source chunk.
+                    self.close_connection = True
 
             def end_headers(self) -> None:
                 # Zarr discovery probes missing metadata (e.g. zarr.json) before
@@ -558,12 +583,13 @@ def start_viewer(
                                 tuple(slice(0, b - a) for a, b in zip(starts, stops))
                             ] = pixels
                             data = payload.tobytes(order="C")
-                        self._send(data, "application/octet-stream")
                     except (ValueError, OSError, RuntimeError):
                         # Missing Zarr chunks are normally interpreted as fill
                         # values. A verified source that changes must instead
                         # surface as a failed request, never a fabricated black tile.
                         self.send_error(500, "Verified source could not be read")
+                        return
+                    self._send(data, "application/octet-stream")
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         server.daemon_threads = False
@@ -588,9 +614,22 @@ def start_viewer(
             webbrowser.open(url)
         return service
     except BaseException:
-        if server is not None:
-            server.server_close()
-        source.close()
+        try:
+            if server is not None:
+                # Opening the browser can fail or be interrupted after serving
+                # starts. Stop readers before releasing their source lease.
+                # shutdown() blocks forever if thread.start() itself failed.
+                running = thread is not None and thread.is_alive()
+                try:
+                    if running:
+                        server.shutdown()
+                finally:
+                    server.server_close()
+                    if running:
+                        thread.join()
+        finally:
+            if source is not None:
+                source.close()
         raise
 
 
@@ -614,33 +653,48 @@ def main(argv: list[str] | None = None) -> int:
         help="Neuroglancer client URL (may be self-hosted)",
     )
     args = parser.parse_args(argv)
-    package = args.source
-    if args.export:
-        profile = (
-            None
-            if args.profile is None
-            else ReconstructionProfile.from_dict(json.loads(args.profile.read_text()))
-        )
-        package = export_neuroglancer(
-            package,
-            profile,
-            incomplete_policy="skip" if args.skip_incomplete else "error",
-        )
-    elif args.profile is not None:
+    if args.profile is not None and not args.export:
         parser.error("--profile requires --export")
-    service = start_viewer(
-        package, open_browser=not args.no_browser, viewer_url=args.viewer_url
-    )
     stopped = threading.Event()
-    previous_sigterm = signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+
+    def request_stop(_signum: int, _frame: Any) -> None:
+        # Export and source verification can hold a lease for a long time before
+        # a server exists. Unwind their context managers, too, rather than using
+        # SIGTERM's default immediate exit and stranding .slab-owner.
+        if not stopped.is_set():
+            stopped.set()
+            raise KeyboardInterrupt
+
+    previous_sigterm = signal.signal(signal.SIGTERM, request_stop)
+    service = None
     try:
+        package = args.source
+        if args.export:
+            profile = (
+                None
+                if args.profile is None
+                else ReconstructionProfile.from_dict(
+                    json.loads(args.profile.read_text())
+                )
+            )
+            package = export_neuroglancer(
+                package,
+                profile,
+                incomplete_policy="skip" if args.skip_incomplete else "error",
+            )
+        service = start_viewer(
+            package, open_browser=not args.no_browser, viewer_url=args.viewer_url
+        )
         print(service.url, flush=True)
         stopped.wait()
     except KeyboardInterrupt:
         return 0
     finally:
-        signal.signal(signal.SIGTERM, previous_sigterm)
-        service.close()
+        try:
+            if service is not None:
+                service.close()
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
     return 0
 
 

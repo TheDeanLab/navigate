@@ -1,6 +1,7 @@
 """Read-only Neuroglancer packages, signed geometry and bounded HTTP pixel access."""
 
 from dataclasses import replace
+import copy
 import json
 from pathlib import Path
 import shutil
@@ -10,7 +11,7 @@ from urllib.request import urlopen
 import numpy as np
 import pytest
 
-from navigate.model.slab_neuroglancer import export_neuroglancer, start_viewer
+from navigate.model.slab_neuroglancer import _state, export_neuroglancer, start_viewer
 from navigate.model.slab_reader import open_saved_slab
 from navigate.tools.slab_reconstruction import SweepTiming, SweepTransform
 from navigate.tools.slab_optical_geometry import default_optical_geometry
@@ -78,6 +79,37 @@ def test_confirmed_synthetic_timing_is_saved_without_an_explicit_profile(tmp_pat
     profile = json.loads((output / "reconstruction-profile.json").read_text())
     assert profile["profile_id"] == "confirmed-synthetic-timing"
     assert profile["bindings"][0]["calibration"]["timing"]["provenance"] == "synthetic"
+
+
+def test_strip_display_contrast_is_shared_only_within_a_view_and_channel():
+    """Identical pixel values must not change brightness at strip boundaries."""
+    sources = []
+    for index, (view, channel, contrast) in enumerate(
+        (
+            ("right", "green", [100.0, 300.0]),
+            ("right", "green", [120.0, 500.0]),
+            ("left", "green", [1000.0, 2000.0]),
+            ("right", "red", [20.0, 40.0]),
+        )
+    ):
+        sources.append(
+            {
+                "id": f"sweep-{index:06d}",
+                "view_id": view,
+                "channel_id": channel,
+                "height_index": index // 2,
+                "row_index": index % 2,
+                "shape": [4, 6, 8],
+                "matrix": np.eye(4)[:3].tolist(),
+                "contrast_range": contrast,
+            }
+        )
+    original = copy.deepcopy(sources)
+    state = _state(sources, [])
+    assert [
+        layer["shaderControls"]["intensity"]["range"] for layer in state["layers"]
+    ] == [[100.0, 500.0], [100.0, 500.0], [1000.0, 2000.0], [20.0, 40.0]]
+    assert sources == original  # Preserve each strip's sampled source estimate.
 
 
 def test_grouped_timing_rejected_before_any_package_is_published(tmp_path):
@@ -176,6 +208,66 @@ def test_modified_viewer_transform_cannot_redirect_or_misplace_data(tmp_path):
         pass
 
 
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_browser_launch_failure_stops_server_before_releasing_source(
+    tmp_path, monkeypatch, failure
+):
+    """An interrupted browser launch must not leave a source-reading thread alive."""
+    import threading
+    from navigate.model import slab_neuroglancer
+
+    root, _ = acquire(tmp_path)
+    export_neuroglancer(root)
+    started_threads = []
+    start = threading.Thread.start
+
+    def record_start(self):
+        started_threads.append(self)
+        return start(self)
+
+    def fail_open(_url):
+        assert started_threads[0].is_alive()
+        assert (root / ".slab-owner").exists()
+        raise failure("Browser launch failed")
+
+    monkeypatch.setattr(threading.Thread, "start", record_start)
+    monkeypatch.setattr(slab_neuroglancer.webbrowser, "open", fail_open)
+    with pytest.raises(failure, match="Browser launch failed"):
+        start_viewer(root)
+    assert len(started_threads) == 1
+    assert not started_threads[0].is_alive()
+    assert not (root / ".slab-owner").exists()
+    with open_saved_slab(root):
+        pass
+
+
+def test_server_thread_start_failure_releases_source_without_shutdown_deadlock(
+    tmp_path, monkeypatch
+):
+    """A server which never started must close without waiting for serve_forever."""
+    import threading
+    from navigate.model import slab_neuroglancer
+
+    root, _ = acquire(tmp_path)
+    export_neuroglancer(root)
+
+    def fail_start(self):
+        raise RuntimeError("No thread resources available")
+
+    def unexpected_shutdown(self):
+        pytest.fail("shutdown would block: serve_forever was never started")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    monkeypatch.setattr(
+        slab_neuroglancer.ThreadingHTTPServer, "shutdown", unexpected_shutdown
+    )
+    with pytest.raises(RuntimeError, match="No thread resources available"):
+        start_viewer(root, open_browser=False)
+    assert not (root / ".slab-owner").exists()
+    with open_saved_slab(root):
+        pass
+
+
 def test_optical_override_cannot_change_saved_pixel_geometry(tmp_path):
     root, plan = acquire(tmp_path)
     geometry = default_optical_geometry(plan.calibration)
@@ -197,6 +289,52 @@ def test_unreadable_verified_chunk_returns_error_not_zarr_fill(tmp_path):
         with pytest.raises(HTTPError) as error:
             urlopen(service.data_url + "/sources/sweep-000000/0.0.0", timeout=5)
         assert error.value.code == 500
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("disconnect", [BrokenPipeError, ConnectionResetError])
+def test_cancelled_chunk_is_not_reported_as_a_source_failure(
+    tmp_path, monkeypatch, disconnect
+):
+    """A cancelled browser request must not damage later reads or report 500."""
+    from http.client import RemoteDisconnected
+
+    root, _ = acquire(tmp_path)
+    export_neuroglancer(root)
+    service = start_viewer(root, open_browser=False)
+    try:
+        handler = service._server.RequestHandlerClass
+        send = handler._send
+        reported_errors = []
+        request_errors = []
+        cancelled = False
+
+        def cancel_one_chunk(self, content, mime="application/json"):
+            nonlocal cancelled
+            if mime == "application/octet-stream" and not cancelled:
+                cancelled = True
+                raise disconnect("Browser cancelled obsolete chunk")
+            return send(self, content, mime)
+
+        monkeypatch.setattr(handler, "_send", cancel_one_chunk)
+        monkeypatch.setattr(
+            handler, "send_error", lambda self, *args: reported_errors.append(args)
+        )
+        monkeypatch.setattr(
+            service._server,
+            "handle_error",
+            lambda *args: request_errors.append(args),
+        )
+        url = service.data_url + "/sources/sweep-000000/0.0.0"
+        with pytest.raises(RemoteDisconnected):
+            urlopen(url, timeout=5)
+        with urlopen(url, timeout=5) as response:
+            assert response.status == 200
+            assert response.read()
+        assert cancelled
+        assert reported_errors == []
+        assert request_errors == []
     finally:
         service.close()
 
@@ -281,6 +419,55 @@ def test_sigterm_releases_cli_viewer_source_lease(tmp_path):
         assert process.returncode == 0, error
         with open_saved_slab(root):
             pass
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=10)
+
+
+@pytest.mark.parametrize("export", [False, True])
+def test_sigterm_during_source_verification_releases_cli_lease(tmp_path, export):
+    """Stop while startup/export owns the source, before a viewer URL exists."""
+    import os
+    import select
+    import subprocess
+    import sys
+
+    if os.name != "posix":
+        pytest.skip("POSIX SIGTERM behavior")
+    root, _ = acquire(tmp_path)
+    if not export:
+        export_neuroglancer(root)
+    script = """
+import sys
+import threading
+from navigate.model import slab_neuroglancer, slab_reader
+
+def hold_verification(*args):
+    print("source lease held", flush=True)
+    threading.Event().wait()
+
+slab_reader._verify_complete = hold_verification
+raise SystemExit(slab_neuroglancer.main(sys.argv[1:]))
+"""
+    command = [sys.executable, "-c", script, str(root), "--no-browser"]
+    if export:
+        command.append("--export")
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    try:
+        assert select.select([process.stdout], [], [], 10)[0]
+        assert process.stdout.readline().strip() == "source lease held"
+        assert (root / ".slab-owner").exists()
+        process.terminate()
+        _, error = process.communicate(timeout=10)
+        assert process.returncode == 0, error
+        assert not (root / ".slab-owner").exists()
+        with open_saved_slab(root):
+            pass
+        if export:
+            assert not (root / "visualization").exists()
     finally:
         if process.poll() is None:
             process.kill()

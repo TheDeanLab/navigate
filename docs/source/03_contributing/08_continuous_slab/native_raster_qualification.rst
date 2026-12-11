@@ -14,13 +14,71 @@ Installed native mode and wiring
 --------------------------------
 
 In :menuselection:`Window --> Continuous Slab`, select :guilabel:`Native raster`
-under :guilabel:`Row execution` on the Scheduling tab. The initial implementation
-accepts one camera/channel, 2–8 uniformly spaced rows per height and at most
-600 frames per batch. Choose :guilabel:`One direction`; either initial fast
-direction is supported by the software, but alternating native lines are not
-enabled. Overscan and padded frames must be zero. It retains the nominal
+under :guilabel:`Row execution` on the Scheduling tab. Native execution accepts
+one camera/channel and partitions uniformly spaced rows into batches of 2–8.
+The instrument's ``motion.max_frames`` sets the total frame budget per batch.
+Choose :guilabel:`One direction`; either initial fast direction is supported
+by the software, but alternating native lines are not enabled. Overscan and
+padded frames must be zero. The original qualification used the nominal
 100 ms scope profile (1.400 µm at 13.75 µm/s, or 101.818182 ms), 10 ms exposure,
 scope-only illumination, unwired AO0, and a Tiger Z travel window within 2 mm.
+
+Larger batches and streaming buffers
+------------------------------------
+
+The original 600-frame ceiling was a commissioning limit, not a camera memory
+limit. Native batches now use the configured frame budget. Compatible series
+that exceed the row or frame budget are divided into consecutive batches without
+splitting rows or leaving a single-row batch. For example, 13 rows become
+batches of seven and six with an eight-row budget. The frame budget must fit
+at least two complete rows; incompatible schedules are rejected before motion.
+
+The physical GUI uses a 32-frame camera ring and a shared 16-frame staging pool,
+with writer capacity 16 and a combined pixel-buffer ceiling of 1 GiB. Increasing
+strip length does not allocate the complete stack in memory. The NI output
+regenerates a single-frame waveform while counting a finite total. Frame records,
+hash evidence and disk usage still grow with the acquisition length.
+
+At 1.4 micrometers per frame, a 300 mm strip contains about 214,286 intervals.
+Software planning tests cover this scale; they do not qualify a physical stage
+for that travel. Each batch must stay below 2**32 encoder events. The current
+100 kHz boundary timestamp counter also rejects rollover (about 11.9 hours), so
+multi-hour batches need a shorter batch budget or further timestamp handling.
+The stage's actual limits, measured timing and available storage remain binding.
+
+The 75 Hz Quest 2 operating point uses 1 ms exposure, 1.4 micrometer spacing and
+105 micrometers/s stage speed. Select it only in an instrument profile qualified
+for that camera transport, storage and motion configuration; larger buffers do
+not make 75 Hz valid for every instrument.
+
+Larger-batch GUI qualification, 2026-12-11
+------------------------------------------
+
+A real GUI acquisition on the frame-grabber ORCA-Quest 2, ASI Tiger and NI
+system completed two rows at three heights with 1,000 frames per row. The
+75 Hz, 1 ms request produced 6,000 full-resolution 4096 by 2304 uint16 images
+in three native batches of 2,000 frames. Camera exposure readback was 1.0008 ms.
+Every row had exactly 1,000 encoder, trigger, exposure, camera and saved-frame
+counts. All three batches ended naturally without a host-issued stop.
+
+All 6,000 saved images were reopened and matched their capture hashes. Saved
+row, height, frame ordinal, destination and planned-coordinate metadata passed
+the independent audit. Raw pixels occupied 113,246,208,000 bytes. Wall time,
+including positioning and returns, was 298.57 seconds.
+
+Z targets were -34,808, -34,404 and -34,000 micrometers, with only downward Z
+commands. Observed Z ranged from -34,808 to -33,999.9 micrometers. This tests
+808 micrometers of travel, not the full planned 1.5 mm volume. The local profile
+allows a 1,500 micrometer planned span plus the adapter's 1 micrometer readback
+reserve. No laser emission-enable commands were issued; emission was already
+disabled and remained disabled. This run does not qualify real illumination.
+
+The local frame budget is 20,000, but the largest physically tested batch in
+this run was 2,000. Thirteen-row partitioning and 300 mm geometry were checked
+in software; full-volume, multi-hour and 300 mm physical scans remain untested.
+
+Row-SYNC wiring
+---------------
 
 One additional row-boundary connection is needed:
 

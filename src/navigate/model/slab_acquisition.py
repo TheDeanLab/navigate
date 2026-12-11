@@ -572,8 +572,11 @@ class SlabAcquisitionService:
                 )
             options = CoordinatorOptions(
                 ring_capacity=32,
-                pool_capacity=8,
-                writer_capacity=8,
+                # Qualified at 75 Hz with full-resolution Quest 2 frames.
+                # Native rows share this pool; allocation does not grow with
+                # strip length. The combined camera/pool budget stays enforced.
+                pool_capacity=16,
+                writer_capacity=16,
                 max_buffer_bytes=1024 * 1024 * 1024,
                 sweep_timeout_ns=max(60_000_000_000, ceil((duration + 30) * 1e9)),
                 drain_timeout_ns=30_000_000_000,

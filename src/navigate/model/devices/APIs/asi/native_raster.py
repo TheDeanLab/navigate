@@ -342,8 +342,31 @@ def native_raster_candidates(plan: SlabPlan) -> tuple[NativeRasterCandidate, ...
     return tuple(candidates)
 
 
-def native_execution_groups(plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
-    """Return bounded scope-profile native batches without changing row order."""
+def native_execution_groups(
+    plan: SlabPlan, *, max_rows: int = 8, max_frames: int = 2**32 - 1
+) -> tuple[tuple[int, ...], ...]:
+    """Partition compatible rows within configured budgets, preserving identity.
+
+    Pixel buffers are streamed and independent of the total frame count. The
+    eight-row receiver bound remains; the frame ceiling is the unsigned 32-bit
+    event counter budget. Never split a row or leave a singleton native batch.
+
+    Parameters
+    ----------
+    plan : SlabPlan
+        Frozen geometry and acquisition order.
+    max_rows : int, optional
+        Configured row budget, capped at the receiver's eight-row bound.
+    max_frames : int, optional
+        Total frames permitted in each shared camera acquisition.
+
+    Returns
+    -------
+    tuple of tuple of int
+        Consecutive original sweep indices for each native batch.
+    """
+    max_rows = min(_integer(max_rows, "Native row budget", 2), 8)
+    max_frames = min(_integer(max_frames, "Native frame budget", 4), 2**32 - 1)
     if plan.request.traversal != "unidirectional" or plan.request.view_groups:
         raise ValueError(
             "Native scope commissioning requires one-direction, single-camera rows"
@@ -355,14 +378,21 @@ def native_execution_groups(plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
                 "Every native batch requires uniformly spaced compatible rows"
             )
         indices = tuple(g[0] for g in candidate.line_groups)
-        if (
-            not 2 <= len(indices) <= 8
-            or sum(plan.sweeps[i].frame_count for i in indices) > 600
-        ):
+        frames_per_row = plan.sweeps[indices[0]].frame_count
+        capacity = min(max_rows, max_frames // frames_per_row)
+        if len(indices) < 2 or capacity < 2:
             raise ValueError(
-                "Native scope batches require 2–8 rows and at most 600 total frames"
+                "Native batch budget must accommodate at least two complete rows"
             )
-        groups.append(indices)
+        batch_count = (len(indices) + capacity - 1) // capacity
+        size, larger = divmod(len(indices), batch_count)
+        if size < 2:
+            raise ValueError("Native batch budgets would leave a singleton row")
+        offset = 0
+        for batch in range(batch_count):
+            count = size + (batch < larger)
+            groups.append(indices[offset : offset + count])
+            offset += count
     if tuple(i for g in groups for i in g) != tuple(range(len(plan.sweeps))):
         raise ValueError("Native batches must cover the original plan in order")
     return tuple(groups)

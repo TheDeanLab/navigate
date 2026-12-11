@@ -92,7 +92,8 @@ must go only to the oscilloscope for this profile.
    micrometers, 10 Hz and 10 ms exposure. Leave focus commands blank. Set
    specimen bounds and slow overlap to cover multiple rows. Choose automatic
    heights, an absolute height list, or a start/end/step range. Each fast sweep
-   must contain 2 to 600 frames. Forward, reverse and Alternate rows traversal
+   must contain at least two frames and stay within the instrument's configured
+   frame budget. Forward, reverse and Alternate rows traversal
    use the same checked per-sweep acquisition path.
    The installed roles are Navigate ``z`` -> Tiger X (fast), ``y`` -> Tiger Y
    (rows), and ``z2`` -> Tiger Z (heights). Height entries are absolute

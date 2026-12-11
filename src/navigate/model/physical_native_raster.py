@@ -75,8 +75,8 @@ def validate_native_group(
         raise ValueError(
             "Native camera ring and staging pool exceed their shared budget"
         )
-    if sum(s.sweep.frame_count for s in specs) > 600:
-        raise ValueError("Native batch exceeds its installed frame budget")
+    if sum(s.sweep.frame_count for s in specs) >= 2**32:
+        raise ValueError("Native batch exceeds its 32-bit event counter budget")
 
 
 class PhysicalNativeRasterBackend(PhysicalEncoderBackend):
@@ -89,7 +89,12 @@ class PhysicalNativeRasterBackend(PhysicalEncoderBackend):
         self.line_sync_confirmed = line_sync_confirmed
 
     def execution_groups(self, plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
-        return native_execution_groups(plan)
+        limits = self.config["motion"]
+        return native_execution_groups(
+            plan,
+            max_rows=limits["max_native_rows"],
+            max_frames=limits["max_frames"],
+        )
 
     def preflight(self, plan: SlabPlan) -> None:
         if self.line_sync_confirmed is not True:

@@ -114,8 +114,10 @@ Manager as a **NI Data Acquisition Device**.
   commonly ``PXI6259/port0/line1`` and ``/PXI6259/PFI0``. In this example, the default name
   for the device (e.g., ``Dev1``) has been changed to ``PXI6259``.
 
-- Connect the ``camera_trigger_out_line`` to the ``Ext. Trigger`` on the camera using
-  the ``CTR0Out`` pin.
+- Connect the ``camera_trigger_out_line`` to the camera's ``Ext. Trigger`` input.
+  For a counter channel such as ``Dev1/ctr0``, use its counter-output terminal.
+  A single hardware-timed digital line such as ``Dev1/port0/line0`` is also
+  supported; use that line's terminal instead.
 
 - DAQ self-reset is disabled by default. Leave ``trigger_reset_count`` unset,
   or set it to ``0``, unless the system has DAQ instability during long
@@ -141,6 +143,52 @@ Manager as a **NI Data Acquisition Device**.
               trigger_source: /PXI6259/PFIO
               laser_port_switcher: PXI6733/port0/line0
               laser_switch_state: False
+
+Sharing a digital camera trigger with Continuous Slab
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On a PXIe-6738, normal live/conventional acquisition and Continuous Slab can
+share ``port0/line0``. Configure the camera for external, positive-edge triggering
+and stop the current acquisition before switching modes. Normal acquisition
+uses the DO timing engine; slab retains its encoder-driven waveform. No extra
+AO channel or counter is reserved for the normal digital camera trigger.
+
+For the SCB-68A on **PXIe-6738 Connector 0**, this example keeps the camera on
+terminal **2**, with digital ground on **36**. Install a separate jumper from
+terminal **6** (P1.3) to **40** (PFI4) for the normal master-trigger loopback:
+
+.. code-block:: yaml
+
+   daq:
+     hardware:
+       type: NI
+       name: daq
+     sample_rate: 100000
+     camera_trigger_out_line: PXI1Slot4/port0/line0
+     master_trigger_out_line: PXI1Slot4/port1/line3
+     trigger_source: /PXI1Slot4/PFI4
+     laser_port_switcher: ""
+     trigger_reset_count: 0
+
+Substitute your actual device name. Leave the slab encoder on PFI0, terminal
+**4**, and retain the slab program's camera line on ``port0/line0``. Never jumper
+a driven master output onto the encoder input or tie two camera outputs together.
+These terminal numbers apply to the supported cable arrangements in the
+`NI SCB-68A 6738 pinout guide, pages 7 and 9
+<https://download.ni.com/support/manuals/371806a.pdf>`_.
+
+Digital camera pulses are 4 ms wide, delayed by ``camera_delay`` from each
+sweep's start. The sweep must fit that delay, the pulse, and a final low sample.
+Zero delay uses one initial low sample. Waveform repeat and expand settings
+produce one pulse per sweep. The finite waveform ends low, and Stop or a failed
+acquisition explicitly drives the line low before releasing it. A failed clear
+or low write prevents handoff to slab acquisition. Other NI models require a
+hardware-timed digital line and an onboard DO sample clock; static-only PFI
+lines cannot substitute for this camera output.
+
+This selects triggering hardware; it does not set camera exposure or guarantee
+an achieved frame rate. Camera readout, waveform timing, and host processing
+still affect live acquisition speed. It also does not configure laser gating.
 
 |
 

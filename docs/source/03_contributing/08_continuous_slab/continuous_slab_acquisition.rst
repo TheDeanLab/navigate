@@ -213,9 +213,9 @@ settings:
          hardware:
            type: NI
            name: daq
-         trigger_source: /PXI1Slot4/PFI0
-         master_trigger_out_line: PXI1Slot4/port0/line2
-         camera_trigger_out_line: /PXI1Slot4/ctr0
+         trigger_source: /PXI1Slot4/PFI4
+         master_trigger_out_line: PXI1Slot4/port1/line3
+         camera_trigger_out_line: PXI1Slot4/port0/line0
          laser_port_switcher: ""
          laser_switch_state: false
          sample_rate: 100000
@@ -229,8 +229,12 @@ These DAQ fields allow the real NI device wrapper to initialize. The physical
 slab backend uses its fixed, preflight-checked routes: camera TTL on
 ``PXI1Slot4/port0/line0``, scope TTL on ``port0/line1`` and the three
 ``PXI1Slot3`` counters described in the commissioning plan. The configuration's
-``camera_trigger_out_line`` is a legacy-wrapper field, not a replacement for
-that encoder-trigger route.
+``camera_trigger_out_line`` selects the normal acquisition output; slab still
+uses its own preflight-checked program. The example selects the same camera
+line for both modes. For normal acquisition, jumper SCB-68A Connector 0 terminal
+6 (P1.3) to 40 (PFI4), leaving the encoder on PFI0 (terminal 4). The camera stays
+on terminal 2 with digital ground on 36. Stop normal acquisition before opening
+a physical slab session; both modes require exclusive ownership of the NI tasks.
 
 In this separate profile, leave unused laser, shutter, galvo, remote-focus and
 filter-wheel devices Synthetic. Laser power and on/off interfaces must also be

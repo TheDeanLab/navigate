@@ -1003,3 +1003,212 @@ def test_failed_switch_cleanup_retains_uncertain_task(ni_module):
         daq.enable_microscope("ScopeA")
     assert daq.laser_switching_task is task
     assert daq._legacy_uncertain
+
+
+def _digital_daq(module):
+    daq = _build_ni_daq(module)
+    settings = daq.configuration["configuration"]["microscopes"]["ScopeA"]["daq"]
+    settings.update(
+        camera_trigger_out_line="Dev1/port0/line0",
+        master_trigger_out_line="Dev1/port1/line3",
+        trigger_source="/Dev1/PFI4",
+        trigger_reset_count=0,
+    )
+    daq.trigger_reset_count = None
+    daq.sample_rate = 100000
+    daq.sweep_times["channel_1"] = 0.020
+    return daq
+
+
+@pytest.mark.parametrize("with_ao", [False, True])
+def test_digital_camera_50hz_waveform_and_repeated_live(ni_module, with_ao):
+    module, factory, _ = ni_module
+    daq = _digital_daq(module)
+    if with_ao:
+        daq.analog_outputs = {"Dev1/ao0": {"waveform": {"channel_1": np.zeros(2000)}}}
+    daq.prepare_acquisition("channel_1")
+    camera = daq.camera_trigger_task
+    waveform = camera.write_calls[0]["data"]
+    assert waveform.dtype == np.bool_
+    assert len(waveform) == 2000
+    np.testing.assert_array_equal(
+        np.flatnonzero(np.diff(waveform.astype(int)) == 1), [499]
+    )
+    assert waveform.sum() == 400
+    assert not waveform[0] and not waveform[-1]
+    assert camera.co_channels.calls == []
+    assert camera.triggers.start_trigger.cfg_calls == ["/Dev1/PFI4"]
+    assert camera.timing.sample_clock_calls == [
+        {"rate": 100000, "sample_mode": "finite", "samps_per_chan": 2000}
+    ]
+    assert not camera.write_calls[0]["auto_start"]
+    for _ in range(3):
+        daq.run_acquisition()
+    assert camera.start_calls == 3
+    assert camera.wait_calls == [5.02] * 3
+    master = daq.master_trigger_task
+    assert len(master.write_calls) == 3
+    daq.stop_acquisition()
+    assert camera.close_calls == 1
+    assert master.close_calls == 1
+    assert not factory.created[-1].write_calls[-1]["data"]
+    assert not daq._legacy_task_refs
+    assert not daq._legacy_uncertain
+    assert daq._digital_camera_line is None
+    daq.prepare_acquisition("channel_1")
+    daq.run_acquisition()
+    daq.stop_acquisition()
+
+
+def test_digital_camera_template_counts_and_spacing(ni_module):
+    module, _, _ = ni_module
+    daq = _digital_daq(module)
+    daq.configuration["experiment"]["MicroscopeState"][
+        "waveform_template"
+    ] = "FromState"
+    daq.prepare_acquisition("channel_1")
+    waveform = daq.camera_trigger_task.write_calls[0]["data"]
+    edges = np.flatnonzero(np.diff(waveform.astype(int)) == 1) + 1
+    np.testing.assert_array_equal(edges, 500 + np.arange(6) * 2000)
+    assert len(waveform) == 12000
+    assert not waveform[-1]
+    daq.stop_acquisition()
+
+
+@pytest.mark.parametrize(
+    "period,delay", [(0.005, 0.005), (0.02, -1), (float("nan"), 0)]
+)
+def test_digital_camera_rejects_invalid_timing_without_tasks(ni_module, period, delay):
+    module, factory, _ = ni_module
+    daq = _digital_daq(module)
+    daq.sweep_times["channel_1"] = period
+    daq.camera_delay = delay
+    with pytest.raises(ValueError, match="Digital camera"):
+        daq.prepare_acquisition("channel_1")
+    assert factory.created == []
+
+
+def test_digital_camera_rejects_master_output_collision(ni_module):
+    module, factory, _ = ni_module
+    daq = _digital_daq(module)
+    daq.configuration["configuration"]["microscopes"]["ScopeA"]["daq"][
+        "master_trigger_out_line"
+    ] = "/Dev1/port0/line0"
+    with pytest.raises(ValueError, match="conflicts"):
+        daq.prepare_acquisition("channel_1")
+    assert factory.created == []
+
+
+@pytest.mark.parametrize("channel", ["Dev1/port0", "Dev1/port0/line0:1", "Dev1/PFI0"])
+def test_camera_rejects_non_single_channel(ni_module, channel):
+    module, factory, _ = ni_module
+    daq = _digital_daq(module)
+    daq.configuration["configuration"]["microscopes"]["ScopeA"]["daq"][
+        "camera_trigger_out_line"
+    ] = channel
+    with pytest.raises(ValueError, match="one counter or one digital line"):
+        daq.prepare_acquisition("channel_1")
+    assert factory.created == []
+
+
+@pytest.mark.parametrize("failure", ["start", "wait", "master", "prepare"])
+def test_digital_camera_failure_clears_tasks_and_drives_low(ni_module, failure):
+    module, factory, _ = ni_module
+    daq = _digital_daq(module)
+    camera = _FakeTask()
+    factory.queue(camera)
+    if failure == "prepare":
+        camera.write_exception = RuntimeError("injected failure")
+        operation = lambda: daq.prepare_acquisition("channel_1")
+    else:
+        daq.prepare_acquisition("channel_1")
+        if failure == "master":
+            daq.master_trigger_task.write_exception = RuntimeError("injected failure")
+        else:
+            setattr(camera, failure + "_exception", RuntimeError("injected failure"))
+        operation = daq.run_acquisition
+    with pytest.raises(RuntimeError, match="injected failure"):
+        operation()
+    assert camera.close_calls == 1
+    assert not factory.created[-1].write_calls[-1]["data"]
+    assert not daq._legacy_task_refs
+    assert not daq._legacy_uncertain
+    daq.prepare_acquisition("channel_1")
+    daq.run_acquisition()
+    daq.stop_acquisition()
+
+
+def test_digital_camera_abort_even_if_stop_raises(ni_module):
+    module, factory, _ = ni_module
+    daq = _digital_daq(module)
+    daq.prepare_acquisition("channel_1")
+    daq.run_acquisition(wait_until_done=False)
+    camera = daq.camera_trigger_task
+    camera.stop_exception = RuntimeError("injected stop failure")
+    daq.stop_acquisition()
+    assert camera.close_calls == 1
+    assert not factory.created[-1].write_calls[-1]["data"]
+    assert not daq._legacy_uncertain
+
+
+@pytest.mark.parametrize("failure", ["clear", "low"])
+def test_digital_camera_cleanup_failure_blocks_slab_ownership(ni_module, failure):
+    module, factory, _ = ni_module
+    daq = _digital_daq(module)
+    daq.prepare_acquisition("channel_1")
+    if failure == "clear":
+        daq.camera_trigger_task.close_exception = RuntimeError("clear failed")
+    else:
+        low = _FakeTask()
+        low.write_exception = RuntimeError("low write failed")
+        factory.queue(low)
+    with pytest.raises(RuntimeError, match="recovery required") as failure_info:
+        daq.stop_acquisition()
+    assert "Dev1/port0/line0" in str(failure_info.value)
+    assert ("clear failed" if failure == "clear" else "low write failed") in str(
+        failure_info.value
+    )
+    assert daq._legacy_uncertain
+    assert module._legacy_release_uncertain
+    # The uncertain-release latch remains even if a later cleanup succeeds.
+    daq.stop_acquisition()
+    assert daq._legacy_uncertain
+
+
+def test_digital_camera_reset_cycle_recreates_tasks(ni_module):
+    module, _, _ = ni_module
+    daq = _digital_daq(module)
+    daq.trigger_reset_count = 1
+    daq.prepare_acquisition("channel_1")
+    original = daq.camera_trigger_task
+    daq.run_acquisition()
+    daq.run_acquisition()
+    assert original.close_calls == 1
+    assert daq.camera_trigger_task is not original
+    daq.run_acquisition()
+    daq.stop_acquisition()
+
+
+def test_digital_camera_zero_delay_starts_and_ends_low(ni_module):
+    module, _, _ = ni_module
+    daq = _digital_daq(module)
+    daq.camera_delay = 0
+    daq.prepare_acquisition("channel_1")
+    waveform = daq.camera_trigger_task.write_calls[0]["data"]
+    assert not waveform[0] and waveform[1] and not waveform[-1]
+    daq.stop_acquisition()
+
+
+def test_digital_camera_partial_ao_prepare_failure_clears_every_task(ni_module):
+    module, factory, _ = ni_module
+    daq = _digital_daq(module)
+    daq.analog_outputs = {"Dev1/ao0": {"waveform": {"channel_1": np.zeros(2000)}}}
+    camera, ao = _FakeTask(), _FakeTask()
+    ao.write_exception = RuntimeError("AO write failed")
+    factory.queue(camera)
+    factory.queue(ao)
+    with pytest.raises(RuntimeError, match="AO write failed"):
+        daq.prepare_acquisition("channel_1")
+    assert camera.close_calls == ao.close_calls == 1
+    assert not factory.created[-1].write_calls[-1]["data"]
+    assert not daq._legacy_task_refs

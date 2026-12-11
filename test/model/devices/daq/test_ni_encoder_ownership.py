@@ -592,3 +592,23 @@ def test_closed_task_gc_never_waits_for_ownership_lock(ni_module):
     with daq._encoder_ownership_lock:
         daq._track_legacy_tasks()
     assert identity not in daq._legacy_closed_refs
+
+
+def test_digital_live_releases_output_before_slab_and_restarts(ni_module, program):
+    from test.model.devices.daq.test_daq_ni import _digital_daq
+
+    module, tasks, _ = ni_module
+    daq = _digital_daq(module)
+    daq.prepare_acquisition("channel_1")
+    daq.run_acquisition(wait_until_done=False)
+    with pytest.raises(RuntimeError):
+        daq.create_encoder_sweep(program)
+    daq.stop_acquisition()
+    assert not tasks.created[-1].write_calls[-1]["data"]
+    executor = daq.create_encoder_sweep(program)
+    with pytest.raises(RuntimeError, match="owns"):
+        daq.prepare_acquisition("channel_1")
+    assert executor.close()
+    daq.prepare_acquisition("channel_1")
+    daq.run_acquisition()
+    daq.stop_acquisition()

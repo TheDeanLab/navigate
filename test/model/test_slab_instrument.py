@@ -1,6 +1,7 @@
 """Instrument configuration and adapter boundaries, without physical devices."""
 
 from copy import deepcopy
+from pathlib import Path
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -221,7 +222,9 @@ def test_incompatible_daq_reports_readiness_before_device_access(native, missing
         operation.assert_not_called()
 
 
-@pytest.mark.parametrize("change", ["profile", "microscope", "stage_binding"])
+@pytest.mark.parametrize(
+    "change", ["profile", "microscope", "stage_binding", "stage_limit"]
+)
 def test_configuration_change_invalidates_preview_before_new_backend(tmp_path, change):
     seen = []
 
@@ -233,7 +236,16 @@ def test_configuration_change_invalidates_preview_before_new_backend(tmp_path, c
 
     service = configured_service(factory)
     current = instrument_configuration()
-    current["bindings"] = {"stage": {"axes_mapping": ["X", "Y", "Z"]}}
+    current["bindings"] = {
+        "stage": {
+            "axes_mapping": ["X", "Y", "Z"],
+            **{
+                f"{axis}_{bound}": limit
+                for axis in ("travel", "across", "vertical", "objective")
+                for bound, limit in (("min", -100), ("max", 100))
+            },
+        }
+    }
     service._instrument_configuration = lambda: current
     settings = settings_for(tmp_path)
     settings.update(backend="physical", scope_only=True, exposure_time_ms=10)
@@ -244,6 +256,8 @@ def test_configuration_change_invalidates_preview_before_new_backend(tmp_path, c
         current["profile"]["profile_id"] = "changed"
     elif change == "microscope":
         current["microscope"] = "another"
+    elif change == "stage_limit":
+        current["bindings"]["stage"]["vertical_max"] = 50
     else:
         current["bindings"]["stage"]["axes_mapping"][0] = "W"
     with pytest.raises(ValueError, match="changed"):
@@ -437,3 +451,100 @@ def test_abstract_adapters_cannot_claim_support_without_required_methods():
         SlabCameraAdapter()
     with pytest.raises(TypeError):
         register_slab_adapter("invalid", object, category="stage")
+
+
+@pytest.mark.parametrize("execution", ["independent", "native"])
+def test_physical_preview_uses_current_stage_bounds_not_old_calibration(
+    tmp_path: Path, execution: str
+) -> None:
+    """Widening bounds works; shrinking them rejects targets before backend creation."""
+    seen = []
+
+    def factory(settings):
+        seen.append(settings)
+        backend = SyntheticSweepBackend()
+        backend.confirmed_context = lambda: {"simulation": False}
+        backend.execution_groups = lambda plan: tuple((s,) for s in plan.sweeps)
+        return backend
+
+    service = configured_service(factory)
+    current = instrument_configuration()
+    stage = {
+        f"{axis}_{bound}": limit
+        for axis in ("travel", "across", "vertical", "objective")
+        for bound, limit in (("min", -100), ("max", 100))
+    }
+    current["bindings"] = {"stage": stage}
+    service._instrument_configuration = lambda: current
+    settings = settings_for(tmp_path)
+    settings.update(
+        backend="physical",
+        scope_only=True,
+        exposure_time_ms=10,
+        scan_execution=execution,
+        native_sync_confirmed=True,
+    )
+    settings["request"].update(frame_rate_hz=10, spacing_um=1.4)
+    # Stale calibration would reject this request without current stage bounds.
+    for axis in settings["calibration"]["axes"]:
+        if axis["name"] == "travel":
+            axis["limits_um"] = [-1, 1]
+    preview = service.preview(settings)["preview"]
+    frozen = preview["normalized_settings"]["calibration"]
+    assert next(a for a in frozen["axes"] if a["name"] == "travel")["limits_um"] == [
+        -100,
+        100,
+    ]
+    assert settings["calibration"]["axes"][0]["limits_um"] == [-1, 1]
+    assert not (tmp_path / "slab").exists()
+    count = len(seen)
+    stage["travel_max"] = 1
+    with pytest.raises(ValueError, match="limits"):
+        service.preview(settings)
+    assert len(seen) == count
+
+
+def test_physical_preview_requires_complete_current_stage_bounds(
+    tmp_path: Path,
+) -> None:
+    service = configured_service(MagicMock())
+    current = instrument_configuration()
+    current["bindings"] = {"stage": {}}
+    service._instrument_configuration = lambda: current
+    settings = settings_for(tmp_path)
+    settings.update(backend="physical", scope_only=True)
+    with pytest.raises(ValueError, match="Advanced Stage"):
+        service.preview(settings)
+
+
+def test_relocated_stage_window_preserves_calibration_origin(tmp_path: Path) -> None:
+    """A new legal window must not require moving the calibrated geometric origin."""
+
+    def factory(settings):
+        backend = SyntheticSweepBackend()
+        backend.confirmed_context = lambda: {"simulation": False}
+        return backend
+
+    service = configured_service(factory)
+    current = instrument_configuration()
+    stage = {
+        f"{axis}_{bound}": limit
+        for axis in ("travel", "across", "vertical", "objective")
+        for bound, limit in (("min", -100), ("max", 100))
+    }
+    stage.update(travel_min=100, travel_max=200)
+    current["bindings"] = {"stage": stage}
+    service._instrument_configuration = lambda: current
+    settings = settings_for(tmp_path)
+    settings.update(backend="physical", scope_only=True, exposure_time_ms=10)
+    settings["request"].update(
+        frame_rate_hz=10,
+        spacing_um=1.4,
+        bounds={"lower": [101, -1, -1], "upper": [104, 1, 1]},
+    )
+    preview = service.preview(settings)["preview"]
+    calibration = preview["normalized_settings"]["calibration"]
+    axis = next(a for a in calibration["axes"] if a["name"] == "travel")
+    assert axis["reference_um"] == 0
+    assert axis["limits_um"] == [100, 200]
+    assert calibration["views"] == settings["calibration"]["views"]

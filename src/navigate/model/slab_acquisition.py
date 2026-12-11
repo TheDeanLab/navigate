@@ -45,6 +45,39 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _bind_stage_limits(value: dict[str, Any], current: dict[str, Any]) -> None:
+    """Snapshot current instrument bounds into a physical planning calibration.
+
+    Absolute limits are configured in Advanced Stage parameters. Calibration
+    files retain geometry and historical bounds for standalone reconstruction
+    and synthetic planning; physical previews use the current stage settings.
+    The normal manual-motion limits toggle does not disable slab preflight.
+    """
+    stage = current.get("bindings", {}).get("stage")
+    if stage is None:
+        return  # Standalone backend factories may supply their own calibration.
+    calibration = _read_calibration(value)
+    roles = value.get("axis_roles") or asdict(calibration.roles)
+    fixed_height = "fixed_height_um" in current["profile"]["stage"]
+    required = {
+        axis
+        for role, axis in roles.items()
+        if axis is not None and not (role == "height" and fixed_height)
+    }
+    axes = []
+    for axis in calibration.axes:
+        if axis.name in required:
+            try:
+                bounds = (stage[axis.name + "_min"], stage[axis.name + "_max"])
+            except KeyError as error:
+                raise ValueError(
+                    f"Configure absolute limits for {axis.name} in Advanced Stage parameters"
+                ) from error
+            axis = replace(axis, limits_um=bounds)
+        axes.append(axis)
+    value["calibration"] = replace(calibration, axes=tuple(axes)).to_dict()
+
+
 def _read_calibration(value: Mapping[str, Any]) -> SlabCalibration:
     calibration_data = value.get("calibration")
     path = value.get("calibration_path", "")
@@ -402,6 +435,7 @@ class SlabAcquisitionService:
                 current = self._instrument_configuration()
                 owner = current["microscope"]
                 instrument = SlabInstrument.from_dict(current["profile"])
+                _bind_stage_limits(requested, current)
                 # Resolve normal-distance requests and encoder-grid rounding
                 # before selecting a qualified mechanical operating point.
                 _, requested_plan = _normalize(requested)

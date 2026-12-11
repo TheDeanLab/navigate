@@ -137,8 +137,20 @@ physical qualification retains a maximum height span of 2 mm, including
 positioning and returns. The example
 also binds a 2 mm maximum span to physical Tiger Z through
 ``motion.axis_max_span_um``. That limit follows the motor if its scan role changes.
-The ASI adapter intersects calibrated and configured travel bounds, retains changed
-settings through failures and preserves the bounded return behavior: Cancel
+Absolute axis minimum and maximum positions are defined once in Advanced Stage
+parameters. Each physical preview copies the current stage bounds into its
+planning calibration, replacing historical bounds from the imported file.
+Changing stage bounds invalidates an existing preview; preview again before
+starting. Saved plans retain the bounds used for that acquisition so exports
+and reconstruction remain reproducible. Synthetic planning continues to use
+its calibration file's bounds. A calibration reference is a geometric origin,
+not a target, and may remain outside a newly positioned travel window.
+
+The manual Stage Limits Enabled checkbox does not bypass physical slab
+preflight or the separate per-run excursion policy. Saving Advanced Stage
+parameters preserves the selected enabled/disabled state for ordinary moves.
+The ASI adapter retains changed settings through failures and preserves the
+bounded return behavior: Cancel
 during a successful return finishes that guarded return before another sweep.
 No controller flash write is performed by profile loading or acquisition.
 

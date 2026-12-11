@@ -92,6 +92,8 @@ class AxisCalibration:
         Inclusive absolute commanded-coordinate limits, lower then upper.
     reference_um : float, optional
         Absolute coordinate at which the view calibration was established.
+        This geometric origin may lie outside the current travel limits;
+        it is not itself a commanded target.
     controller : str, optional
         Controller/card identity for later hardware resolution.
     hardware_axis : str, optional
@@ -121,8 +123,6 @@ class AxisCalibration:
         if low > high:
             raise ValueError("Axis limits must be ordered lower to upper")
         reference = _number(self.reference_um, "Axis reference")
-        if not low <= reference <= high:
-            raise ValueError("Axis reference must be within its limits")
         if not isinstance(self.controller, str) or not isinstance(
             self.hardware_axis, str
         ):

@@ -1737,7 +1737,9 @@ class Model:
         """
         Model._require_slab_idle(self)
         microscope = self.microscopes[microscope_name]
-        microscope.update_stage_limits()
+        microscope.update_stage_limits(
+            self.configuration["experiment"]["StageParameters"]["limits"]
+        )
 
     @suspend_stage_polling
     def stop_stage(self, *, cancel_resolution_change: bool = True) -> None:

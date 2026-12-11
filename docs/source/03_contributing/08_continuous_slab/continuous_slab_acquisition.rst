@@ -123,15 +123,18 @@ scope-only acquisition checks; optical overlap and focus remain unqualified.
 Physical row and height transitions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Preflight checks **every sweep** against calibrated and configured travel limits
-before motion. Tiger X and Y can use their configured travel ranges. Only
+Preflight checks **every sweep** against the current Advanced Stage travel limits
+before motion. Physical previews snapshot these bounds into the plan; historical
+bounds in an imported calibration do not override them. Tiger X and Y can use their configured travel ranges. Only
 physical Tiger Z has the additional 2 mm excursion cap: the current Z position
 and every planned height must fit within a 1,999 micrometer span, leaving a
 0.5 micrometer readback guard at each end. This is an excursion limit, not a
 cumulative-distance allowance. The frozen window is checked again before each
 height transition and during its measured motion. A new run uses its current
-position and requested heights; preserve appropriate absolute Z limits in the
-commissioning calibration as well.
+position and requested heights. Define absolute Z limits in Advanced Stage
+parameters; there is no second absolute window to maintain in the calibration.
+The separate excursion cap remains enforced even when manual stage limits are
+disabled.
 
 With :guilabel:`Independent rows`, each sweep finishes, drains, closes its
 writer, validates counts, and completes cleanup before another row or height

@@ -1495,18 +1495,26 @@ class Microscope:
         exposure_times, sweep_times = self.calculate_exposure_sweep_times()
         self.remote_focus.move(exposure_times, sweep_times, offset)
 
-    def update_stage_limits(self, limits_flag: bool = True) -> None:
+    def update_stage_limits(self, limits_flag: bool | None = None) -> None:
         """Update stage limits.
 
         Parameters
         ----------
-        limits_flag : bool, optional
-            Limits flag, by default True
+        limits_flag : bool or None, optional
+            Enable or disable limits. None refreshes bounds while preserving
+            each device's current enforcement state.
         """
         logger.info(f"Stage limits enabled: {limits_flag}")
         self.ask_stage_for_position = True
+        stage_configuration = self.configuration["configuration"]["microscopes"][
+            self.microscope_name
+        ]["stage"]
         for stage, _ in self.stages_list:
-            stage.stage_limits = limits_flag
+            # Saving Advanced Stage parameters replaces the shared mapping.
+            # Do not retain a reference to the previous limits dictionary.
+            stage.stage_configuration = stage_configuration
+            if limits_flag is not None:
+                stage.stage_limits = limits_flag
             stage.update_limits()
 
     def assemble_device_config_lists(

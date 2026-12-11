@@ -45,6 +45,7 @@ dependencies = [
 
 [project.scripts]
 navigate = "navigate.main:main"
+navigate-slab-view = "navigate.model.slab_neuroglancer:main"
 
 [project.optional-dependencies]
 prodrive = [

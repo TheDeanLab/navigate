@@ -19,7 +19,7 @@ class ContinuousSlabPopup:
         self.popup = PopUp(
             root,
             name="Continuous Slab",
-            size="900x740+120+80",
+            size="1020x820+120+80",
             top=False,
             transient=False,
         )
@@ -29,6 +29,10 @@ class ContinuousSlabPopup:
         self.buttons: dict[str, ttk.Button] = {}
         self._choice_fields: set[str] = set()
         self._busy = False
+        self.optical_variables: dict[str, tk.StringVar] = {}
+        self.optical_inputs: dict[str, ttk.Entry] = {}
+        self._optical_choices: set[str] = set()
+        self._optical_available = False
         frame = self.popup.get_frame()
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
@@ -44,6 +48,7 @@ class ContinuousSlabPopup:
         tabs = {}
         for title in (
             "Calibration",
+            "Optical geometry",
             "Volume and heights",
             "Acquisition",
             "Scheduling",
@@ -74,6 +79,112 @@ class ContinuousSlabPopup:
         ttk.Label(
             calibration, textvariable=self.calibration_summary, wraplength=800
         ).grid(row=6, column=0, columnspan=4, sticky="nw", pady=12)
+
+        optical_host = tabs["Optical geometry"]
+        optical_host.columnconfigure(0, weight=1)
+        optical_host.columnconfigure(1, weight=0)
+        optical_host.rowconfigure(0, weight=1)
+        self.optical_canvas = tk.Canvas(
+            optical_host,
+            highlightthickness=0,
+            background=get_theme_color("panel_bg"),
+        )
+        self.optical_canvas.grid(row=0, column=0, sticky="nsew")
+        optical_scrollbar = ttk.Scrollbar(
+            optical_host, orient="vertical", command=self.optical_canvas.yview
+        )
+        optical_scrollbar.grid(row=0, column=1, sticky="ns")
+        optical_horizontal = ttk.Scrollbar(
+            optical_host, orient="horizontal", command=self.optical_canvas.xview
+        )
+        optical_horizontal.grid(row=1, column=0, sticky="ew")
+        self.optical_canvas.configure(
+            yscrollcommand=optical_scrollbar.set,
+            xscrollcommand=optical_horizontal.set,
+        )
+        optical = ttk.Frame(self.optical_canvas)
+        optical_window = self.optical_canvas.create_window(
+            (0, 0), window=optical, anchor="nw"
+        )
+        optical.bind(
+            "<Configure>",
+            lambda event: self.optical_canvas.configure(
+                scrollregion=self.optical_canvas.bbox("all")
+            ),
+        )
+        self.optical_canvas.bind(
+            "<Configure>",
+            lambda event: self.optical_canvas.itemconfigure(
+                optical_window, width=max(event.width, optical.winfo_reqwidth())
+            ),
+        )
+        optical.columnconfigure(0, weight=1)
+        optical.columnconfigure(1, weight=1)
+        ttk.Label(
+            optical,
+            text="Camera orientation in specimen XYZ. Angles run from +X toward +Z; "
+            "stage command signs remain in Calibration. Imported vectors are preserved.",
+            wraplength=920,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        optical_left, optical_right = ttk.Frame(optical), ttk.Frame(optical)
+        optical_left.grid(row=1, column=0, sticky="nsew", padx=(0, 14))
+        optical_right.grid(row=1, column=1, sticky="nsew")
+        for panel in (optical_left, optical_right):
+            panel.columnconfigure(1, weight=1)
+        optical_fields = (
+            ("view_id", "Acquisition view", ()),
+            ("mode", "Geometry entry", ("vectors", "angle_xz")),
+            ("angle_xz_deg", "Row angle in XZ (°)", None),
+            ("camera_roll_deg", "Camera roll (°)", None),
+            ("row_sign", "Increasing row direction", ("+1", "-1")),
+            ("column_sign", "Increasing column direction", ("+1", "-1")),
+            ("row_pixel_size_um", "Row pixel size (µm)", None),
+            ("column_pixel_size_um", "Column pixel size (µm)", None),
+            ("illumination_arm", "Illumination arm", None),
+            ("detection_arm", "Detection arm", None),
+        )
+        for row, (name, label, choices) in enumerate(optical_fields):
+            self._optical_field(optical_left, row, name, label, choices)
+        for row, (name, label) in enumerate(
+            (
+                ("camera_identity", "Camera identity"),
+                ("row_vector_um", "Row vector XYZ (µm/pixel)"),
+                ("column_vector_um", "Column vector XYZ (µm/pixel)"),
+                ("center_um", "View center XYZ (µm)"),
+            )
+        ):
+            self._optical_field(optical_right, row, name, label)
+        self.optical_summary = tk.StringVar(
+            master=frame, value="Load a calibration first."
+        )
+        ttk.Label(
+            optical_right,
+            textvariable=self.optical_summary,
+            wraplength=410,
+        ).grid(row=4, column=0, columnspan=2, sticky="nw", pady=12)
+        optical_actions = ttk.Frame(optical)
+        optical_actions.grid(row=2, column=0, columnspan=2, sticky="ew", pady=12)
+        for column, (name, label) in enumerate(
+            (
+                ("optical_preset", "Nominal left → right 45°"),
+                ("optical_apply", "Apply view"),
+                ("optical_load", "Load optical JSON…"),
+                ("optical_save", "Save optical JSON…"),
+            )
+        ):
+            self.buttons[name] = ttk.Button(optical_actions, text=label)
+            self.buttons[name].grid(row=0, column=column, padx=(0, 8))
+        ttk.Label(
+            optical,
+            text="The nominal preset assumes propagation in XZ and camera rows along "
+            "the beam; verify signs in raw images. Angle mode derives the pixel vectors. "
+            "Vector mode preserves measured orientation. Edits invalidate prior "
+            "qualification and the slab preview. Load a measured optical JSON to "
+            "retain its evidence and residuals.",
+            wraplength=920,
+        ).grid(row=3, column=0, columnspan=2, sticky="w")
+        self.optical_variables["mode"].trace_add("write", self._update_optical_controls)
+        self._update_optical_controls()
 
         volume = tabs["Volume and heights"]
         left, right = ttk.Frame(volume), ttk.Frame(volume)
@@ -161,6 +272,29 @@ class ContinuousSlabPopup:
         self.inputs["scope_only"].grid(
             row=15, column=0, columnspan=3, sticky="w", pady=8
         )
+        self.variables["save_neuroglancer"] = tk.StringVar(master=frame, value="no")
+        self.inputs["save_neuroglancer"] = ttk.Checkbutton(
+            acquisition,
+            text="Save Neuroglancer visualization after acquisition",
+            variable=self.variables["save_neuroglancer"],
+            onvalue="yes",
+            offvalue="no",
+        )
+        self.inputs["save_neuroglancer"].grid(
+            row=16, column=0, columnspan=2, sticky="w"
+        )
+        self.buttons["open_neuroglancer"] = ttk.Button(
+            acquisition, text="Open Neuroglancer"
+        )
+        self.buttons["open_neuroglancer"].grid(row=16, column=2, padx=6)
+        self.buttons["stop_neuroglancer"] = ttk.Button(acquisition, text="Stop viewer")
+        self.buttons["stop_neuroglancer"].grid(row=18, column=2, padx=6, sticky="e")
+        ttk.Label(
+            acquisition,
+            text="Physical visualization without a reconstruction profile uses "
+            "assumed global exposure timing and is labeled approximate.",
+            wraplength=900,
+        ).grid(row=17, column=0, columnspan=3, sticky="w", pady=6)
 
         scheduling = tabs["Scheduling"]
         self._field(
@@ -346,6 +480,75 @@ class ContinuousSlabPopup:
         for name in ("browse_calibration", "load_calibration", "browse_output"):
             self.buttons[name].configure(state="disabled" if busy else "normal")
         self._update_height_controls()
+        self._update_optical_controls()
+        for name in (
+            "optical_preset",
+            "optical_apply",
+            "optical_load",
+            "optical_save",
+            "open_neuroglancer",
+        ):
+            enabled = not busy and (
+                name == "open_neuroglancer" or self._optical_available
+            )
+            self.buttons[name].configure(state="normal" if enabled else "disabled")
+
+    def set_optical_available(self, available: bool) -> None:
+        """Enable optical editing only after a specimen calibration is loaded."""
+        self._optical_available = available
+        self._update_optical_controls()
+
+    def _optical_field(
+        self,
+        frame: ttk.Frame,
+        row: int,
+        name: str,
+        label: str,
+        choices: tuple[str, ...] | None = None,
+    ) -> None:
+        """Create an optical editor field separate from acquisition settings."""
+        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
+        variable = tk.StringVar(master=self.popup)
+        self.optical_variables[name] = variable
+        if choices is None:
+            widget = ttk.Entry(frame, textvariable=variable, width=22)
+        else:
+            widget = ttk.Combobox(
+                frame, textvariable=variable, values=choices, width=20, state="readonly"
+            )
+            self._optical_choices.add(name)
+        widget.grid(row=row, column=1, sticky="ew", padx=(8, 0), pady=4)
+        self.optical_inputs[name] = widget
+
+    def _update_optical_controls(self, *_args: str) -> None:
+        """Keep inactive authoring modes and all busy fields noneditable."""
+        mode = self.optical_variables["mode"].get()
+        angles = {
+            "angle_xz_deg",
+            "camera_roll_deg",
+            "row_sign",
+            "column_sign",
+            "row_pixel_size_um",
+            "column_pixel_size_um",
+        }
+        vectors = {"row_vector_um", "column_vector_um"}
+        for name, widget in self.optical_inputs.items():
+            enabled = (
+                self._optical_available
+                and not self._busy
+                and not (
+                    (name in angles and mode != "angle_xz")
+                    or (name in vectors and mode != "vectors")
+                )
+            )
+            widget.configure(
+                state=(
+                    ("readonly" if name in self._optical_choices else "normal")
+                    if enabled
+                    else "disabled"
+                ),
+                takefocus=enabled,
+            )
 
     def _update_height_controls(self, *_args: str) -> None:
         """Enable only the selected height mode's inputs without clearing values."""

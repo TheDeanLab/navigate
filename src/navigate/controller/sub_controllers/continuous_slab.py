@@ -8,12 +8,20 @@ from __future__ import annotations
 import json
 import math
 import os
+from pathlib import Path
+import subprocess
+import sys
 from collections.abc import Mapping
 from tkinter import filedialog
 from typing import Any
 from uuid import uuid4
 
 from navigate.tools.slab_geometry import Bounds3D, SlabRequest
+from navigate.tools.slab_calibration import SlabCalibration
+from navigate.tools.slab_optical_geometry import (
+    OpticalGeometryDocument,
+    default_optical_geometry,
+)
 
 TRAVERSAL_LABELS = {
     "unidirectional": "One direction",
@@ -66,6 +74,7 @@ DEFAULT_VALUES = {
     "resume": "new",
     "acquisition_id": "",
     "exposure_time_ms": "1.0",
+    "save_neuroglancer": "no",
 }
 
 
@@ -108,6 +117,10 @@ class ContinuousSlabController:
         self._execution_allowed = False
         self._calibration: dict[str, Any] | None = None
         self._calibration_path = ""
+        self._optical_document: dict[str, Any] | None = None
+        self._optical_load_error: str | None = None
+        self._optical_view_id = ""
+        self._file_token: str | None = None
         self._traces: list[tuple[Any, str]] = []
         settings = _plain(
             parent_controller.configuration["experiment"].get("ContinuousSlab", {})
@@ -115,6 +128,9 @@ class ContinuousSlabController:
         self._populate(settings)
         for variable in self.view.variables.values():
             self._traces.append((variable, variable.trace_add("write", self._changed)))
+        for name, variable in self.view.optical_variables.items():
+            callback = lambda *_args, name=name: self._optical_changed(name)
+            self._traces.append((variable, variable.trace_add("write", callback)))
         for name, action in (
             ("preview", self.preview),
             ("acquire", self.acquire),
@@ -125,6 +141,12 @@ class ContinuousSlabController:
             ("browse_calibration", self.browse_calibration),
             ("load_calibration", self.import_calibration),
             ("browse_output", self.browse_output),
+            ("optical_preset", self.optical_preset),
+            ("optical_apply", self.apply_optical_view),
+            ("optical_load", self.load_optical_geometry),
+            ("optical_save", self.save_optical_geometry),
+            ("open_neuroglancer", self.open_neuroglancer),
+            ("stop_neuroglancer", self.stop_neuroglancer),
         ):
             self.view.buttons[name].configure(command=action)
         self.view.popup.protocol("WM_DELETE_WINDOW", self.close_popup)
@@ -191,6 +213,9 @@ class ContinuousSlabController:
             "yes" if settings.get("native_sync_confirmed") is True else "no"
         )
         values["scope_only"] = "yes" if settings.get("scope_only") is True else "no"
+        values["save_neuroglancer"] = (
+            "yes" if settings.get("save_neuroglancer") is True else "no"
+        )
         values["resume"] = "resume" if settings.get("resume", False) else "new"
         height_range = settings.get("height_range_um")
         if height_range:
@@ -218,8 +243,27 @@ class ContinuousSlabController:
             for name, value in values.items():
                 self.view.variables[name].set(value)
             self._calibration = _snapshot(calibration) if calibration else None
+            self._optical_load_error = None
+            try:
+                saved_optical = settings.get("optical_geometry")
+                optical = (
+                    OpticalGeometryDocument.from_dict(_snapshot(saved_optical))
+                    if saved_optical is not None
+                    else None
+                )
+                if optical is not None and self._calibration is not None:
+                    optical.compile(SlabCalibration.from_dict(self._calibration))
+                self._optical_document = optical.to_dict() if optical else None
+            except (TypeError, ValueError, KeyError, AttributeError) as error:
+                self._optical_document = None
+                self._optical_load_error = (
+                    f"Saved optical geometry is invalid: {error}. "
+                    "Load optical JSON or explicitly Apply view to replace it."
+                )
             self._calibration_path = values["calibration_path"]
             self._show_calibration()
+            if self._optical_load_error:
+                self.view.status.set(self._optical_load_error)
         finally:
             self._updating = False
 
@@ -233,6 +277,17 @@ class ContinuousSlabController:
             )
         views = tuple(view["view_id"] for view in calibration.get("views", ()))
         self.view.inputs["spacing_view"].configure(values=("",) + views)
+        if calibration and self._optical_document is None:
+            self._optical_document = default_optical_geometry(
+                SlabCalibration.from_dict(calibration)
+            )
+        self.view.optical_inputs["view_id"].configure(values=views)
+        self.view.set_optical_available(bool(views))
+        self._show_optical_view(
+            self._optical_view_id
+            if self._optical_view_id in views
+            else (views[0] if views else "")
+        )
         if not calibration:
             self.view.calibration_summary.set(
                 "No calibration loaded. Load measured axes and views first."
@@ -248,7 +303,335 @@ class ContinuousSlabController:
         details.append("Views: " + ", ".join(views))
         self.view.calibration_summary.set("\n".join(details))
 
+    def _show_optical_view(self, view_id: str) -> None:
+        """Populate one view without changing its geometry or other views."""
+        self._optical_view_id = view_id
+        prior = self._updating
+        self._updating = True
+        try:
+            item = next(
+                (
+                    v
+                    for v in (self._optical_document or {}).get("views", [])
+                    if v["view_id"] == view_id
+                ),
+                None,
+            )
+            for name, variable in self.view.optical_variables.items():
+                value = (item or {}).get(name, "")
+                if isinstance(value, (tuple, list)):
+                    value = ", ".join(str(v) for v in value)
+                if name in ("row_sign", "column_sign") and value == 1:
+                    value = "+1"
+                variable.set(value)
+            if item is None:
+                self.view.optical_summary.set(
+                    "Load a calibration to edit camera geometry."
+                )
+                return
+            compiled = OpticalGeometryDocument.from_dict(
+                self._optical_document
+            ).compile(SlabCalibration.from_dict(self._calibration))
+            view = compiled.view(view_id)
+            qualification = item["qualification"]
+            self.view.optical_summary.set(
+                f"Status: {qualification['status']}\n"
+                f"Native shape: {view.shape[0]} rows × {view.shape[1]} columns\n"
+                f"Increasing row → XYZ {tuple(round(v, 6) for v in view.row_vector_um)} µm\n"
+                f"Increasing column → XYZ {tuple(round(v, 6) for v in view.column_vector_um)} µm\n"
+                f"Plane normal: {tuple(round(v, 6) for v in view.normal)}\n"
+                f"Center: {view.center_um} µm\n"
+                f"Method: {qualification.get('method') or 'not provided'}\n"
+                f"Date: {qualification.get('date') or 'not provided'}; "
+                f"RMS error: {qualification.get('rms_error_um')} µm\n"
+                f"Evidence: {qualification.get('evidence') or 'not provided'}\n"
+                "Rows/columns refer to native saved image indices. Geometry does not qualify hardware timing."
+            )
+        except (TypeError, ValueError, KeyError) as error:
+            self.view.optical_summary.set(str(error))
+        finally:
+            self._updating = prior
+
+    def _store_optical_view(self) -> None:
+        """Validate the visible editor and atomically update only its view."""
+        if self._optical_document is None or not self._optical_view_id:
+            return
+        document = _snapshot(self._optical_document)
+        item = next(
+            v for v in document["views"] if v["view_id"] == self._optical_view_id
+        )
+        previous = _snapshot(item)
+        fields = self.view.optical_variables
+        mode = fields["mode"].get()
+        item["mode"] = mode
+        for name in ("camera_identity", "illumination_arm", "detection_arm"):
+            item[name] = fields[name].get().strip()
+        names = ["center_um"] + (
+            ["row_vector_um", "column_vector_um"] if mode == "vectors" else []
+        )
+        for name in names:
+            item[name] = [float(part.strip()) for part in fields[name].get().split(",")]
+        if mode == "angle_xz":
+            for name in (
+                "angle_xz_deg",
+                "camera_roll_deg",
+                "row_pixel_size_um",
+                "column_pixel_size_um",
+            ):
+                item[name] = float(fields[name].get())
+            for name in ("row_sign", "column_sign"):
+                item[name] = int(fields[name].get())
+        if item != previous:
+            item["qualification"] = {
+                "status": "nominal",
+                "method": "GUI geometry editor",
+                "date": "",
+                "evidence": "",
+                "rms_error_um": None,
+                "geometry_fingerprint": "",
+            }
+        checked = OpticalGeometryDocument.from_dict(document)
+        checked.compile(SlabCalibration.from_dict(self._calibration))
+        self._optical_document = checked.to_dict()
+
+    def _optical_changed(self, name: str) -> None:
+        """Preserve per-view edits and invalidate frozen acquisition previews."""
+        if self._updating or self._closed or self._busy:
+            return
+        self._file_token = None
+        if name == "view_id":
+            selected = self.view.optical_variables[name].get()
+            try:
+                self._store_optical_view()
+            except (ValueError, TypeError, KeyError) as error:
+                self._updating = True
+                try:
+                    self.view.optical_variables[name].set(self._optical_view_id)
+                finally:
+                    self._updating = False
+                self.view.status.set(f"Correct this view before switching: {error}")
+                return
+            self._show_optical_view(selected)
+            return
+        self._changed()
+        self.view.optical_summary.set(
+            "Geometry edited. Apply view or Preview to validate. Prior qualification will be cleared."
+        )
+
+    def apply_optical_view(self) -> bool:
+        """Apply explicit optical edits without starting acquisition or motion."""
+        if self._busy or self._closed:
+            return False
+        try:
+            self._store_optical_view()
+            self._optical_load_error = None
+            self._changed()
+            self._show_optical_view(self._optical_view_id)
+            return True
+        except (ValueError, TypeError, KeyError) as error:
+            self.view.status.set(f"Optical geometry: {error}")
+            return False
+
+    def optical_preset(self) -> None:
+        """Explicitly apply the nominal left-illumination/right-detection preset."""
+        if self._busy or not self._optical_view_id:
+            return
+        self._updating = True
+        try:
+            for name, value in {
+                "mode": "angle_xz",
+                "angle_xz_deg": "-45",
+                "camera_roll_deg": "0",
+                "row_sign": "+1",
+                "column_sign": "+1",
+                "illumination_arm": "left",
+                "detection_arm": "right",
+            }.items():
+                self.view.optical_variables[name].set(value)
+        finally:
+            self._updating = False
+        self.apply_optical_view()
+
+    def _file_work(self, worker: Any) -> None:
+        """Schedule file and viewer work off Tk using the controller's pool."""
+        self.parent_controller.threads_pool.createThread("slab_files", worker)
+
+    def load_optical_geometry(self) -> None:
+        """Load a portable optical document without changing specimen coordinates."""
+        if self._busy or self._closed or self._calibration is None:
+            self.view.status.set("Load a stage/specimen calibration first.")
+            return
+        path = filedialog.askopenfilename(
+            parent=self.view.popup,
+            title="Optical geometry",
+            filetypes=[("Optical JSON", "*.json")],
+        )
+        if not path:
+            return
+        token = self._file_token = uuid4().hex
+        calibration = _snapshot(self._calibration)
+
+        def finish(document: dict[str, Any] | None, error: str | None) -> None:
+            if (
+                self._closed
+                or self._busy
+                or token != self._file_token
+                or calibration != self._calibration
+            ):
+                return
+            if error:
+                self.view.status.set("Optical geometry: " + error)
+                return
+            self._optical_document = document
+            self._optical_load_error = None
+            self._show_optical_view(self._optical_view_id)
+            self._changed()
+            self.view.status.set(
+                "Optical geometry loaded. Preview the changed coverage."
+            )
+
+        def worker() -> None:
+            try:
+                document = OpticalGeometryDocument.from_dict(
+                    json.loads(Path(path).read_text())
+                )
+                document.compile(SlabCalibration.from_dict(calibration))
+                result, error = document.to_dict(), None
+            except Exception as exc:
+                result, error = None, str(exc)
+            self.parent_controller._run_on_main_thread(finish, result, error)
+
+        self._file_work(worker)
+
+    def save_optical_geometry(self) -> None:
+        """Write a validated optical snapshot off the Tk thread."""
+        if self._busy or self._closed:
+            return
+        try:
+            self._store_optical_view()
+            if self._optical_document is None:
+                raise ValueError("Load a calibration first")
+            document = _snapshot(self._optical_document)
+        except (ValueError, TypeError) as error:
+            self.view.status.set(str(error))
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.view.popup,
+            title="Save optical geometry",
+            defaultextension=".json",
+            filetypes=[("Optical JSON", "*.json")],
+        )
+        if not path:
+            return
+
+        def finish(message: str) -> None:
+            if not self._closed:
+                self.view.status.set(message)
+
+        def worker() -> None:
+            try:
+                from navigate.model.slab_manifest import _atomic_json
+
+                _atomic_json(Path(path), document)
+                message = "Optical geometry saved: " + path
+            except Exception as error:
+                message = "Optical geometry save failed: " + str(error)
+            self.parent_controller._run_on_main_thread(finish, message)
+
+        self._file_work(worker)
+
+    def open_neuroglancer(self) -> None:
+        """Start a separate read-only viewer process without opening devices."""
+        if self._busy or self._closed:
+            return
+        output = self.view.variables["output_directory"].get().strip()
+        if not output:
+            self.view.status.set("Choose an acquired run folder first.")
+            return
+        if getattr(self.parent_controller, "_slab_viewer_launching", False):
+            self.view.status.set("Neuroglancer is already starting.")
+            return
+        self.parent_controller._slab_viewer_launching = True
+
+        def finish(message: str) -> None:
+            if not self._closed:
+                self.view.status.set(message)
+                self._update_buttons()
+
+        def worker() -> None:
+            try:
+                previous = getattr(self.parent_controller, "_slab_viewer_process", None)
+                if previous is not None and previous.poll() is None:
+                    raise ValueError(
+                        "A Neuroglancer viewer is already running. Stop viewer before opening another run."
+                    )
+                package = Path(output) / "visualization" / "neuroglancer"
+                if not (package / "sources.json").is_file():
+                    raise ValueError("No saved Neuroglancer visualization in this run")
+                with (package / "viewer-launch.log").open("ab") as log:
+                    process = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-m",
+                            "navigate.model.slab_neuroglancer",
+                            output,
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=log,
+                        stderr=log,
+                    )
+                self.parent_controller._slab_viewer_process = process
+                try:
+                    return_code = process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    return_code = None
+                if return_code is not None and return_code != 0:
+                    raise RuntimeError(
+                        "Viewer launch failed; see "
+                        + str(package / "viewer-launch.log")
+                    )
+                message = "Neuroglancer launcher started. Data are served locally; see viewer-launch.log for the URL."
+            except Exception as error:
+                message = str(error)
+            finally:
+                self.parent_controller._slab_viewer_launching = False
+            self.parent_controller._run_on_main_thread(finish, message)
+
+        self._file_work(worker)
+
+    def stop_neuroglancer(self) -> None:
+        """Release only the viewer process started by this Navigate instance."""
+        process = getattr(self.parent_controller, "_slab_viewer_process", None)
+        if process is None:
+            return
+
+        def finish(message: str) -> None:
+            if not self._closed:
+                self.view.status.set(message)
+                self._update_buttons()
+
+        def worker() -> None:
+            try:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=10)
+                if (
+                    getattr(self.parent_controller, "_slab_viewer_process", None)
+                    is process
+                ):
+                    self.parent_controller._slab_viewer_process = None
+                message = "Neuroglancer viewer stopped; dataset released."
+            except Exception as error:
+                message = "Viewer stop not confirmed: " + str(error)
+            self.parent_controller._run_on_main_thread(finish, message)
+
+        self._file_work(worker)
+
     def _collect_settings(self) -> dict[str, Any]:
+        if self._optical_load_error:
+            raise ValueError(self._optical_load_error)
+        if self._optical_document is not None:
+            self._store_optical_view()
         values = {
             name: variable.get().strip()
             for name, variable in self.view.variables.items()
@@ -359,6 +742,8 @@ class ContinuousSlabController:
             "scope_only": values["scope_only"] == "yes",
             "acquisition_id": values["acquisition_id"],
             "exposure_time_ms": exposure,
+            "optical_geometry": _snapshot(self._optical_document),
+            "save_neuroglancer": values["save_neuroglancer"] == "yes",
         }
 
     def _persist(self, settings: dict[str, Any]) -> None:
@@ -375,6 +760,8 @@ class ContinuousSlabController:
         path = self.view.variables["calibration_path"].get().strip()
         if path != self._calibration_path:
             self._calibration = None
+            self._optical_document = None
+            self._optical_load_error = None
             self._calibration_path = path
             self._updating = True
             try:
@@ -417,6 +804,12 @@ class ContinuousSlabController:
         )
         self.view.buttons["recover"].configure(
             state="normal" if self._recovery_required else "disabled"
+        )
+        viewer = getattr(self.parent_controller, "_slab_viewer_process", None)
+        self.view.buttons["stop_neuroglancer"].configure(
+            state=(
+                "normal" if viewer is not None and viewer.poll() is None else "disabled"
+            )
         )
 
     def preview(self) -> bool:
@@ -527,6 +920,8 @@ class ContinuousSlabController:
                 return
             calibration: dict[str, Any] = _snapshot(payload["calibration"])
             self._calibration = calibration
+            self._optical_document = None
+            self._optical_load_error = None
             self._calibration_path = (
                 self.view.variables["calibration_path"].get().strip()
             )
@@ -632,6 +1027,17 @@ class ContinuousSlabController:
                     }[status]
                 )
             )
+            if payload.get("visualization_error"):
+                self.view.status.set(
+                    self.view.status.get()
+                    + " Visualization: "
+                    + str(payload["visualization_error"])
+                )
+            elif payload.get("neuroglancer_directory"):
+                self.view.status.set(
+                    self.view.status.get()
+                    + " Neuroglancer visualization saved; use Open Neuroglancer."
+                )
         self._update_buttons()
 
     @staticmethod

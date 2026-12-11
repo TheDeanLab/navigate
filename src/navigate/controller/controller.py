@@ -1364,6 +1364,49 @@ class Controller:
         if hasattr(self, "advanced_laser_setting_controller"):
             self.advanced_laser_setting_controller.set_acquisition_state(mode != "stop")
 
+    def _close_slab_viewer_before_exit(self) -> bool:
+        """Finish owned viewer shutdown off Tk before continuing application exit.
+
+        Returns
+        -------
+        bool
+            True when exit must wait for a queued viewer shutdown.
+        """
+        if getattr(self, "_slab_viewer_closing", False):
+            return True
+        process = getattr(self, "_slab_viewer_process", None)
+        launching = getattr(self, "_slab_viewer_launching", False)
+        if not launching and (process is None or process.poll() is not None):
+            self._slab_viewer_process = None
+            return False
+        self._slab_viewer_closing = True
+
+        def finish(error: str | None) -> None:
+            self._slab_viewer_closing = False
+            if error:
+                messagebox.showwarning(
+                    "Viewer shutdown",
+                    "Could not confirm Neuroglancer stopped: " + error,
+                )
+            else:
+                self.execute("exit")
+
+        def worker() -> None:
+            error = None
+            try:
+                # Same resource as startup: this also catches an in-flight launch.
+                owned = getattr(self, "_slab_viewer_process", None)
+                if owned is not None and owned.poll() is None:
+                    owned.terminate()
+                    owned.wait(timeout=10)
+                self._slab_viewer_process = None
+            except Exception as exc:
+                error = str(exc)
+            self._run_on_main_thread(finish, error)
+
+        self.threads_pool.createThread("slab_files", worker)
+        return True
+
     def execute(self, command: str, *args: Any) -> Any:
         """Handle controller commands from sub-controllers and UI callbacks.
 
@@ -1830,6 +1873,8 @@ class Controller:
 
             Saves the current settings to .navigate/config/*.yml files.
             """
+            if self._close_slab_viewer_before_exit():
+                return
             self.sloppy_stop()
             self.update_experiment_setting()
             # restore camera triggers in the experiment file

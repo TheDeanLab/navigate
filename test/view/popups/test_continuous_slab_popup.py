@@ -161,3 +161,29 @@ def test_slab_table_inherits_readable_theme_without_changing_other_tables(tk_roo
         if view is not None:
             view.popup.destroy()
         style.theme_use(previous_theme)
+
+
+@pytest.mark.parametrize("mode", ["vectors", "angle_xz"])
+def test_optical_mode_inputs_and_busy_lock(popup, mode):
+    assert all(widget.instate(["disabled"]) for widget in popup.optical_inputs.values())
+    popup.set_optical_available(True)
+    assert "Optical geometry" in [
+        popup.notebook.tab(tab, "text") for tab in popup.notebook.tabs()
+    ]
+    popup.optical_variables["mode"].set(mode)
+    assert popup.optical_inputs["angle_xz_deg"].instate(
+        ["!disabled" if mode == "angle_xz" else "disabled"]
+    )
+    assert popup.optical_inputs["row_vector_um"].instate(
+        ["!disabled" if mode == "vectors" else "disabled"]
+    )
+    popup.set_busy(True)
+    assert all(widget.instate(["disabled"]) for widget in popup.optical_inputs.values())
+    assert popup.buttons["optical_preset"].instate(["disabled"])
+    assert popup.buttons["open_neuroglancer"].instate(["disabled"])
+    popup.set_busy(False)
+    assert popup.optical_inputs["mode"].instate(["readonly", "!disabled"])
+    assert popup.optical_inputs["center_um"].instate(["!disabled"])
+    assert popup.optical_inputs["angle_xz_deg"].instate(
+        ["!disabled" if mode == "angle_xz" else "disabled"]
+    )

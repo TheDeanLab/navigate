@@ -49,6 +49,22 @@ class Widget:
 
 
 def make_controller(settings=None):
+    optical_names = (
+        "view_id",
+        "mode",
+        "angle_xz_deg",
+        "camera_roll_deg",
+        "row_sign",
+        "column_sign",
+        "row_pixel_size_um",
+        "column_pixel_size_um",
+        "illumination_arm",
+        "detection_arm",
+        "camera_identity",
+        "row_vector_um",
+        "column_vector_um",
+        "center_um",
+    )
     view = SimpleNamespace(
         variables={name: Variable() for name in DEFAULT_VALUES},
         inputs={name: Widget() for name in DEFAULT_VALUES},
@@ -64,13 +80,23 @@ def make_controller(settings=None):
                 "browse_calibration",
                 "load_calibration",
                 "browse_output",
+                "optical_preset",
+                "optical_apply",
+                "optical_load",
+                "optical_save",
+                "open_neuroglancer",
+                "stop_neuroglancer",
             )
         },
         popup=MagicMock(),
         status=Variable(),
         calibration_summary=Variable(),
+        optical_summary=Variable(),
+        optical_variables={name: Variable() for name in optical_names},
+        optical_inputs={name: Widget() for name in optical_names},
         preview_summary=Variable(),
         set_busy=MagicMock(),
+        set_optical_available=MagicMock(),
         show_sweeps=MagicMock(),
         show_readiness=MagicMock(),
     )
@@ -91,6 +117,7 @@ def make_controller(settings=None):
             }
         },
         execute=MagicMock(),
+        threads_pool=MagicMock(),
         _run_on_main_thread=dispatch,
     )
     controller = ContinuousSlabController(view, parent)
@@ -525,3 +552,165 @@ def test_preview_freezes_identity_without_overwriting_automatic_choice(ui, ident
     assert controller._collect_settings()["acquisition_id"] == identity
     assert controller.preview()
     assert parent.execute.call_args.args[1]["acquisition_id"] == identity
+
+
+def test_optical_import_preserves_geometry_and_preset_is_explicit():
+    from navigate.tools.slab_calibration import SlabCalibration
+    from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
+
+    calibration = make_calibration().to_dict()
+    controller, parent, view, _ = make_controller({"calibration": calibration})
+    settings = controller._collect_settings()
+    assert settings["calibration"] == calibration
+    document = OpticalGeometryDocument.from_dict(settings["optical_geometry"])
+    assert (
+        document.compile(SlabCalibration.from_dict(calibration)).to_dict()
+        == calibration
+    )
+    assert document.to_dict()["views"][0]["qualification"]["status"] == "imported"
+    controller.optical_preset()
+    settings = controller._collect_settings()
+    optical = settings["optical_geometry"]["views"][0]
+    assert optical["mode"] == "angle_xz"
+    assert optical["angle_xz_deg"] == -45
+    assert optical["illumination_arm"] == "left"
+    assert optical["detection_arm"] == "right"
+    assert optical["qualification"]["status"] == "nominal"
+    assert settings["calibration"] == calibration
+    parent.execute.assert_not_called()
+
+
+def test_optical_edits_are_per_view_and_invalidate_preview():
+    calibration = make_calibration().to_dict()
+    other = copy.deepcopy(calibration["views"][0])
+    other["view_id"] = "right"
+    calibration["views"].append(other)
+    controller, parent, view, _ = make_controller({"calibration": calibration})
+    controller._preview_settings = {"output_directory": "/run"}
+    controller._execution_allowed = True
+    view.optical_variables["center_um"].set("1, 2, 3")
+    assert controller._preview_settings is None
+    view.optical_variables["view_id"].set("right")
+    assert view.optical_variables["center_um"].get() == "0.0, 0.0, 0.0"
+    view.optical_variables["center_um"].set("4, 5, 6")
+    view.optical_variables["view_id"].set("left")
+    assert view.optical_variables["center_um"].get() == "1.0, 2.0, 3.0"
+    document = controller._collect_settings()["optical_geometry"]
+    assert [v["center_um"] for v in document["views"]] == [[1, 2, 3], [4, 5, 6]]
+    view.optical_variables["center_um"].set("bad")
+    assert not controller.preview()
+    parent.execute.assert_not_called()
+    view.optical_variables["view_id"].set("right")
+    assert view.optical_variables["view_id"].get() == "left"
+    assert "Correct this view" in view.status.get()
+
+
+def test_neuroglancer_opt_in_round_trips_and_reports_export_failure():
+    controller, _, view, _ = make_controller({"save_neuroglancer": True})
+    assert view.variables["save_neuroglancer"].get() == "yes"
+    assert controller._collect_settings()["save_neuroglancer"] is True
+    controller._request_id = "run"
+    controller._apply_status(
+        {"request_id": "run", "status": "complete", "visualization_error": "disk full"}
+    )
+    assert "Visualization: disk full" in view.status.get()
+    assert not controller._busy
+
+
+@pytest.mark.parametrize("saved_optical", ["invalid", {}, {"views": []}])
+def test_invalid_saved_optical_geometry_can_be_repaired_without_crashing(saved_optical):
+    controller, parent, view, _ = make_controller(
+        {
+            "calibration": make_calibration().to_dict(),
+            "optical_geometry": saved_optical,
+        }
+    )
+    assert "Saved optical geometry is invalid" in view.status.get()
+    assert not controller.preview()
+    parent.execute.assert_not_called()
+    assert controller.apply_optical_view()
+    assert controller._optical_load_error is None
+    assert controller._collect_settings()["optical_geometry"]["views"]
+
+
+def test_optical_save_load_uses_worker_and_restores_document(tmp_path, monkeypatch):
+    import navigate.controller.sub_controllers.continuous_slab as module
+
+    controller, parent, view, queued = make_controller(
+        {"calibration": make_calibration().to_dict()}
+    )
+    path = tmp_path / "optical.json"
+    controller.optical_preset()
+    monkeypatch.setattr(
+        module.filedialog, "asksaveasfilename", lambda **kwargs: str(path)
+    )
+    controller.save_optical_geometry()
+    assert not path.exists()
+    worker = parent.threads_pool.createThread.call_args.args[1]
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert path.exists()
+    for callback, args in queued:
+        callback(*args)
+    queued.clear()
+    original = json.loads(path.read_text())
+    view.optical_variables["angle_xz_deg"].set("-30")
+    monkeypatch.setattr(
+        module.filedialog, "askopenfilename", lambda **kwargs: str(path)
+    )
+    controller.load_optical_geometry()
+    worker = parent.threads_pool.createThread.call_args.args[1]
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    for callback, args in queued:
+        callback(*args)
+    assert controller._collect_settings()["optical_geometry"] == original
+
+
+def test_neuroglancer_launcher_does_not_read_tk_on_worker(tmp_path, monkeypatch):
+    import subprocess
+    import navigate.controller.sub_controllers.continuous_slab as module
+
+    controller, parent, view, queued = make_controller(
+        {"output_directory": str(tmp_path)}
+    )
+    package = tmp_path / "visualization" / "neuroglancer"
+    package.mkdir(parents=True)
+    (package / "sources.json").write_text("{}")
+    process = MagicMock()
+    process.poll.return_value = None
+    process.wait.side_effect = subprocess.TimeoutExpired("viewer", 1)
+    launch = MagicMock(return_value=process)
+    monkeypatch.setattr(module.subprocess, "Popen", launch)
+    controller.open_neuroglancer()
+    launch.assert_not_called()
+    worker = parent.threads_pool.createThread.call_args.args[1]
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert launch.call_args.args[0][-1] == str(tmp_path)
+    for callback, args in queued:
+        callback(*args)
+    assert "launcher started" in view.status.get()
+    parent.execute.assert_not_called()
+
+
+def test_neuroglancer_stop_only_terminates_owned_process_off_tk():
+    controller, parent, view, queued = make_controller()
+    process = MagicMock()
+    process.poll.return_value = None
+    parent._slab_viewer_process = process
+    controller.stop_neuroglancer()
+    process.terminate.assert_not_called()
+    worker = parent.threads_pool.createThread.call_args.args[1]
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    process.terminate.assert_called_once()
+    process.wait.assert_called_once_with(timeout=10)
+    assert parent._slab_viewer_process is None
+    for callback, args in queued:
+        callback(*args)
+    assert "dataset released" in view.status.get()

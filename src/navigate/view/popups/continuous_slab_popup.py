@@ -28,6 +28,7 @@ class ContinuousSlabPopup:
         self.inputs: dict[str, ttk.Entry] = {}
         self.buttons: dict[str, ttk.Button] = {}
         self._choice_fields: set[str] = set()
+        self._busy = False
         frame = self.popup.get_frame()
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
@@ -100,6 +101,21 @@ class ContinuousSlabPopup:
         self._field(right, 2, "height_start_um", "Range start (µm)")
         self._field(right, 3, "height_end_um", "Range end (µm)")
         self._field(right, 4, "height_step_um", "Range step (µm)")
+        height_style = ttk.Style(self.popup)
+        height_style.map(
+            "Slab.Height.TEntry",
+            fieldbackground=[("disabled", get_theme_color("panel_bg"))],
+            foreground=[("disabled", get_theme_color("muted_text"))],
+        )
+        for name in (
+            "height_positions_um",
+            "height_start_um",
+            "height_end_um",
+            "height_step_um",
+        ):
+            self.inputs[name].configure(style="Slab.Height.TEntry")
+        self.variables["height_mode"].trace_add("write", self._update_height_controls)
+        self._update_height_controls()
         self._field(
             right, 5, "focus_positions_um", "Focus targets (µm, comma-separated)"
         )
@@ -318,6 +334,7 @@ class ContinuousSlabPopup:
 
     def set_busy(self, busy: bool) -> None:
         """Disable editable settings while a frozen acquisition is active."""
+        self._busy = busy
         for name, widget in self.inputs.items():
             widget.configure(
                 state=(
@@ -328,6 +345,21 @@ class ContinuousSlabPopup:
             )
         for name in ("browse_calibration", "load_calibration", "browse_output"):
             self.buttons[name].configure(state="disabled" if busy else "normal")
+        self._update_height_controls()
+
+    def _update_height_controls(self, *_args: str) -> None:
+        """Enable only the selected height mode's inputs without clearing values."""
+        mode = self.variables["height_mode"].get()
+        for name, required_mode in (
+            ("height_positions_um", "list"),
+            ("height_start_um", "range"),
+            ("height_end_um", "range"),
+            ("height_step_um", "range"),
+        ):
+            enabled = not self._busy and mode == required_mode
+            self.inputs[name].configure(
+                state="normal" if enabled else "disabled", takefocus=enabled
+            )
 
     def show_sweeps(self, rows: list[tuple[object, ...]]) -> None:
         """Replace the bounded preview table on the Tk thread."""

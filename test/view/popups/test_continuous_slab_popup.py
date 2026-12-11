@@ -32,6 +32,66 @@ def test_active_run_locks_entries_and_restores_readonly_choices(popup):
     assert str(popup.inputs["timing_mode"].cget("state")) == "readonly"
 
 
+@pytest.mark.parametrize("mode", ["auto", "list", "range"])
+def test_height_mode_controls_only_relevant_inputs_and_preserves_values(popup, mode):
+    values = {
+        "height_positions_um": "-35500, -34000",
+        "height_start_um": "-35500",
+        "height_end_um": "-34000",
+        "height_step_um": "375",
+    }
+    for name, value in values.items():
+        popup.variables[name].set(value)
+
+    # Exercise variable writes used both by the dropdown and saved settings.
+    for selected in ("list", "range", "auto", mode):
+        popup.variables["height_mode"].set(selected)
+        for name, value in values.items():
+            enabled = selected == ("list" if name == "height_positions_um" else "range")
+            assert popup.inputs[name].instate(["!disabled" if enabled else "disabled"])
+            assert int(popup.inputs[name].cget("takefocus")) == int(enabled)
+            assert popup.variables[name].get() == value
+        assert popup.inputs["focus_positions_um"].instate(["!disabled"])
+
+    popup.set_busy(True)
+    popup.variables["height_mode"].set(mode)
+    assert all(popup.inputs[name].instate(["disabled"]) for name in values)
+    assert popup.inputs["focus_positions_um"].instate(["disabled"])
+    popup.set_busy(False)
+    for name in values:
+        enabled = mode == ("list" if name == "height_positions_um" else "range")
+        assert popup.inputs[name].instate(["!disabled" if enabled else "disabled"])
+        assert popup.variables[name].get() == values[name]
+    assert popup.inputs["height_mode"].instate(["readonly", "!disabled"])
+    assert popup.inputs["focus_positions_um"].instate(["!disabled"])
+
+
+def test_disabled_height_style_is_dimmed_without_changing_other_entries(tk_root):
+    from tkinter import ttk
+    from navigate.view.theme import get_theme_color
+
+    style = ttk.Style(tk_root)
+    entry_map = style.map("TEntry")
+    view = ContinuousSlabPopup(tk_root)
+    try:
+        for name in (
+            "height_positions_um",
+            "height_start_um",
+            "height_end_um",
+            "height_step_um",
+        ):
+            entry_style = view.inputs[name].cget("style")
+            assert style.lookup(entry_style, "fieldbackground", ("disabled",)) == (
+                get_theme_color("panel_bg")
+            )
+            assert style.lookup(entry_style, "foreground", ("disabled",)) == (
+                get_theme_color("muted_text")
+            )
+        assert style.map("TEntry") == entry_map
+    finally:
+        view.popup.destroy()
+
+
 def test_native_controls_are_opt_in_and_do_not_overlap_help(popup):
     assert popup.inputs["scan_execution"].cget("values") == (
         "Independent rows",

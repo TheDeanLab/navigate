@@ -16,12 +16,63 @@ from navigate.model.devices.APIs.asi.native_raster import (
     NativeRasterProgram,
     compile_native_raster,
     native_raster_candidates,
+    native_execution_groups,
     stage_native_raster,
 )
 from navigate.model.devices.APIs.asi.scan_protocol import ScanError, ScanProgram
 from navigate.tools.slab_geometry import plan_slab, plan_sweep_groups
 from test.model.devices.APIs.asi.test_asi_scan import ScanSerial, capabilities
 from test.model.test_synthetic_slab_acquisition import make_slab
+
+
+@pytest.mark.parametrize("rows, sizes", [(9, [5, 4]), (13, [7, 6]), (17, [6, 6, 5])])
+def test_native_batches_partition_rows_without_singletons(rows, sizes):
+    from navigate.tools.slab_geometry import Bounds3D
+
+    source = make_slab()
+    plan = plan_slab(
+        source.calibration,
+        replace(
+            source.request,
+            bounds=Bounds3D((0, -3 * rows, -1), (3, 3 * rows, 1)),
+        ),
+    )
+    groups = native_execution_groups(plan)
+    assert [len(group) for group in groups] == sizes
+    assert tuple(i for group in groups for i in group) == tuple(range(rows))
+    for group in groups:
+        compiled = compile_native_raster(plan, tuple((i,) for i in group))
+        assert compiled.line_sweep_ids == tuple((str(i),) for i in group)
+    limited = native_execution_groups(plan, max_frames=plan.sweeps[0].frame_count * 3)
+    assert all(2 <= len(group) <= 3 for group in limited)
+    with pytest.raises(ValueError, match="singleton"):
+        native_execution_groups(plan, max_rows=2)
+
+
+def test_native_long_strip_uses_configured_frame_budget():
+    from navigate.tools.slab_geometry import Bounds3D
+
+    source = make_slab(multi=True)
+    calibration = replace(
+        source.calibration,
+        axes=tuple(
+            replace(axis, limits_um=(-400000, 400000))
+            for axis in source.calibration.axes
+        ),
+    )
+    plan = plan_slab(
+        calibration,
+        replace(
+            source.request,
+            bounds=Bounds3D((0, -5, -1), (300000, 5, 1)),
+            focus_positions_um=(7,),
+            spacing_um=1.4,
+        ),
+    )
+    assert plan.sweeps[0].frame_count > 214000
+    assert native_execution_groups(plan, max_frames=500000) == ((0, 1),)
+    with pytest.raises(ValueError, match="two complete rows"):
+        native_execution_groups(plan, max_frames=600)
 
 
 def program(**changes: Any) -> NativeRasterProgram:

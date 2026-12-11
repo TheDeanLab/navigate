@@ -201,10 +201,11 @@ Software coverage includes profile validation, device rename/identity changes,
 NI resource conflicts, frozen previews, configuration editor round trips and
 an alternative stage/camera implementation with no ASI or DCAM attributes.
 Existing motion, stop, recovery, native row accounting and writer tests remain
-separate from physical acceptance. The initial implementation retains the native
-receiver qualification envelope of 2–8 rows and at most 600 total frames per
-batch. Configured budgets can narrow these bounds; expanding them requires
-additional implementation and qualification.
+separate from physical acceptance. Native execution partitions compatible rows
+into batches of 2–8 within ``motion.max_frames``. The historical 600-frame
+commissioning ceiling is no longer hard-coded. Larger budgets still require
+physical acceptance at the selected rate and storage destination. See
+:doc:`native_raster_qualification` for buffering and long-strip limits.
 
 
 Physical qualification, 2026-12-03

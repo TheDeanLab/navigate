@@ -46,6 +46,23 @@ def test_boundaries_require_full_rows_and_dark_intervals():
         receiver.finish((21, 20, 20))
 
 
+@pytest.mark.parametrize("frames", [1789, 214287])
+def test_long_native_rows_retain_exact_boundary_accounting(frames):
+    receiver = NativeLineBoundaries(2, frames)
+    for row in range(2):
+        receiver.observe(True, (row * frames,) * 3, row * 100 + 1)
+        receiver.observe(False, ((row + 1) * frames,) * 3, row * 100 + 99)
+    receiver.finish((2 * frames,) * 3)
+    assert receiver.completed == [(frames,) * 3] * 2
+    with pytest.raises(NIEncoderError, match="incomplete"):
+        receiver.finish((2 * frames, 2 * frames, 2 * frames - 1))
+
+
+def test_native_batch_cannot_overflow_event_counters():
+    with pytest.raises(ValueError, match="32-bit"):
+        NativeLineBoundaries(2, 2**31)
+
+
 @pytest.mark.parametrize(
     "events",
     [

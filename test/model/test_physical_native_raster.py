@@ -235,10 +235,22 @@ def test_eight_native_rows_share_bounded_buffers_during_disk_stall(
 
 
 @pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("frames", [4, 1000])
 def test_native_rows_save_global_camera_pixels_to_exact_local_coordinates(
-    tmp_path, monkeypatch, direction
+    tmp_path, monkeypatch, direction, frames
 ):
+    from navigate.tools.slab_geometry import Bounds3D, plan_slab
+
     plan = make_slab(multi=True, direction=direction)
+    plan = plan_slab(
+        replace(
+            plan.calibration,
+            axes=tuple(
+                replace(axis, limits_um=(-2000, 2000)) for axis in plan.calibration.axes
+            ),
+        ),
+        replace(plan.request, bounds=Bounds3D((0, -5, -3), (frames - 1, 5, 3))),
+    )
     backend = emulated_backend(monkeypatch)
     options = CoordinatorOptions(ring_capacity=8, pool_capacity=4, writer_capacity=4)
     result = SweepCoordinator(
@@ -273,6 +285,48 @@ def test_native_rows_save_global_camera_pixels_to_exact_local_coordinates(
         assert group["mode"] == "native_raster"
         assert group["trigger_offsets_ns"] is None
         assert group["native_global_sequence_offsets"] == [0, sweep.frame_count]
+    for session in backend.sessions:
+        assert session.trace.count("start_scan") == 1
+        copies = [
+            v[1] for v in session.trace if isinstance(v, tuple) and v[0] == "copy"
+        ]
+        assert copies == list(range(session.frame_count))
+        assert session.trace[-2:] == [("return", True), "restore_polling"]
+        assert not session._raw_receipts
+
+
+def test_split_native_batches_preserve_saved_row_identity(tmp_path, monkeypatch):
+    from navigate.tools.slab_geometry import Bounds3D, plan_slab
+
+    source = make_slab()
+    plan = plan_slab(
+        source.calibration,
+        replace(source.request, bounds=Bounds3D((0, -39, -1), (3, 39, 1))),
+    )
+    groups = native_execution_groups(plan)
+    assert [len(group) for group in groups] == [7, 6]
+    backend = emulated_backend(monkeypatch)
+    result = SweepCoordinator(
+        backend,
+        CoordinatorOptions(ring_capacity=8, pool_capacity=4, writer_capacity=4),
+        writer_factory=threaded_sweep_writer,
+        allow_physical=True,
+    ).run_slab(
+        plan,
+        tmp_path / "split",
+        "native-split",
+        confirmed_context={"native_raster_groups": [list(g) for g in groups]},
+    )
+    assert result.complete and len(backend.sessions) == 2
+    assert len(result.attempts) == 13
+    for group in groups:
+        for local_row, index in enumerate(group):
+            records, checkpoint = read_attempt(result.attempts[index])
+            assert checkpoint["complete"] and len(records) == 4
+            for ordinal, (record, pixels) in enumerate(records):
+                assert record["row_index"] == index
+                assert record["destination"]["position"] == index
+                assert np.all(pixels == local_row * 4 + ordinal)
     for session in backend.sessions:
         assert session.trace.count("start_scan") == 1
         copies = [
@@ -419,6 +473,10 @@ def test_native_service_previews_batches_and_runs_the_threaded_disk_writer(
     manifest = load_slab_manifest(tmp_path / "slab")
     assert manifest.requested_context["scan_execution"] == "native"
     assert all(item.execution_complete for item in manifest.attempts)
+    assert service._coordinator.options.ring_capacity == 32
+    assert service._coordinator.options.pool_capacity == 16
+    assert service._coordinator.options.writer_capacity == 16
+    assert service._coordinator.options.max_buffer_bytes == 1024**3
 
 
 @pytest.mark.parametrize(

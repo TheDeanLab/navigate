@@ -145,7 +145,7 @@ Manager as a **NI Data Acquisition Device**.
               laser_switch_state: False
 
 Sharing a digital camera trigger with Continuous Slab
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+"""""""""""""""""""""""""""""""""""""""""""""""""""""
 
 On a PXIe-6738, normal live/conventional acquisition and Continuous Slab can
 share ``port0/line0``. Configure the camera for external, positive-edge triggering

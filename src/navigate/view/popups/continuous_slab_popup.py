@@ -190,9 +190,10 @@ class ContinuousSlabPopup:
             "with the chosen initial direction at each height. Physical reverse "
             "scanning and simultaneous cameras still require instrument qualification. "
             "Native raster uses one camera acquisition for 2–8 uniformly spaced "
-            "rows (up to 600 frames total). It requires a configured scope-only "
-            "profile, one-direction traversal, and a separate stage row-SYNC "
-            "connection to PXIe-6363 P0.0. Check that wiring before enabling it.",
+            "rows per batch, within the configured frame budget. It requires a "
+            "configured scope-only profile, one-direction traversal, and a separate "
+            "stage row-SYNC connection to PXIe-6363 P0.0. Check that wiring before "
+            "enabling it.",
             wraplength=780,
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=16)
 

@@ -31,6 +31,7 @@
 
 # Standard Imports
 import math
+import re
 import logging
 from collections.abc import Iterator
 from functools import wraps
@@ -216,6 +217,10 @@ class NIDAQ(DAQBase):
 
         #: obj: NI DAQmx task for camera trigger
         self.camera_trigger_task = None
+        #: str or None: Digital camera line requiring an explicit low on release.
+        self._digital_camera_line: str | None = None
+        #: float: Bounded completion timeout for a finite digital camera waveform.
+        self._digital_camera_timeout = 5.0
 
         #: obj: NI DAQmx task for master trigger
         self.master_trigger_task = None
@@ -650,6 +655,11 @@ class NIDAQ(DAQBase):
 
     def __del__(self) -> None:
         """Destructor."""
+        if getattr(self, "_digital_camera_line", None) is not None:
+            try:
+                self._stop_digital_acquisition()
+            except Exception:
+                logger.exception("Error releasing digital camera output")
         tasks = [
             getattr(self, "camera_trigger_task", None),
             getattr(self, "master_trigger_task", None),
@@ -830,19 +840,25 @@ class NIDAQ(DAQBase):
     def create_camera_task(self, channel_key: str) -> None:
         """Set up the camera trigger task.
 
-        TTL for triggering the camera. TTL is 4 ms in duration.
-        Channel that the TTL is delivered from, and its delay (typically ~10 ms), are
-        specified in the configuration.yaml file.
+        Counter channels retain their existing pulse timing. Single digital
+        lines use a finite, internally clocked waveform with a 4 ms high pulse
+        per sweep, the configured camera delay, and low initial/final samples.
 
         Parameters
         ----------
         channel_key : str
             Channel key for current channel.
         """
-        self.camera_trigger_task = nidaqmx.Task()
         camera_trigger_out_line = self.configuration["configuration"]["microscopes"][
             self.microscope_name
         ]["daq"]["camera_trigger_out_line"]
+
+        if re.fullmatch(r"/?[^/]+/port\d+/line\d+", camera_trigger_out_line):
+            self._create_digital_camera_task(channel_key, camera_trigger_out_line)
+            return
+        if not re.fullmatch(r"/?[^/]+/ctr\d+", camera_trigger_out_line):
+            raise ValueError("Camera trigger must be one counter or one digital line")
+        self.camera_trigger_task = nidaqmx.Task()
 
         # apply waveform templates
         camera_waveform_repeat_num = self.waveform_repeat_num * self.waveform_expand_num
@@ -872,9 +888,122 @@ class NIDAQ(DAQBase):
             samps_per_chan=camera_waveform_repeat_num,
         )
 
+    def _create_digital_camera_task(self, channel_key: str, line: str) -> None:
+        """Buffer finite, active-high camera pulses using the DO timing engine.
+
+        Parameters
+        ----------
+        channel_key : str
+            Channel whose sweep duration defines the frame period.
+        line : str
+            Single hardware-timed digital output, for example Dev1/port0/line0.
+        """
+        settings = self.configuration["configuration"]["microscopes"][
+            self.microscope_name
+        ]["daq"]
+        for name in ("master_trigger_out_line", "laser_port_switcher"):
+            if str(settings.get(name, "")).strip("/") == line.strip("/"):
+                raise ValueError(f"Camera trigger conflicts with {name}")
+        rate = float(self.sample_rate)
+        period = float(self.sweep_times[channel_key])
+        delay = float(self.camera_delay)
+        if not all(math.isfinite(v) for v in (rate, period, delay)) or (
+            rate <= 0 or period <= 0 or delay < 0
+        ):
+            raise ValueError("Digital camera timing must be finite and positive")
+        samples = int(rate * period)
+        # Guarantee an initial low and a final low, even for zero camera delay.
+        start = max(1, round(rate * delay))
+        width = max(1, round(rate * 0.004))
+        if start + width >= samples:
+            raise ValueError(
+                "Digital camera sweep must fit camera_delay, a 4 ms pulse, "
+                "and a final low sample"
+            )
+        repeats = self.waveform_repeat_num * self.waveform_expand_num
+        waveform = np.zeros(samples, dtype=np.bool_)
+        waveform[start : start + width] = True
+        self._digital_camera_timeout = samples * repeats / rate + 5.0
+        self._digital_camera_line = line
+        self.camera_trigger_task = nidaqmx.Task()
+        try:
+            self.camera_trigger_task.do_channels.add_do_chan(
+                line, line_grouping=nidaqmx.constants.LineGrouping.CHAN_FOR_ALL_LINES
+            )
+            self.camera_trigger_task.timing.cfg_samp_clk_timing(
+                rate=rate,
+                sample_mode=nidaqmx.constants.AcquisitionType.FINITE,
+                samps_per_chan=samples * repeats,
+            )
+            self.camera_trigger_task.write(np.tile(waveform, repeats), auto_start=False)
+        except BaseException:
+            self._stop_digital_acquisition()
+            raise
+
+    def _stop_digital_acquisition(self) -> None:
+        """Clear every task and drive the camera low before permitting slab use.
+
+        Failed task clears or low writes leave the resource-release latch set;
+        a subsequent slab session must not proceed with uncertain output state.
+        """
+        errors = []
+        tasks = [
+            getattr(self, "camera_trigger_task", None),
+            getattr(self, "master_trigger_task", None),
+        ]
+        tasks.extend(self.analog_output_tasks.values())
+        for task in tasks:
+            if task is None:
+                continue
+            try:
+                task.stop()
+            except Exception:
+                # Clear must still be attempted, including for unstarted tasks.
+                logger.debug(
+                    "Task stop failed during digital camera cleanup", exc_info=True
+                )
+            try:
+                self._close_legacy_task(task)
+            except Exception as error:
+                errors.append(error)
+        self.camera_trigger_task = None
+        self.master_trigger_task = None
+        self.analog_output_tasks = {}
+        line = self._digital_camera_line
+        if line is not None:
+            low_task = None
+            try:
+                low_task = nidaqmx.Task()
+                self.camera_trigger_task = low_task
+                low_task.do_channels.add_do_chan(
+                    line,
+                    line_grouping=nidaqmx.constants.LineGrouping.CHAN_FOR_ALL_LINES,
+                )
+                low_task.write(False, auto_start=True)
+            except Exception as error:
+                self._mark_legacy_release_uncertain()
+                errors.append(error)
+            finally:
+                if low_task is not None:
+                    try:
+                        self._close_legacy_task(low_task)
+                        self.camera_trigger_task = None
+                    except Exception as error:
+                        errors.append(error)
+        if self.wait_to_run_lock.locked():
+            self.wait_to_run_lock.release()
+        if errors:
+            raise RuntimeError(
+                f"Digital camera cleanup failed for {line}; NI recovery required. "
+                f"Underlying error: {errors[0]}"
+            ) from errors[0]
+        self._digital_camera_line = None
+
     @_legacy_operation
     def create_master_trigger_task(self) -> None:
         """Set up the DO master trigger task."""
+        if getattr(self, "master_trigger_task", None) is not None:
+            self._close_legacy_task(self.master_trigger_task)
         self.master_trigger_task = nidaqmx.Task()
         master_trigger_out_line = self.configuration["configuration"]["microscopes"][
             self.microscope_name
@@ -979,14 +1108,19 @@ class NIDAQ(DAQBase):
         logger.info(f"Waveform Expand Num = {self.waveform_expand_num}")
         logger.info(f"Waveform Repeat Num = {self.waveform_repeat_num}")
 
-        self.create_camera_task(channel_key)
-        self.create_analog_output_tasks(channel_key)
-        self.current_channel_key = channel_key
-        self.is_updating_analog_task = False
-        if self.wait_to_run_lock.locked():
-            self.wait_to_run_lock.release()
-        # Specify ports, timing, and triggering
-        self.set_external_trigger(self.external_trigger)
+        try:
+            self.create_camera_task(channel_key)
+            self.create_analog_output_tasks(channel_key)
+            self.current_channel_key = channel_key
+            self.is_updating_analog_task = False
+            if self.wait_to_run_lock.locked():
+                self.wait_to_run_lock.release()
+            # Specify ports, timing, and triggering
+            self.set_external_trigger(self.external_trigger)
+        except BaseException:
+            if self._digital_camera_line is not None:
+                self._stop_digital_acquisition()
+            raise
 
     @_legacy_operation
     def run_acquisition(self, wait_until_done: bool = True) -> None:
@@ -1002,24 +1136,52 @@ class NIDAQ(DAQBase):
             self.wait_to_run_lock.acquire()
             self.wait_to_run_lock.release()
 
-        if self.camera_trigger_task.is_task_done():
-            self.camera_trigger_task.start()
-            for task in self.analog_output_tasks.values():
-                task.start()
+        try:
+            if self.camera_trigger_task.is_task_done():
+                self.camera_trigger_task.start()
+                for task in self.analog_output_tasks.values():
+                    task.start()
 
-        if self.trigger_mode == "self-trigger":
-            self.master_trigger_task.write(
-                [False, True, True, True, False], auto_start=True
-            )
+            if self.trigger_mode == "self-trigger":
+                self.master_trigger_task.write(
+                    [False, True, True, True, False], auto_start=True
+                )
 
-        if wait_until_done:
-            self.wait_acquisition_done()
+            if wait_until_done:
+                self.wait_acquisition_done()
+        except BaseException:
+            if self._digital_camera_line is not None:
+                self._stop_digital_acquisition()
+            raise
 
         self.trigger_count += 1
 
     @_legacy_operation
     def wait_acquisition_done(self) -> None:
         """Wait acquisition tasks done"""
+
+        if self._digital_camera_line is not None:
+            try:
+                self.camera_trigger_task.wait_until_done(
+                    timeout=self._digital_camera_timeout
+                )
+                for task in self.analog_output_tasks.values():
+                    if self.trigger_mode == "self-trigger":
+                        task.wait_until_done(timeout=self._digital_camera_timeout)
+                    task.stop()
+                self.camera_trigger_task.stop()
+                if self.master_trigger_task is not None:
+                    self.master_trigger_task.stop()
+            except BaseException:
+                self._stop_digital_acquisition()
+                raise
+            if (
+                self.trigger_reset_count is not None
+                and self.trigger_count >= self.trigger_reset_count
+            ):
+                self.stop_acquisition()
+                self.prepare_acquisition(self.current_channel_key)
+            return
 
         try:
             self.camera_trigger_task.wait_until_done(timeout=10000)
@@ -1052,6 +1214,16 @@ class NIDAQ(DAQBase):
 
         Stop all tasks and close them.
         """
+        if self._digital_camera_line is not None:
+            self._stop_digital_acquisition()
+            if (
+                self.trigger_reset_count is not None
+                and self.trigger_count >= self.trigger_reset_count
+            ):
+                self.reset()
+                self.trigger_count = 0
+            return
+
         try:
             self.camera_trigger_task.stop()
             self._close_legacy_task(self.camera_trigger_task)

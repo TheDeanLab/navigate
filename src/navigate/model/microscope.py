@@ -226,6 +226,9 @@ class Microscope:
             self.microscope_name
         ].keys():
 
+            # Optical calibration is metadata, not an instrument driver.
+            if device_name == "slab_optical_geometry":
+                continue
             # DAQ and stage devices are handled separately; continuous_slab is
             # an acquisition profile, not a device.
             if device_name in ["daq", "stage", "continuous_slab"]:

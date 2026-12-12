@@ -166,7 +166,7 @@ class ContinuousSlabPopup:
         optical_actions.grid(row=2, column=0, columnspan=2, sticky="ew", pady=12)
         for column, (name, label) in enumerate(
             (
-                ("optical_preset", "Nominal left → right 45°"),
+                ("optical_preset", "Load microscope preset"),
                 ("optical_apply", "Apply view"),
                 ("optical_load", "Load optical JSON…"),
                 ("optical_save", "Save optical JSON…"),
@@ -176,8 +176,8 @@ class ContinuousSlabPopup:
             self.buttons[name].grid(row=0, column=column, padx=(0, 8))
         ttk.Label(
             optical,
-            text="The nominal preset assumes propagation in XZ and camera rows along "
-            "the beam; verify signs in raw images. Angle mode derives the pixel vectors. "
+            text="The microscope preset restores this view's configured optics; "
+            "loading a specimen keeps those optics. Angle mode derives the pixel vectors. "
             "Vector mode preserves measured orientation. Edits invalidate prior "
             "qualification and the slab preview. Load a measured optical JSON to "
             "retain its evidence and residuals.",
@@ -272,7 +272,7 @@ class ContinuousSlabPopup:
         self.inputs["scope_only"].grid(
             row=15, column=0, columnspan=3, sticky="w", pady=8
         )
-        self.variables["save_neuroglancer"] = tk.StringVar(master=frame, value="no")
+        self.variables["save_neuroglancer"] = tk.StringVar(master=frame, value="yes")
         self.inputs["save_neuroglancer"] = ttk.Checkbutton(
             acquisition,
             text="Save Neuroglancer visualization after acquisition",

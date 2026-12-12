@@ -110,7 +110,7 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         raise TypeError("Native row wiring confirmation must be boolean")
     if type(value.get("resume", False)) is not bool:
         raise ValueError("Resume must be boolean")
-    if type(value.get("save_neuroglancer", False)) is not bool:
+    if type(value.get("save_neuroglancer", True)) is not bool:
         raise ValueError("Save Neuroglancer visualization must be boolean")
     if not isinstance(value.get("request_id"), str) or not value["request_id"]:
         raise ValueError("Preview requires a request identifier")
@@ -179,8 +179,12 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         "request_id": value["request_id"],
         "acquisition_id": value.get("acquisition_id") or str(uuid4()),
         "optical_geometry": optical_geometry,
-        "save_neuroglancer": value.get("save_neuroglancer", False),
+        "save_neuroglancer": value.get("save_neuroglancer", True),
     }
+    if "optical_microscope" in value:
+        if not isinstance(value["optical_microscope"], str):
+            raise ValueError("Optical microscope owner must be a name")
+        normalized["optical_microscope"] = value["optical_microscope"]
     if normalized["resume"]:
         if not output:
             raise ValueError("Choose the existing slab directory to resume")
@@ -732,6 +736,9 @@ class SlabAcquisitionService:
         recovery_required = False
         neuroglancer_directory = None
         visualization_error = None
+        visualization_status = (
+            "skipped" if settings.get("save_neuroglancer", True) else "disabled"
+        )
         # Ephemeral GUI tokens and output location are not acquisition settings.
         requested = {
             "backend": settings["backend"],
@@ -852,7 +859,7 @@ class SlabAcquisitionService:
             if (
                 status == "complete"
                 and not recovery_required
-                and settings.get("save_neuroglancer", False)
+                and settings.get("save_neuroglancer", True)
             ):
                 try:
                     from navigate.model.slab_neuroglancer import export_neuroglancer
@@ -863,10 +870,12 @@ class SlabAcquisitionService:
                             optical_geometry=settings.get("optical_geometry"),
                         )
                     )
+                    visualization_status = "complete"
                 except Exception as visualization_exception:
                     # Image acquisition and its committed manifest remain valid
                     # if an optional, reproducible visualization export fails.
                     visualization_error = str(visualization_exception)
+                    visualization_status = "failed"
                     logging.getLogger(__name__).exception(
                         "Slab completed but Neuroglancer export failed"
                     )
@@ -888,6 +897,7 @@ class SlabAcquisitionService:
                     recovery_required=recovery_required,
                     neuroglancer_directory=neuroglancer_directory,
                     visualization_error=visualization_error,
+                    visualization_status=visualization_status,
                     message=(
                         "Recovery required before further acquisition"
                         if recovery_required

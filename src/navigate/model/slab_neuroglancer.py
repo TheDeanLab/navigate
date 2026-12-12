@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import itertools
+import importlib
 import json
 import math
 from pathlib import Path
@@ -417,6 +418,13 @@ def _export_package(
         warnings = []
         if profile is None:
             profile, warnings = _default_profile(source)
+        elif (
+            isinstance(profile, ReconstructionProfile)
+            and profile.profile_id == "geometric-preview-assumed-global-timing"
+        ):
+            # Explicitly reusing the default profile must preserve the same
+            # provenance warnings that the launcher revalidates later.
+            _, warnings = _default_profile(source)
         optical_geometry, optical_warnings = _optical_snapshot(source, optical_geometry)
         warnings.extend(optical_warnings)
         if not isinstance(profile, ReconstructionProfile):
@@ -479,10 +487,11 @@ def _export_package(
                 "Keep this package inside the acquisition when moving the folder.\n"
                 "No pixels have been copied, resampled, or rewritten.\n"
                 "The launcher verifies completed sweeps and serves bounded 3D Zarr chunks\n"
-                "on localhost. It uses the public Neuroglancer demo client, requiring\n"
-                "internet access and browser permission to access localhost. CORS is\n"
-                "limited to that client origin. Close the launcher to stop serving.\n"
-                "For a self-hosted client, add --viewer-url http://localhost:PORT.\n"
+                "on localhost, including the Neuroglancer client. Install the optional\n"
+                "viewer first: python -m pip install 'navigate-micro[neuroglancer]'.\n"
+                "After installation, viewing needs no internet connection. Close the\n"
+                "launcher to stop serving. For another client, explicitly add\n"
+                "--viewer-url https://CLIENT (or http://localhost:PORT).\n"
                 "state.template.json contains placeholders, not a directly usable URL.\n"
                 "Overlapping layers are displayed independently, not registered/fused.\n"
                 "This first version is single-resolution; large overviews may be slow.\n"
@@ -840,6 +849,101 @@ def start_viewer(
         raise
 
 
+@dataclass
+class LocalNeuroglancerService:
+    """Own a local Python Neuroglancer client and its verified slab data server.
+
+    The Python client has process-global server state. This service must run in
+    its own launcher process; it refuses to take over an already running server.
+    """
+
+    url: str
+    data_url: str
+    _data_service: NeuroglancerService
+    _client: Any
+    _viewer: Any
+    _closed: bool = False
+
+    def close(self) -> None:
+        """Stop the owned client, finish pending reads, and release the slab lease."""
+        if not self._closed:
+            try:
+                self._client.stop()
+            finally:
+                self._data_service.close()
+                self._closed = True
+
+
+def start_local_viewer(
+    package_dir: str | Path, open_browser: bool = True, *, port: int = 0
+) -> LocalNeuroglancerService:
+    """Launch the bundled Neuroglancer client and verified pixels on localhost.
+
+    Parameters
+    ----------
+    package_dir : str or pathlib.Path
+        Acquisition directory or a frozen/derived viewer package inside it.
+    open_browser : bool
+        Open the local client URL in the default browser.
+    port : int
+        Client TCP port, or zero to choose a free port. The data server uses a
+        separate free loopback port.
+
+    Returns
+    -------
+    LocalNeuroglancerService
+        Owner exposing a short local URL and an explicit ``close`` method.
+
+    Raises
+    ------
+    RuntimeError
+        The optional client is unavailable or its process-global server is
+        already in use. No acquisition or hardware connection is opened.
+    """
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+        raise ValueError("Local client port must be between 0 and 65535")
+    try:
+        client = importlib.import_module("neuroglancer")
+    except ImportError as error:
+        raise RuntimeError(
+            "The local Neuroglancer client is not installed or could not be imported. "
+            "Install it in this Navigate Python environment with: "
+            "python -m pip install 'navigate-micro[neuroglancer]'. "
+            "For a source checkout use: python -m pip install '.[neuroglancer]'. "
+            "Alternatively select a client explicitly with --viewer-url."
+        ) from error
+    if client.server.is_server_running():
+        raise RuntimeError(
+            "A Neuroglancer client is already running in this process; "
+            "launch this slab in a separate navigate-slab-view process"
+        )
+    data_service = None
+    try:
+        client.set_server_bind_address("127.0.0.1", port)
+        viewer = client.Viewer()
+        data_service = start_viewer(
+            package_dir, open_browser=False, viewer_url=client.server.get_server_url()
+        )
+        # Use the state rebuilt from verified source metadata, never arbitrary
+        # URLs/shaders in a saved state template. Keep the long state out of the
+        # browser URL: the local Python client owns it for this session.
+        viewer.set_state(json.loads(unquote(data_service.url.split("#!", 1)[1])))
+        url = viewer.get_viewer_url()
+        service = LocalNeuroglancerService(
+            url, data_service.data_url, data_service, client, viewer
+        )
+        if open_browser:
+            webbrowser.open(url)
+        return service
+    except BaseException:
+        try:
+            client.stop()
+        finally:
+            if data_service is not None:
+                data_service.close()
+        raise
+
+
 def main(argv: list[str] | None = None) -> int:
     """Launch a saved viewer package until interrupted, without acquiring hardware."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -865,10 +969,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--viewer-url",
-        default=_VIEWER,
-        help="Neuroglancer client URL (may be self-hosted)",
+        default=None,
+        help="Use this external client instead of the default local client",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Local client port (zero selects a free port)",
     )
     args = parser.parse_args(argv)
+    if not 0 <= args.port <= 65535:
+        parser.error("--port must be between 0 and 65535")
+    if args.viewer_url is not None and args.port != 0:
+        parser.error("--port applies only to the default local client")
     if args.profile is not None and not args.export:
         parser.error("--profile requires --export")
     if args.derive_optics is not None and (
@@ -912,9 +1026,14 @@ def main(argv: list[str] | None = None) -> int:
                     profile,
                     incomplete_policy=incomplete_policy,
                 )
-        service = start_viewer(
-            package, open_browser=not args.no_browser, viewer_url=args.viewer_url
-        )
+        if args.viewer_url is None:
+            service = start_local_viewer(
+                package, open_browser=not args.no_browser, port=args.port
+            )
+        else:
+            service = start_viewer(
+                package, open_browser=not args.no_browser, viewer_url=args.viewer_url
+            )
         print(service.url, flush=True)
         stopped.wait()
     except KeyboardInterrupt:

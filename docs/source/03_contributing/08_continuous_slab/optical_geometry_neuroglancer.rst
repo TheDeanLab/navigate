@@ -32,7 +32,7 @@ initially along +Y, with explicit signs and camera roll. The advanced vector
 editor supports general three-dimensional orientations. Pixel scale is contained
 in the vector magnitudes; it must not also be applied as an extra deskew factor.
 
-A nominal 45-degree preset is an authoring aid, not a measurement. Establish
+A nominal angle is an authoring aid, not a measurement. Establish
 camera orientation and scale using identifiable landmarks or beads and known
 stage displacements. Verify forward and reverse scans against the same specimen
 coordinates. Imported or nominal values must not be described as measured.
@@ -41,6 +41,58 @@ The compiled geometry retains the existing stage-axis mapping, specimen
 reference, and limits. Physical previews still obtain applicable absolute stage
 limits from the instrument configuration. No second editable travel policy is
 introduced by the optical editor.
+
+Keep optics when changing specimens
+---------------------------------------
+
+Save the instrument's optical document separately from each specimen reference.
+The microscope configuration accepts a :code:`slab_optical_geometry` mapping
+beside :code:`continuous_slab` under
+:code:`configuration.microscopes.<microscope name>`. In
+:file:`configuration.yaml`, the root is :code:`microscopes`, so the path starts
+there. The value is the complete versioned document produced by
+:guilabel:`Save optical JSON…`, including its views and qualification records;
+it is not a filename and does not belong inside the hardware profile.
+
+To install a microscope preset:
+
+#. Set and apply the intended optical geometry, then save its optical JSON.
+#. Close **navigate** and make a dated backup of :file:`configuration.yaml`.
+#. Copy the complete JSON document as the value of the microscope's
+   :code:`slab_optical_geometry` key. JSON mappings are also valid YAML values.
+#. Reopen **navigate**. A new slab setup uses that microscope's preset.
+   Experiments with a snapshot associated with this microscope retain that
+   explicit geometry. Older snapshots with no microscope association use the
+   configured preset when one is available, preventing an old angle from
+   silently replacing the instrument default. Choose
+   :guilabel:`Load microscope preset` to restore the configured geometry for
+   the selected view, then regenerate :guilabel:`Preview`.
+
+The preset button uses the selected microscope's configuration, including its
+angle, pixel signs, camera identity, and qualification. It does not impose
+−45 degrees or infer camera polarity from the arm names. If no microscope
+preset is configured, load optical JSON or enter the geometry explicitly.
+Saving optical JSON exports a document; it does not silently rewrite the
+microscope configuration.
+
+Loading another specimen reference retains the current optical document while
+using the new specimen's stage references, limits, and axis roles. A mismatched
+view identity or camera shape blocks preview until corrected. Optical snapshots
+are associated with their microscope so that changing instruments cannot silently
+reuse another microscope's geometry. A saved acquisition remains frozen even if
+the microscope preset changes later.
+
+For the current left-illumination/right-detection microscope, visual comparison
+selected a nominal +135-degree camera row, zero roll, and row/column signs of
++1. At 0.2337 µm per camera pixel this gives::
+
+   camera row:    (-0.165250854763, 0, +0.165250854763) µm/pixel
+   camera column: (0, +0.2337, 0) µm/pixel
+
+Keep this selection marked :code:`nominal` until physical calibration supplies
+measured orientation, scale, and evidence. It is a microscope-specific preset,
+not a default for other microscopes. Recompute coverage and height overlap after
+changing optics; old height lists may no longer cover the requested volume.
 
 Trajectory and timing
 ---------------------
@@ -66,13 +118,29 @@ this is not an optical or camera-timing qualification.
 Save and open a viewer
 ----------------------
 
-Select :guilabel:`Save Neuroglancer visualization` before previewing the scan.
+The :guilabel:`Save Neuroglancer visualization` option is enabled by default for
+setups that have no saved preference. An explicit saved opt-out remains disabled.
 After a successful acquisition and verified cleanup, the model worker writes
-an optional package under :file:`visualization/neuroglancer/`. Viewer export
+a package under :file:`visualization/neuroglancer/` when the option is enabled.
+Cancelled, failed, or recovery-required acquisitions are not exported
+automatically. Viewer export
 failure does not invalidate successfully saved image data; it is reported
 separately and can be retried offline.
 
+Install the optional local viewer in the same Python environment as
+**navigate**, using Python 3.10 or newer for the local client. From an installed
+distribution, use::
+
+   python -m pip install "navigate-micro[neuroglancer]"
+
+From the source checkout, use::
+
+   python -m pip install -e ".[neuroglancer]"
+
 Use :guilabel:`Open Neuroglancer` to launch the saved acquisition in a browser.
+Both the client application and image data are served locally. No external
+Neuroglancer website or microscope hardware connection is needed. Automatic
+export does not open a browser; open the viewer when ready to inspect the run.
 Use :guilabel:`Stop viewer` to release the dataset when finished; closing only
 the browser tab leaves the local service running. Exiting **navigate** also
 stops the viewer it launched.
@@ -98,10 +166,11 @@ the browser tab alone does not cancel preparation or release that lease.
 
 The launcher serves verified completed strips through a read-only localhost
 service. It does not initialize microscope devices. Keep that process running
-while browsing. The initial implementation loads the public Neuroglancer client
-and therefore needs network access to that client; image data are served locally.
-Browser policy may require local-network access permission. A self-hosted client
-can be used through the launcher options shown by ``--help``.
+while browsing. A missing optional viewer dependency produces an installation
+message instead of silently opening an external website. Use
+:code:`--viewer-url https://your-client.example` only when intentionally choosing
+an already hosted client. Browser policy may then require local-network access
+permission; image data still come from the local read-only service.
 
 The package stores a portable source manifest and a viewer-state template.
 The launcher resolves local paths into actual HTTP source URLs. An old browser
@@ -307,7 +376,7 @@ export continues to reject changes to the frozen optical geometry.
 Prepare a separate versioned optical JSON document for the acquisition's views.
 Use measured geometry when available. For a nominal geometry, keep its
 qualification status :code:`nominal` and state which angle and camera signs are
-assumptions. The current left-illumination/right-detection preset uses a camera
+assumptions. The earlier 2026-12-11 left-illumination/right-detection example used a camera
 row at −45 degrees from specimen +X toward +Z, zero camera roll, and explicit
 row and column signs of +1. This choice does not establish the physical camera
 polarity from the arm labels. At 0.2337 µm pixels, the nominal vectors are::
@@ -355,7 +424,7 @@ Reopen that package by passing its directory, rather than the acquisition root::
    PYTHONPATH=src python -m navigate.model.slab_neuroglancer \
        /path/to/acquisition/reconstructions/nominal45-20261211
 
-The launcher normally opens the public Neuroglancer client. Use
+The launcher normally serves the Neuroglancer client locally. Use
 :code:`--no-browser` to print the viewer link without opening a browser, or
 :code:`--viewer-url http://localhost:PORT` for an already running, self-hosted
 client. The source service remains read-only and local. Stop it with

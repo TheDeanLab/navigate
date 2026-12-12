@@ -74,7 +74,7 @@ DEFAULT_VALUES = {
     "resume": "new",
     "acquisition_id": "",
     "exposure_time_ms": "1.0",
-    "save_neuroglancer": "no",
+    "save_neuroglancer": "yes",
 }
 
 
@@ -120,6 +120,7 @@ class ContinuousSlabController:
         self._optical_document: dict[str, Any] | None = None
         self._optical_load_error: str | None = None
         self._optical_view_id = ""
+        self._optical_microscope = ""
         self._file_token: str | None = None
         self._traces: list[tuple[Any, str]] = []
         settings = _plain(
@@ -152,6 +153,34 @@ class ContinuousSlabController:
         self.view.popup.protocol("WM_DELETE_WINDOW", self.close_popup)
         self.view.popup.bind("<Escape>", lambda event: self.close_popup())
         self._update_buttons()
+
+    def _microscope_name(self) -> str:
+        """Return the instrument owning the current optical snapshot."""
+        return str(
+            self.parent_controller.configuration["experiment"]
+            .get("MicroscopeState", {})
+            .get("microscope_name", "")
+        )
+
+    def _microscope_optics(self) -> dict[str, Any] | None:
+        """Read the configured optical default without file or hardware I/O."""
+        microscope = (
+            self.parent_controller.configuration.get("configuration", {})
+            .get("microscopes", {})
+            .get(self._microscope_name(), {})
+        )
+        value = microscope.get("slab_optical_geometry")
+        if value is None:
+            return None
+        return OpticalGeometryDocument.from_dict(_snapshot(value)).to_dict()
+
+    def _validate_optical_binding(self) -> None:
+        """Reject incompatible specimen views while retaining the optical snapshot."""
+        if self._calibration is None or self._optical_document is None:
+            return
+        OpticalGeometryDocument.from_dict(self._optical_document).compile(
+            SlabCalibration.from_dict(self._calibration)
+        )
 
     def _populate(self, settings: dict[str, Any]) -> None:
         values = dict(DEFAULT_VALUES)
@@ -214,7 +243,7 @@ class ContinuousSlabController:
         )
         values["scope_only"] = "yes" if settings.get("scope_only") is True else "no"
         values["save_neuroglancer"] = (
-            "yes" if settings.get("save_neuroglancer") is True else "no"
+            "yes" if settings.get("save_neuroglancer", True) is True else "no"
         )
         values["resume"] = "resume" if settings.get("resume", False) else "new"
         height_range = settings.get("height_range_um")
@@ -244,18 +273,28 @@ class ContinuousSlabController:
                 self.view.variables[name].set(value)
             self._calibration = _snapshot(calibration) if calibration else None
             self._optical_load_error = None
+            self._optical_document = None
+            self._optical_microscope = self._microscope_name()
             try:
                 saved_optical = settings.get("optical_geometry")
+                owner = settings.get("optical_microscope")
+                configured_optical = self._microscope_optics()
+                if owner is not None and owner != self._optical_microscope:
+                    saved_optical = None
+                if owner is None and configured_optical is not None:
+                    # Legacy experiments do not identify the owning instrument.
+                    # Do not let one silently replace this microscope's optics.
+                    saved_optical = None
+                if saved_optical is None:
+                    saved_optical = configured_optical
                 optical = (
                     OpticalGeometryDocument.from_dict(_snapshot(saved_optical))
                     if saved_optical is not None
                     else None
                 )
-                if optical is not None and self._calibration is not None:
-                    optical.compile(SlabCalibration.from_dict(self._calibration))
                 self._optical_document = optical.to_dict() if optical else None
+                self._validate_optical_binding()
             except (TypeError, ValueError, KeyError, AttributeError) as error:
-                self._optical_document = None
                 self._optical_load_error = (
                     f"Saved optical geometry is invalid: {error}. "
                     "Load optical JSON or explicitly Apply view to replace it."
@@ -354,12 +393,19 @@ class ContinuousSlabController:
 
     def _store_optical_view(self) -> None:
         """Validate the visible editor and atomically update only its view."""
-        if self._optical_document is None or not self._optical_view_id:
+        if (
+            self._calibration is None
+            or self._optical_document is None
+            or not self._optical_view_id
+        ):
             return
         document = _snapshot(self._optical_document)
         item = next(
-            v for v in document["views"] if v["view_id"] == self._optical_view_id
+            (v for v in document["views"] if v["view_id"] == self._optical_view_id),
+            None,
         )
+        if item is None:
+            raise ValueError("Load optical JSON containing this specimen's view IDs")
         previous = _snapshot(item)
         fields = self.view.optical_variables
         mode = fields["mode"].get()
@@ -433,24 +479,37 @@ class ContinuousSlabController:
             return False
 
     def optical_preset(self) -> None:
-        """Explicitly apply the nominal left-illumination/right-detection preset."""
-        if self._busy or not self._optical_view_id:
+        """Restore this view from the microscope's explicit optical configuration."""
+        if self._busy or self._closed or not self._optical_view_id:
             return
-        self._updating = True
         try:
-            for name, value in {
-                "mode": "angle_xz",
-                "angle_xz_deg": "-45",
-                "camera_roll_deg": "0",
-                "row_sign": "+1",
-                "column_sign": "+1",
-                "illumination_arm": "left",
-                "detection_arm": "right",
-            }.items():
-                self.view.optical_variables[name].set(value)
-        finally:
-            self._updating = False
-        self.apply_optical_view()
+            preset = self._microscope_optics()
+            if preset is None:
+                raise ValueError(
+                    "No microscope optical preset is configured. Load optical JSON "
+                    "or configure this microscope's slab_optical_geometry."
+                )
+            selected = next(
+                (v for v in preset["views"] if v["view_id"] == self._optical_view_id),
+                None,
+            )
+            if selected is None:
+                raise ValueError("The microscope preset has no matching view")
+            document = _snapshot(self._optical_document)
+            document["geometry_id"] = preset["geometry_id"]
+            document["views"] = [
+                selected if v["view_id"] == self._optical_view_id else v
+                for v in document["views"]
+            ]
+            checked = OpticalGeometryDocument.from_dict(document)
+            checked.compile(SlabCalibration.from_dict(self._calibration))
+            self._optical_document = checked.to_dict()
+            self._optical_load_error = None
+            self._show_optical_view(self._optical_view_id)
+            self._changed()
+            self.view.status.set("Microscope optical preset loaded. Preview again.")
+        except (ValueError, TypeError, KeyError) as error:
+            self.view.status.set(str(error))
 
     def _file_work(self, worker: Any) -> None:
         """Schedule file and viewer work off Tk using the controller's pool."""
@@ -628,6 +687,8 @@ class ContinuousSlabController:
         self._file_work(worker)
 
     def _collect_settings(self) -> dict[str, Any]:
+        if self._microscope_name() != self._optical_microscope:
+            raise ValueError("Microscope changed. Close and reopen Continuous Slab.")
         if self._optical_load_error:
             raise ValueError(self._optical_load_error)
         if self._optical_document is not None:
@@ -743,6 +804,7 @@ class ContinuousSlabController:
             "acquisition_id": values["acquisition_id"],
             "exposure_time_ms": exposure,
             "optical_geometry": _snapshot(self._optical_document),
+            "optical_microscope": self._optical_microscope,
             "save_neuroglancer": values["save_neuroglancer"] == "yes",
         }
 
@@ -754,14 +816,13 @@ class ContinuousSlabController:
     def _changed(self, *_: Any) -> None:
         if self._updating or self._closed or self._busy:
             return
+        self._file_token = None
         self._preview_settings = None
         self._execution_allowed = False
         self._request_id = None
         path = self.view.variables["calibration_path"].get().strip()
         if path != self._calibration_path:
             self._calibration = None
-            self._optical_document = None
-            self._optical_load_error = None
             self._calibration_path = path
             self._updating = True
             try:
@@ -920,8 +981,14 @@ class ContinuousSlabController:
                 return
             calibration: dict[str, Any] = _snapshot(payload["calibration"])
             self._calibration = calibration
-            self._optical_document = None
-            self._optical_load_error = None
+            try:
+                self._validate_optical_binding()
+                self._optical_load_error = None
+            except (ValueError, TypeError, KeyError) as error:
+                self._optical_load_error = (
+                    f"Optical geometry does not match this specimen calibration: {error}. "
+                    "Load compatible optical JSON before previewing."
+                )
             self._calibration_path = (
                 self.view.variables["calibration_path"].get().strip()
             )
@@ -941,7 +1008,8 @@ class ContinuousSlabController:
             except (ValueError, TypeError):
                 pass
             self.view.status.set(
-                "Calibration loaded. Review roles and preview the slab."
+                self._optical_load_error
+                or "Specimen calibration loaded; optical geometry retained. Review roles and preview the slab."
             )
         elif status == "preview":
             if self._busy:

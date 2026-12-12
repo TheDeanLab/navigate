@@ -48,6 +48,10 @@ navigate = "navigate.main:main"
 navigate-slab-view = "navigate.model.slab_neuroglancer:main"
 
 [project.optional-dependencies]
+neuroglancer = [
+    "neuroglancer>=2.41.2,<3"
+    ]
+
 prodrive = [
     "harvesters==1.4.3"
     ]

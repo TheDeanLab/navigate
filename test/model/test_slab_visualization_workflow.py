@@ -71,14 +71,17 @@ def test_viewer_export_failure_does_not_reclassify_completed_image_data(
     assert load_slab_manifest(tmp_path / "slab").attempts[0].result.complete
 
 
-def test_viewer_export_is_opt_in_and_boolean(tmp_path, monkeypatch):
+def test_viewer_export_respects_explicit_opt_out_and_requires_boolean(
+    tmp_path, monkeypatch
+):
     def unexpected_export(*args, **kwargs):
-        pytest.fail("Viewer export was not requested")
+        pytest.fail("Viewer export was explicitly disabled")
 
     monkeypatch.setattr(
         "navigate.model.slab_neuroglancer.export_neuroglancer", unexpected_export
     )
     settings = settings_for(tmp_path)
+    settings["save_neuroglancer"] = False
     service = SlabAcquisitionService()
     service.start(service.preview(settings)["preview"]["normalized_settings"])
     assert service.join(20)

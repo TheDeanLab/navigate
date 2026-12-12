@@ -48,7 +48,7 @@ class Widget:
         self.options.update(kwargs)
 
 
-def make_controller(settings=None):
+def make_controller(settings=None, microscope_optics=None, microscope_name=""):
     optical_names = (
         "view_id",
         "mode",
@@ -111,10 +111,22 @@ def make_controller(settings=None):
 
     parent = SimpleNamespace(
         configuration={
+            "configuration": {
+                "microscopes": {
+                    microscope_name: (
+                        {"slab_optical_geometry": microscope_optics}
+                        if microscope_optics is not None
+                        else {}
+                    )
+                }
+            },
             "experiment": {
                 "ContinuousSlab": settings or {},
-                "MicroscopeState": {"channels": {"channel_2": {"is_selected": True}}},
-            }
+                "MicroscopeState": {
+                    "microscope_name": microscope_name,
+                    "channels": {"channel_2": {"is_selected": True}},
+                },
+            },
         },
         execute=MagicMock(),
         threads_pool=MagicMock(),
@@ -554,7 +566,7 @@ def test_preview_freezes_identity_without_overwriting_automatic_choice(ui, ident
     assert parent.execute.call_args.args[1]["acquisition_id"] == identity
 
 
-def test_optical_import_preserves_geometry_and_preset_is_explicit():
+def test_optical_import_preserves_geometry_without_configured_preset():
     from navigate.tools.slab_calibration import SlabCalibration
     from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
 
@@ -569,15 +581,173 @@ def test_optical_import_preserves_geometry_and_preset_is_explicit():
     )
     assert document.to_dict()["views"][0]["qualification"]["status"] == "imported"
     controller.optical_preset()
+    assert controller._collect_settings() == settings
+    assert "No microscope optical preset" in view.status.get()
+    parent.execute.assert_not_called()
+
+
+def nominal_optics(calibration=None):
+    from navigate.tools.slab_optical_geometry import default_optical_geometry
+
+    document = default_optical_geometry(calibration or make_calibration())
+    document["geometry_id"] = "test-nominal-plus135"
+    for optical in document["views"]:
+        optical.update(
+            mode="angle_xz",
+            angle_xz_deg=135.0,
+            illumination_arm="left",
+            detection_arm="right",
+        )
+        optical["qualification"].update(status="nominal", method="Visual comparison")
+    return document
+
+
+def test_configured_optics_are_independent_of_specimen_and_preset_restores_them():
+    document = nominal_optics()
+    calibration = make_calibration().to_dict()
+    controller, parent, view, _ = make_controller(
+        {"calibration": calibration}, document, "scope"
+    )
+    assert controller._collect_settings()["optical_geometry"] == document
+    view.optical_variables["angle_xz_deg"].set("45")
+    assert controller.apply_optical_view()
+    assert controller._collect_settings()["optical_geometry"] != document
+    controller.optical_preset()
     settings = controller._collect_settings()
-    optical = settings["optical_geometry"]["views"][0]
-    assert optical["mode"] == "angle_xz"
-    assert optical["angle_xz_deg"] == -45
-    assert optical["illumination_arm"] == "left"
-    assert optical["detection_arm"] == "right"
-    assert optical["qualification"]["status"] == "nominal"
+    assert settings["optical_geometry"] == document
+    assert settings["optical_microscope"] == "scope"
     assert settings["calibration"] == calibration
     parent.execute.assert_not_called()
+
+
+def test_specimen_change_preserves_optics_and_new_stage_reference():
+    document = nominal_optics()
+    controller, parent, view, _ = make_controller(
+        {"calibration": make_calibration().to_dict()}, document
+    )
+    view.variables["calibration_path"].set("/new-specimen.json")
+    assert controller._optical_document == document
+    assert controller._collect_settings()["optical_geometry"] == document
+    assert controller.import_calibration()
+    specimen = make_calibration().to_dict()
+    specimen["calibration_id"] = "new-specimen"
+    for axis in specimen["axes"]:
+        axis["reference_um"] += 10
+    controller.handle_status(
+        {
+            "request_id": controller._request_id,
+            "status": "calibration",
+            "calibration": specimen,
+        }
+    )
+    settings = controller._collect_settings()
+    assert settings["optical_geometry"] == document
+    assert settings["calibration"] == specimen
+    assert "optical geometry retained" in view.status.get()
+
+
+def test_microscope_preset_preserves_measured_evidence():
+    from navigate.tools.slab_optical_geometry import geometry_fingerprint
+
+    document = nominal_optics()
+    item = document["views"][0]
+    item["camera_identity"] = "test-camera"
+    item["qualification"].update(
+        status="measured",
+        method="bead calibration",
+        date="2026-12-12",
+        evidence="beads.json",
+        rms_error_um=0.1,
+        geometry_fingerprint=geometry_fingerprint(item),
+    )
+    controller, _, view, _ = make_controller(
+        {"calibration": make_calibration().to_dict()}, document
+    )
+    assert controller._optical_document == document
+    view.optical_variables["angle_xz_deg"].set("45")
+    assert controller.apply_optical_view()
+    assert (
+        controller._optical_document["views"][0]["qualification"]["status"] == "nominal"
+    )
+    controller.optical_preset()
+    assert controller._collect_settings()["optical_geometry"] == document
+
+
+def test_pending_optical_file_load_cannot_overwrite_newer_preset(tmp_path, monkeypatch):
+    import navigate.controller.sub_controllers.continuous_slab as module
+
+    document = nominal_optics()
+    controller, parent, _, queued = make_controller(
+        {"calibration": make_calibration().to_dict()}, document
+    )
+    other = copy.deepcopy(document)
+    other["views"][0]["angle_xz_deg"] = 45.0
+    path = tmp_path / "another-optics.json"
+    path.write_text(json.dumps(other))
+    monkeypatch.setattr(
+        module.filedialog, "askopenfilename", lambda **kwargs: str(path)
+    )
+    controller.load_optical_geometry()
+    worker = parent.threads_pool.createThread.call_args.args[1]
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    controller.optical_preset()
+    for callback, args in queued:
+        callback(*args)
+    assert controller._collect_settings()["optical_geometry"] == document
+
+
+def test_incompatible_specimen_does_not_silently_replace_saved_optics():
+    document = nominal_optics()
+    controller, parent, view, _ = make_controller(
+        {"calibration": make_calibration().to_dict()}, document
+    )
+    view.variables["calibration_path"].set("/new-specimen.json")
+    assert controller.import_calibration()
+    specimen = make_calibration().to_dict()
+    specimen["views"][0]["shape"] = [10, 10]
+    controller.handle_status(
+        {
+            "request_id": controller._request_id,
+            "status": "calibration",
+            "calibration": specimen,
+        }
+    )
+    assert controller._optical_document == document
+    assert "does not match" in view.status.get()
+    assert not controller.preview()
+
+
+def test_experiment_snapshot_overrides_default_but_not_another_microscope():
+    default = nominal_optics()
+    snapshot = copy.deepcopy(default)
+    snapshot["views"][0]["angle_xz_deg"] = 45.0
+    settings = {
+        "calibration": make_calibration().to_dict(),
+        "optical_geometry": snapshot,
+        "optical_microscope": "scope",
+    }
+    controller, _, _, _ = make_controller(settings, default, "scope")
+    assert controller._collect_settings()["optical_geometry"] == snapshot
+    legacy = {
+        key: value for key, value in settings.items() if key != "optical_microscope"
+    }
+    controller, _, _, _ = make_controller(legacy, default, "scope")
+    assert controller._collect_settings()["optical_geometry"] == default
+    controller, parent, view, _ = make_controller(settings, default, "another")
+    assert controller._collect_settings()["optical_geometry"] == default
+    parent.configuration["experiment"]["MicroscopeState"]["microscope_name"] = "changed"
+    assert not controller.preview()
+    assert "Microscope changed" in view.status.get()
+
+
+@pytest.mark.parametrize(
+    "saved, expected", [({}, True), ({"save_neuroglancer": False}, False)]
+)
+def test_neuroglancer_export_default_preserves_explicit_opt_out(saved, expected):
+    controller, _, _, _ = make_controller(saved)
+    assert controller._collect_settings()["save_neuroglancer"] is expected
 
 
 def test_optical_edits_are_per_view_and_invalidate_preview():

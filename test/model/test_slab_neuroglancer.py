@@ -405,6 +405,8 @@ def test_sigterm_releases_cli_viewer_source_lease(tmp_path):
             "navigate.model.slab_neuroglancer",
             str(root),
             "--no-browser",
+            "--viewer-url",
+            "https://neuroglancer-demo.appspot.com",
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -450,7 +452,15 @@ def hold_verification(*args):
 slab_reader._verify_complete = hold_verification
 raise SystemExit(slab_neuroglancer.main(sys.argv[1:]))
 """
-    command = [sys.executable, "-c", script, str(root), "--no-browser"]
+    command = [
+        sys.executable,
+        "-c",
+        script,
+        str(root),
+        "--no-browser",
+        "--viewer-url",
+        "https://neuroglancer-demo.appspot.com",
+    ]
     if export:
         command.append("--export")
     process = subprocess.Popen(
@@ -483,3 +493,289 @@ def test_qualification_warning_cannot_be_removed_from_saved_package(tmp_path):
     path.write_text(json.dumps(document))
     with pytest.raises(ValueError, match="qualification warnings differ"):
         start_viewer(output, open_browser=False)
+
+
+def test_explicit_default_profile_preserves_launch_warning_provenance(
+    tmp_path, monkeypatch
+):
+    """Supplying the assumed-default profile explicitly must remain launchable."""
+    from navigate.model import slab_neuroglancer
+
+    root, _ = acquire(tmp_path)
+    profile = replace(
+        profile_for(root), profile_id="geometric-preview-assumed-global-timing"
+    )
+    warning = "Geometric preview only: explicitly reused assumed timing."
+    monkeypatch.setattr(
+        slab_neuroglancer, "_default_profile", lambda source: (profile, [warning])
+    )
+    output = export_neuroglancer(root, profile)
+    assert warning in json.loads((output / "sources.json").read_text())["warnings"]
+    service = start_viewer(root, open_browser=False)
+    service.close()
+
+
+def test_missing_local_client_does_not_lock_source(tmp_path, monkeypatch):
+    from navigate.model import slab_neuroglancer
+
+    root, _ = acquire(tmp_path)
+    export_neuroglancer(root)
+
+    def missing(name):
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(slab_neuroglancer.importlib, "import_module", missing)
+    with pytest.raises(RuntimeError, match=r"navigate-micro\[neuroglancer\]"):
+        slab_neuroglancer.start_local_viewer(root, open_browser=False)
+    assert not (root / ".slab-owner").exists()
+
+
+@pytest.fixture
+def fake_local_client(monkeypatch):
+    """Exercise local client ownership without requiring the optional dependency."""
+    from types import SimpleNamespace
+    from navigate.model import slab_neuroglancer
+
+    client = SimpleNamespace(running=False, stopped=0, state=None)
+    client.server = SimpleNamespace(
+        is_server_running=lambda: client.running,
+        get_server_url=lambda: "http://127.0.0.1:54321",
+    )
+
+    def bind(address, port):
+        client.bound = (address, port)
+
+    def viewer():
+        client.running = True
+
+        def set_state(state):
+            client.state = state
+
+        return SimpleNamespace(
+            set_state=set_state,
+            get_viewer_url=lambda: "http://127.0.0.1:54321/v/token/",
+        )
+
+    def stop():
+        client.running = False
+        client.stopped += 1
+
+    client.set_server_bind_address = bind
+    client.Viewer = viewer
+    client.stop = stop
+    monkeypatch.setattr(
+        slab_neuroglancer.importlib, "import_module", lambda name: client
+    )
+    return client
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_local_client_keeps_verified_multistrip_state_and_releases_lease(
+    tmp_path, fake_local_client, direction
+):
+    from navigate.model.slab_neuroglancer import start_local_viewer
+
+    root, _ = acquire(tmp_path, plan=make_slab(multi=True, direction=direction))
+    package = export_neuroglancer(root)
+    before = snapshot(root)
+    service = start_local_viewer(package, open_browser=False)
+    try:
+        assert service.url == "http://127.0.0.1:54321/v/token/"
+        assert fake_local_client.bound == ("127.0.0.1", 0)
+        assert len(fake_local_client.state["layers"]) == 4
+        with urlopen(service.data_url + "/state.json", timeout=5) as response:
+            assert json.load(response) == fake_local_client.state
+        layer = fake_local_client.state["layers"][0]
+        with urlopen(
+            layer["source"]["url"].removeprefix("zarr://") + "/0.0.0", timeout=5
+        ) as response:
+            assert response.read()
+            assert (
+                response.headers["Access-Control-Allow-Origin"]
+                == "http://127.0.0.1:54321"
+            )
+    finally:
+        service.close()
+        service.close()
+    assert fake_local_client.stopped == 1
+    assert not fake_local_client.running
+    assert snapshot(root) == before
+    with open_saved_slab(root):
+        pass
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_local_browser_failure_closes_client_and_source(
+    tmp_path, fake_local_client, monkeypatch, failure
+):
+    from navigate.model import slab_neuroglancer
+
+    root, _ = acquire(tmp_path)
+    export_neuroglancer(root)
+
+    def fail(url):
+        assert fake_local_client.running
+        assert (root / ".slab-owner").exists()
+        raise failure("browser failed")
+
+    monkeypatch.setattr(slab_neuroglancer.webbrowser, "open", fail)
+    with pytest.raises(failure, match="browser failed"):
+        slab_neuroglancer.start_local_viewer(root)
+    assert not fake_local_client.running
+    assert fake_local_client.stopped == 1
+    with open_saved_slab(root):
+        pass
+
+
+def test_local_source_failure_stops_client(tmp_path, fake_local_client):
+    from navigate.model.slab_neuroglancer import start_local_viewer
+
+    with pytest.raises(FileNotFoundError):
+        start_local_viewer(tmp_path, open_browser=False)
+    assert fake_local_client.stopped == 1
+    assert not fake_local_client.running
+
+
+def test_local_launcher_does_not_take_over_an_existing_client(
+    tmp_path, fake_local_client
+):
+    from navigate.model.slab_neuroglancer import start_local_viewer
+
+    fake_local_client.running = True
+    with pytest.raises(RuntimeError, match="already running"):
+        start_local_viewer(tmp_path, open_browser=False)
+    assert fake_local_client.running
+    assert fake_local_client.stopped == 0
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_cli_selects_local_client_unless_explicitly_overridden(
+    tmp_path, monkeypatch, external
+):
+    from types import SimpleNamespace
+    from navigate.model import slab_neuroglancer
+
+    calls = []
+
+    def start(package, **kwargs):
+        calls.append((package, kwargs))
+        return SimpleNamespace(url="http://test", close=lambda: calls.append("closed"))
+
+    monkeypatch.setattr(
+        slab_neuroglancer,
+        "start_local_viewer" if not external else "start_viewer",
+        start,
+    )
+
+    def unused(*args, **kwargs):
+        pytest.fail("Wrong client selected")
+
+    monkeypatch.setattr(
+        slab_neuroglancer,
+        "start_viewer" if not external else "start_local_viewer",
+        unused,
+    )
+    monkeypatch.setattr(slab_neuroglancer.threading.Event, "wait", lambda self: None)
+    args = [str(tmp_path), "--no-browser"]
+    if external:
+        args += ["--viewer-url", "http://localhost:8000"]
+    assert slab_neuroglancer.main(args) == 0
+    assert calls == [
+        (
+            tmp_path,
+            {
+                "open_browser": False,
+                **(
+                    {"viewer_url": "http://localhost:8000"} if external else {"port": 0}
+                ),
+            },
+        ),
+        "closed",
+    ]
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+def test_installed_local_client_serves_its_own_assets_and_pixels(tmp_path, direction):
+    """Optional integration check; the HTTP client/assets do not use the internet."""
+    client = pytest.importorskip("neuroglancer")
+    from navigate.model.slab_neuroglancer import start_local_viewer
+
+    root, _ = acquire(tmp_path, plan=make_slab(multi=True, direction=direction))
+    export_neuroglancer(root)
+    service = start_local_viewer(root, open_browser=False)
+    try:
+        assert service.url.startswith("http://127.0.0.1:")
+        with urlopen(service.url, timeout=10) as response:
+            html = response.read()
+            assert response.status == 200
+            assert b"neuroglancer" in html.lower()
+        import re
+        from urllib.parse import urljoin, urlsplit
+
+        scripts = re.findall(r'src="([^"]+\.js)"', html.decode())
+        assert scripts
+        for script in scripts:
+            script_url = urljoin(service.url, script)
+            assert urlsplit(script_url).netloc == urlsplit(service.url).netloc
+            with urlopen(script_url, timeout=10) as response:
+                assert response.status == 200
+                assert response.read()
+        with urlopen(service.data_url + "/state.json", timeout=5) as response:
+            state = json.load(response)
+        assert len(state["layers"]) == 4
+        with urlopen(
+            service.data_url + "/sources/sweep-000000/0.0.0", timeout=5
+        ) as response:
+            assert response.read()
+        assert len(service._viewer.state.layers) == 4
+    finally:
+        service.close()
+    assert not client.server.is_server_running()
+    with open_saved_slab(root):
+        pass
+
+
+def test_installed_local_cli_sigterm_releases_both_servers(tmp_path):
+    """The default GUI launcher subprocess releases its read lease on Stop."""
+    import os
+    import select
+    import subprocess
+    import sys
+
+    if os.name != "posix":
+        pytest.skip("POSIX SIGTERM behavior")
+    pytest.importorskip("neuroglancer")
+    root, _ = acquire(tmp_path)
+    export_neuroglancer(root)
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "navigate.model.slab_neuroglancer",
+            str(root),
+            "--no-browser",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert select.select([process.stdout], [], [], 20)[0]
+        url = process.stdout.readline().strip()
+        assert url.startswith("http://127.0.0.1:")
+        with urlopen(url, timeout=10) as response:
+            assert response.status == 200
+        assert (root / ".slab-owner").exists()
+        process.terminate()
+        _, error = process.communicate(timeout=10)
+        assert process.returncode == 0, error
+        with open_saved_slab(root):
+            pass
+        from urllib.error import URLError
+
+        with pytest.raises(URLError):
+            urlopen(url, timeout=1)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=10)

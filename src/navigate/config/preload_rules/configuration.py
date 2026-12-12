@@ -1487,11 +1487,45 @@ def validate_slab_instruments(context: PreloadContext) -> None:
             )
 
 
+def validate_slab_optical_geometry(context: PreloadContext) -> None:
+    """Validate microscope optical presets without requiring a specimen.
+
+    The preset is separate from the hardware profile and is never repaired or
+    promoted from nominal to measured during preload. Camera identity and image
+    shape compatibility are checked when binding it to an acquisition.
+    """
+    from navigate.config.slab_instrument import plain
+    from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
+
+    for name, microscope in context.configuration["configuration"][
+        "microscopes"
+    ].items():
+        if "slab_optical_geometry" not in microscope:
+            continue
+        try:
+            OpticalGeometryDocument.from_dict(
+                plain(microscope["slab_optical_geometry"])
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            context.report.add_issue(
+                f"configuration.microscopes.{name}.slab_optical_geometry",
+                "slab-optical-geometry",
+                str(error),
+                fatal=True,
+            )
+
+
 CONFIGURATION_RULES = [
     PreloadRule(
         "configuration",
         "slab_instrument",
         validate_slab_instruments,
+        stop_on_fatal=True,
+    ),
+    PreloadRule(
+        "configuration",
+        "slab_optical_geometry",
+        validate_slab_optical_geometry,
         stop_on_fatal=True,
     ),
     PreloadRule(

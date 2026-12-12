@@ -39,6 +39,7 @@ def test_configurator_preserves_profile_on_device_save():
     c.microscope_buttons = {"Scope": object()}
     c.microscope_devices = {"Scope": []}
     c.slab_profiles = {"Scope": instrument().to_dict()}
+    c.slab_optics = {}
     assert (
         c.build_configuration()["microscopes"]["Scope"]["continuous_slab"]
         == instrument().to_dict()

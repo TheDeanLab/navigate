@@ -1,0 +1,479 @@
+{
+  "date": "2026-12-12",
+  "kind": "Offline processing of acquired specimen data; no new physical acquisition",
+  "source_acquisition": "20261211",
+  "source_manifest_identity": "9df3ea7ca64602f8c9f62a95b823edccf2908ce2e1663b04fc3ab701e9dee052",
+  "artifact_root": "20261211-bdv-plus135-qualification-20261212",
+  "artifact_path_convention": "All artifact paths below are relative to artifact_root; raw source is its sibling 20261211",
+  "conclusion": "Export, fusion support, and viewer round trip passed; both image-registration attempts rejected all pairs, preserving original nominal placement",
+  "geometry_qualification": "nominal +135 degrees; not physically calibrated",
+  "timing_qualification": "assumed global exposure and zero trigger latency; rolling/grouped timing and measured stage trajectories remain unqualified",
+  "selection": {
+    "sweep_indices": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "height_positions_um": [
+      -35499.0,
+      -35125.0
+    ],
+    "raw_shape_zyx_per_strip": [
+      1201,
+      2304,
+      4096
+    ],
+    "retained_raw_stop_zyx_for_proxy": [
+      1200,
+      2304,
+      4096
+    ],
+    "proxy_shape_zyx_per_strip": [
+      600,
+      576,
+      1024
+    ],
+    "proxy_factors_zyx": [
+      2,
+      4,
+      4
+    ],
+    "resolution_factors_xyz": [
+      [
+        1,
+        1,
+        1
+      ],
+      [
+        2,
+        2,
+        2
+      ],
+      [
+        4,
+        4,
+        4
+      ]
+    ],
+    "source_complete": false,
+    "missing_source_sweeps": [
+      8,
+      9
+    ]
+  },
+  "raw_integrity": {
+    "snapshot_before_equals_after_registration": true,
+    "files_checked": 28918,
+    "hashed_files": 19334,
+    "scope": "All source file sizes and mtimes; metadata and selected pixel chunks hashed. Not a full pixel hash.",
+    "export_seconds": 860.9517684120074,
+    "evidence": [
+      "export-audit.json",
+      "raw-before.json",
+      "raw-after-registration.json"
+    ]
+  },
+  "proxy_audit": {
+    "status": "passed",
+    "n5_decoder": "independent gzip/header/big-endian decoder; no zarr/N5Store",
+    "raw_reader": "read-only bounded mmap via verified SavedSweep",
+    "dtype": "uint16",
+    "proxy_voxel_values_compared": 3504,
+    "mipmap_voxels_compared": 144,
+    "maximum_world_coordinate_error_um": 2.2737367544323206e-13,
+    "original_manifest_unchanged": true,
+    "limits": "Deterministic sampled pixels including corners, edges, center and block-adjacent points; not a complete pixel hash. Stage placement and optics/timing remain as recorded/nominal.",
+    "evidence": "independent-proxy-audit.json"
+  },
+  "registration_runs": [
+    {
+      "name": "coarse",
+      "artifact": "bigstitcher/bigstitcher-report.json",
+      "software_jars": [
+        "BigStitcher-3.0.8.jar",
+        "multiview-reconstruction-9.0.11.jar",
+        "spim_data-2.3.5.jar"
+      ],
+      "downsample_xyz": [
+        2,
+        2,
+        2
+      ],
+      "minimum_correlation": 0.3,
+      "maximum_pair_shift_um": 20.0,
+      "threads": 8,
+      "heap_gb": 8,
+      "registration_seconds": 5.785650314006489,
+      "timing_scope": "Warm-cache registration of a saved proxy, not an acquisition or camera throughput benchmark",
+      "status": "complete_with_unregistered_components",
+      "connected_components": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ]
+      ],
+      "anchored_setup_ids": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "global_corrections_um": {
+        "0": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "1": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "2": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "3": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "input_xml_unchanged": true,
+      "pairs": [
+        {
+          "setup_a": 0,
+          "setup_b": 1,
+          "accepted": false,
+          "correlation": 0.04663262578270645,
+          "shift_norm_um": 107.44318125493636,
+          "rejection": "Correlation below acceptance threshold"
+        },
+        {
+          "setup_a": 0,
+          "setup_b": 2,
+          "accepted": false,
+          "correlation": 0.1736984645493426,
+          "shift_norm_um": 983.577257488003,
+          "rejection": "Correlation below acceptance threshold"
+        },
+        {
+          "setup_a": 0,
+          "setup_b": 3,
+          "accepted": false,
+          "correlation": 0.09399038963682932,
+          "shift_norm_um": 130.12804789999618,
+          "rejection": "Correlation below acceptance threshold"
+        },
+        {
+          "setup_a": 1,
+          "setup_b": 2,
+          "accepted": false,
+          "correlation": 0.11715743673134262,
+          "shift_norm_um": 185.35690460285386,
+          "rejection": "Correlation below acceptance threshold"
+        },
+        {
+          "setup_a": 1,
+          "setup_b": 3,
+          "accepted": false,
+          "correlation": 0.11877529135070485,
+          "shift_norm_um": 1511.768679233957,
+          "rejection": "Correlation below acceptance threshold"
+        },
+        {
+          "setup_a": 2,
+          "setup_b": 3,
+          "accepted": false,
+          "correlation": 0.03629157129897961,
+          "shift_norm_um": 499.06677362688737,
+          "rejection": "Correlation below acceptance threshold"
+        }
+      ]
+    },
+    {
+      "name": "fine",
+      "artifact": "bigstitcher-fine/bigstitcher-report.json",
+      "software_jars": [
+        "BigStitcher-3.0.8.jar",
+        "multiview-reconstruction-9.0.11.jar",
+        "spim_data-2.3.5.jar"
+      ],
+      "downsample_xyz": [
+        1,
+        1,
+        1
+      ],
+      "minimum_correlation": 0.3,
+      "maximum_pair_shift_um": 20.0,
+      "threads": 8,
+      "heap_gb": 8,
+      "registration_seconds": 9.98102547400049,
+      "timing_scope": "Warm-cache registration of a saved proxy, not an acquisition or camera throughput benchmark",
+      "status": "complete_with_unregistered_components",
+      "connected_components": [
+        [
+          0
+        ],
+        [
+          1
+        ],
+        [
+          2
+        ],
+        [
+          3
+        ]
+      ],
+      "anchored_setup_ids": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "global_corrections_um": {
+        "0": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "1": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "2": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "3": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "input_xml_unchanged": true,
+      "pairs": [
+        {
+          "setup_a": 0,
+          "setup_b": 1,
+          "accepted": false,
+          "correlation": 0.015040557017804998,
+          "shift_norm_um": 84.29516046454823,
+          "rejection": "Correlation below acceptance threshold"
+        },
+        {
+          "setup_a": 0,
+          "setup_b": 2,
+          "accepted": false,
+          "correlation": 0.02043615665847861,
+          "shift_norm_um": 1104.112526246863,
+          "rejection": "Correlation below acceptance threshold"
+        },
+        {
+          "setup_a": 0,
+          "setup_b": 3,
+          "accepted": false,
+          "correlation": 0.3511809213998187,
+          "shift_norm_um": 1229.9136556525027,
+          "rejection": "Correction exceeds maximum permitted translation"
+        },
+        {
+          "setup_a": 1,
+          "setup_b": 2,
+          "accepted": false,
+          "correlation": 0.08640580609767227,
+          "shift_norm_um": 148.63829927167555,
+          "rejection": "Correlation below acceptance threshold"
+        },
+        {
+          "setup_a": 1,
+          "setup_b": 3,
+          "accepted": false,
+          "correlation": 0.08465307994609525,
+          "shift_norm_um": 1382.8958523930316,
+          "rejection": "Correlation below acceptance threshold"
+        },
+        {
+          "setup_a": 2,
+          "setup_b": 3,
+          "accepted": false,
+          "correlation": 0.0421366156177666,
+          "shift_norm_um": 1642.5640186169035,
+          "rejection": "Correlation below acceptance threshold"
+        }
+      ]
+    }
+  ],
+  "fusion": {
+    "artifact": "bigstitcher/fusion.n5",
+    "dataset": "fused",
+    "shape_xyz": [
+      516,
+      451,
+      191
+    ],
+    "voxel_size_um": [
+      4.0,
+      4.0,
+      4.0
+    ],
+    "origin_um": [
+      -1032.0,
+      -900.0,
+      -884.0
+    ],
+    "method": "BigStitcher AVG_BLEND, linear interpolation, no intensity adjustment",
+    "elapsed_seconds": 1.156121993000852,
+    "audit": {
+      "method": "Independent Python trilinear sampling of base N5 pixels versus persisted Java AVG_BLEND fusion; selected Java source levels were all1",
+      "sample_strategy": "16^3 grid plus128 targeted samples per overlapping pair",
+      "samples": 4727,
+      "support_histogram": {
+        "0": 1721,
+        "1": 2418,
+        "2": 461,
+        "4": 127
+      },
+      "multi_source_interior_samples": 567,
+      "interior_samples": 2971,
+      "convex_average_violations": 0,
+      "unsupported_nonzero_samples": 0,
+      "all_finite": true,
+      "origin_um": [
+        -1032.0,
+        -900.0,
+        -884.0
+      ],
+      "voxel_um": 4.0,
+      "limitations": "Support count is geometric, not the actual weight sum. Excludes one-source-pixel borders; no claim of registered alignment."
+    },
+    "audit_evidence": "bigstitcher/fusion-overlap-audit.json"
+  },
+  "neuroglancer_round_trip": {
+    "maximum_world_coordinate_error_um": 0.0,
+    "raw_files_unchanged": true,
+    "registered_pixel_shapes": [
+      [
+        1201,
+        2304,
+        4096
+      ],
+      [
+        1201,
+        2304,
+        4096
+      ],
+      [
+        1201,
+        2304,
+        4096
+      ],
+      [
+        1201,
+        2304,
+        4096
+      ]
+    ],
+    "geometry_qualification": "nominal",
+    "registration_fingerprint": "2d6d2c8940efa4b7731935b0a95609bfb0401d59764f4571769440d59afbe977",
+    "evidence": "neuroglancer-correction-audit.json",
+    "visual_checks_reported": {
+      "full_raw_strips": [
+        "XY",
+        "XZ",
+        "YZ"
+      ],
+      "diagnostic_fusion": [
+        "XY",
+        "XZ",
+        "YZ"
+      ],
+      "scope": "Rendering inspected in all three planes; no accepted image-based correction or alignment qualification"
+    }
+  },
+  "column_sign_diagnostic": {
+    "status": "completed_diagnostic_only",
+    "method": "Pearson NCC at nominal edge overlap using all camera rows and 32 evenly spaced frames per pair; fractional column displacement linearly interpolated; optional per-frame 3-pixel Gaussian high-pass; no fitted shift or changed geometry.",
+    "geometry_change_applied": false,
+    "optical_row_angle_unchanged_deg": 135,
+    "cautions": [
+      "A higher NCC favors an edge correspondence only; it is not a physical camera-column calibration.",
+      "Low correlation in both hypotheses is inconclusive: texture, motion, unequal intensity or residual alignment may limit comparison.",
+      "These are registration-proxy samples, not full-resolution exhaustive comparisons."
+    ],
+    "evidence": "column-sign-edge-diagnostic.json",
+    "pairs": [
+      {
+        "setups": [
+          0,
+          1
+        ],
+        "expected_column_sign": {
+          "aggregate_ncc": 0.004064793729197201,
+          "aggregate_highpass_ncc": -5.3724979175248996e-05,
+          "aggregate_wrong_frame_control_ncc": -0.003412100488983717
+        },
+        "opposite_column_sign": {
+          "aggregate_ncc": 0.020963911869252866,
+          "aggregate_highpass_ncc": 0.002913172005485491,
+          "aggregate_wrong_frame_control_ncc": -0.010562219094641381
+        }
+      },
+      {
+        "setups": [
+          2,
+          3
+        ],
+        "expected_column_sign": {
+          "aggregate_ncc": 0.00650737855914914,
+          "aggregate_highpass_ncc": 0.004091664133814474,
+          "aggregate_wrong_frame_control_ncc": 0.006577898775076324
+        },
+        "opposite_column_sign": {
+          "aggregate_ncc": 0.030832221434656394,
+          "aggregate_highpass_ncc": 0.0006327214688292075,
+          "aggregate_wrong_frame_control_ncc": 0.0031930632847893474
+        }
+      }
+    ]
+  },
+  "limitations": [
+    "No accepted image-based row or height registration; four singleton components remain",
+    "Weak row matches mean thin height overlap is not established as the sole failure cause",
+    "Nominal geometry and assumed timing remain unqualified; no column flip justified by the diagnostic",
+    "Fusion is a 4-micrometer diagnostic from a downsampled proxy, not a full-resolution fused dataset",
+    "Sampling audits and source sentinel hashes are not exhaustive full-pixel integrity proofs"
+  ],
+  "evidence_sha256": {
+    "export-audit.json": "0596589903ca4a19a8f6ad4e6eac3db6066ef7362919197f684b9267836c2c9a",
+    "independent-proxy-audit.json": "a1e58b969f0c78ada1ccd2babf5b40d8e652dd7a332181030427eddecd134125",
+    "neuroglancer-correction-audit.json": "1a3f52e8b5a7042da8b84bfd040f39bea9c753757b921fdb64933062be73076d",
+    "bigstitcher/bigstitcher-report.json": "121cd5aae0f6e3b1d1b210dd72e4c8a7e46d9947fb8fac64c676a283f075fa7b",
+    "bigstitcher-fine/bigstitcher-report.json": "4183481406e0fff5cca0f968458a2e892f7c9b6c4e8bb1d643196792ce165f82",
+    "bigstitcher/fusion-overlap-audit.json": "c2c30a351052736bc9fcb2995573cc87da2c0a485144487bb27be7f8ab5813af",
+    "column-sign-edge-diagnostic.json": "6aeca8a82faf742748a678d96b4636c057778a63bf936616f1739e05d935bdc7"
+  },
+  "overlap": {
+    "convention": "Voxel-cell support [-0.5, size-0.5], XYZ input order; face widths are perpendicular distances, not oblique edge lengths",
+    "row_cell_support_um": 114.4703999999999,
+    "row_fraction": 0.11958440308087281,
+    "first_height_cell_support_um": 6.737969374634323,
+    "first_height_fraction": 0.017697130091074185,
+    "first_height_center_extent_um": 6.572718519870989,
+    "future_nominal_projected_step_um_10pct": 342,
+    "future_nominal_projected_step_um_20pct": 304,
+    "planning_status": "Conservative nominal estimates; requires physically calibrated footprint and planner gap/overlap diagnostics"
+  }
+}

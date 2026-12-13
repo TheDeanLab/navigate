@@ -1161,13 +1161,21 @@ class NIDAQ(DAQBase):
 
     @_legacy_operation
     def wait_acquisition_done(self) -> None:
-        """Wait acquisition tasks done"""
+        """Wait for acquisition completion using the trigger mode's budget.
+
+        Self-triggered digital waveforms have a known start and duration.
+        Externally triggered tasks also need time for the external edge, so
+        retain the counter path's 10,000-second allowance in that mode.
+        """
 
         if self._digital_camera_line is not None:
             try:
-                self.camera_trigger_task.wait_until_done(
-                    timeout=self._digital_camera_timeout
+                timeout = (
+                    self._digital_camera_timeout
+                    if self.trigger_mode == "self-trigger"
+                    else 10000
                 )
+                self.camera_trigger_task.wait_until_done(timeout=timeout)
                 for task in self.analog_output_tasks.values():
                     if self.trigger_mode == "self-trigger":
                         task.wait_until_done(timeout=self._digital_camera_timeout)

@@ -1060,6 +1060,57 @@ def test_digital_camera_50hz_waveform_and_repeated_live(ni_module, with_ao):
     daq.stop_acquisition()
 
 
+@pytest.mark.parametrize("with_ao", [False, True])
+def test_digital_camera_allows_delayed_external_trigger(ni_module, with_ao):
+    """An external edge may arrive after the self-trigger watchdog expires."""
+    module, _, _ = ni_module
+    daq = _digital_daq(module)
+    if with_ao:
+        daq.analog_outputs = {"Dev1/ao0": {"waveform": {"channel_1": np.zeros(2000)}}}
+    daq.prepare_acquisition("channel_1")
+    daq.set_external_trigger("/External/PFI7")
+    camera = daq.camera_trigger_task
+    waits = []
+
+    def complete_after_external_edge(timeout: float) -> None:
+        waits.append(timeout)
+        if timeout < 6.0:
+            raise _FakeDaqError("External edge has not arrived yet")
+
+    camera.wait_until_done = complete_after_external_edge
+    daq.run_acquisition()
+    assert waits == [10000]
+    assert camera.close_calls == 0
+    assert daq.master_trigger_task is None
+    assert camera.triggers.start_trigger.cfg_calls[-1] == "/External/PFI7"
+    assert not daq._legacy_uncertain
+
+    # A feature can switch back to self triggering without recreating the DO
+    # waveform; the wait budget must follow the current mode, not preparation.
+    daq.set_external_trigger(None)
+    camera.wait_until_done = lambda timeout: waits.append(timeout)
+    daq.run_acquisition()
+    assert waits == [10000, 5.02]
+    daq.stop_acquisition()
+
+
+def test_digital_camera_external_wait_failure_still_releases_tasks(ni_module):
+    """Keep fail-safe cleanup when even the external wait budget is exhausted."""
+    module, factory, _ = ni_module
+    daq = _digital_daq(module)
+    daq.prepare_acquisition("channel_1")
+    daq.set_external_trigger("/External/PFI7")
+    camera = daq.camera_trigger_task
+    camera.wait_exception = _FakeDaqError("External trigger timed out")
+    with pytest.raises(_FakeDaqError, match="External trigger timed out"):
+        daq.run_acquisition()
+    assert camera.wait_calls == [10000]
+    assert camera.close_calls == 1
+    assert not factory.created[-1].write_calls[-1]["data"]
+    assert not daq._legacy_task_refs
+    assert not daq._legacy_uncertain
+
+
 def test_digital_camera_template_counts_and_spacing(ni_module):
     module, _, _ = ni_module
     daq = _digital_daq(module)

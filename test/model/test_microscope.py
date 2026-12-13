@@ -34,6 +34,8 @@ import pytest
 import random
 from unittest.mock import MagicMock
 
+from test.model.dummy import DummyModel
+
 
 @pytest.fixture(scope="module")
 def dummy_microscope(dummy_model):
@@ -108,6 +110,38 @@ def test_synthetic_microscope_backs_up_trigger_source(dummy_model):
 
     assert camera_parameters["trigger_source_backup"] == original_trigger_source
     assert camera_parameters["trigger_source"] == "Software"
+
+
+def test_device_loader_skips_slab_profile_but_warns_for_unknown_devices(
+    dummy_model: DummyModel,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Keep acquisition profiles while preserving unknown-device diagnostics."""
+    from navigate.model.microscope import Microscope
+    from test.model.slab_instrument_helpers import instrument
+
+    name = dummy_model.active_microscope_name
+    config = dummy_model.configuration["configuration"]["microscopes"][name]
+    profile = instrument().to_dict()
+    config["continuous_slab"] = profile
+    config["unknown_device"] = {}
+    try:
+        with caplog.at_level("DEBUG"):
+            microscope = Microscope(
+                name, dummy_model.configuration, {}, is_synthetic=True
+            )
+
+        output = capsys.readouterr().out
+        for messages in (output, caplog.text):
+            assert "Device continuous_slab could not be loaded" not in messages
+            assert "Device unknown_device could not be loaded" in messages
+        assert config["continuous_slab"] == profile
+        assert microscope.camera is not None
+        assert microscope.stages_list
+    finally:
+        del config["continuous_slab"]
+        del config["unknown_device"]
 
 
 def test_move_stage(dummy_microscope):

@@ -1,8 +1,103 @@
-"""ASI height travel boundaries, without connecting to physical devices."""
+"""ASI physical preflight boundaries, without connecting to physical devices."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
-from navigate.model.devices.stage.slab_asi import _height_travel_window
+from navigate.config.slab_instrument import SlabInstrument
+from navigate.model.devices.APIs.asi.native_raster import native_execution_groups
+from navigate.model.devices.stage.slab_asi import (
+    ASISlabStageAdapter,
+    _height_travel_window,
+)
+from navigate.tools.slab_calibration import AxisRoles
+from navigate.tools.slab_geometry import Bounds3D, plan_slab
+from test.model.slab_instrument_helpers import instrument
+from test.model.test_synthetic_slab_acquisition import make_slab
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize(
+    "frames, native, accepted",
+    [(65534, True, True), (65535, True, False), (65535, False, True)],
+)
+def test_native_firmware_row_limit_precedes_hardware_preparation(
+    direction, frames, native, accepted
+):
+    source = make_slab(direction=direction)
+    plan = plan_slab(
+        replace(
+            source.calibration,
+            axes=tuple(
+                replace(axis, limits_um=(-200000, 200000))
+                for axis in source.calibration.axes
+            ),
+            roles=AxisRoles("travel", "across", "vertical"),
+            encoder_step_um=0.01,
+        ),
+        replace(
+            source.request,
+            bounds=Bounds3D((1000, -5, -1), (1000 + (frames - 1) * 1.4, 5, 1)),
+            spacing_um=1.4,
+            overscan_um=0,
+            focus_positions_um=(),
+        ),
+    )
+    assert [sweep.frame_count for sweep in plan.sweeps] == [frames, frames]
+    # Longer strips remain valid geometry; the controller-specific restriction
+    # belongs to physical preflight, not the planner or batch frame budget.
+    assert native_execution_groups(plan, max_frames=200000) == ((0, 1),)
+
+    profile = instrument().to_dict()
+    profile["stage"]["axes"] = {
+        "fast": "travel",
+        "slow": "across",
+        "height": "vertical",
+    }
+    profile["motion"]["max_frames"] = 200000
+    tiger = MagicMock()
+    tiger._physical_sweep_owner = None
+    tiger._scan_sessions = {}
+    tiger.default_axes_sequence = ["X", "Y", "Z"]
+    tiger.discover_scan_capabilities.return_value = SimpleNamespace(
+        card_address="1", encoder_counts_per_mm=100000, axis_type="x"
+    )
+    tiger.get_axis_position_um.return_value = 0
+
+    def exchange(command: str, **kwargs: object) -> str:
+        if command.startswith("RS "):
+            return ":A N"
+        if command.startswith("INFO "):
+            return "enc_backlash: 0\nenc_overshoot: 0"
+        return f":A {command.split()[1][0]}=0"
+
+    tiger._scan_exchange.side_effect = exchange
+    adapter = ASISlabStageAdapter(
+        stage=SimpleNamespace(
+            asi_controller=tiger,
+            axes_mapping={"travel": "X", "across": "Y", "vertical": "Z"},
+        ),
+        profile=SlabInstrument.from_dict(profile),
+        controller_exclusive=True,
+    )
+    if accepted:
+        adapter.preflight(plan, native=native)
+        assert adapter.plan is plan
+    else:
+        with pytest.raises(
+            ValueError,
+            match="ASI native row 0 requires 65535 frames;.*limit is 65534",
+        ):
+            adapter.preflight(plan, native=native)
+        assert adapter.plan is None
+        assert tiger.mock_calls == []
+        with pytest.raises(RuntimeError, match="Preflight stage"):
+            adapter.create_session((), {})
+    tiger.move_axis.assert_not_called()
+    tiger._scan_ack.assert_not_called()
+    tiger.prepare_scan.assert_not_called()
 
 
 @pytest.mark.parametrize(

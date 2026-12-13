@@ -135,6 +135,17 @@ class ASISlabStageAdapter(SlabStageAdapter):
             plan.calibration.encoder_step_um or 0, quantum, rel_tol=1e-9
         ):
             raise ValueError("Instrument encoder scale disagrees with calibration")
+        if native:
+            for sweep in plan.sweeps:
+                if sweep.frame_count > 65_534:
+                    # The ENC_INT_2 staging guard enforces the same firmware
+                    # bound. Check it before any preparation can move axes;
+                    # geometry-only planning may still describe longer strips.
+                    raise ValueError(
+                        f"ASI native row {sweep.row_index} requires "
+                        f"{sweep.frame_count} frames; the ENC_INT_2 firmware "
+                        "limit is 65534 frames per row"
+                    )
         caps = self.tiger.discover_scan_capabilities(
             self.fast, encoder_output=self.encoder_output, encoder_axis=self.fast
         )

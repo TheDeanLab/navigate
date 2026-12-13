@@ -252,7 +252,18 @@ def test_native_rows_save_global_camera_pixels_to_exact_local_coordinates(
         replace(plan.request, bounds=Bounds3D((0, -5, -3), (frames - 1, 5, 3))),
     )
     backend = emulated_backend(monkeypatch)
-    options = CoordinatorOptions(ring_capacity=8, pool_capacity=4, writer_capacity=4)
+    # This verifies thousands of real threaded disk writes through deliberately
+    # small buffers, not acquisition timing. Coverage and Windows filesystem
+    # latency can exceed the production default's 60 s deadline. Keep the test
+    # bounded while leaving deadline behavior to the virtual-clock tests in
+    # test_multiview_sweep and test_sweep_coordinator.
+    options = CoordinatorOptions(
+        ring_capacity=8,
+        pool_capacity=4,
+        writer_capacity=4,
+        sweep_timeout_ns=300_000_000_000,
+        drain_timeout_ns=30_000_000_000,
+    )
     result = SweepCoordinator(
         backend, options, writer_factory=threaded_sweep_writer, allow_physical=True
     ).run_slab(
@@ -271,6 +282,7 @@ def test_native_rows_save_global_camera_pixels_to_exact_local_coordinates(
         records, checkpoint = read_attempt(attempt)
         assert checkpoint["complete"]
         sweep = plan.sweeps[index]
+        assert len(records) == frames == sweep.frame_count
         for ordinal, (record, pixels) in enumerate(records):
             assert np.all(pixels == (index % 2) * sweep.frame_count + ordinal)
             assert record["frame_ordinal"] == ordinal

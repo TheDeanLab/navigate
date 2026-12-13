@@ -898,11 +898,14 @@ class NIDAQ(DAQBase):
         line : str
             Single hardware-timed digital output, for example Dev1/port0/line0.
         """
+        from navigate.model.devices.daq.encoder_program import canonical_resource
+
         settings = self.configuration["configuration"]["microscopes"][
             self.microscope_name
         ]["daq"]
+        camera_resource = canonical_resource(line)
         for name in ("master_trigger_out_line", "laser_port_switcher"):
-            if str(settings.get(name, "")).strip("/") == line.strip("/"):
+            if canonical_resource(str(settings.get(name, ""))) == camera_resource:
                 raise ValueError(f"Camera trigger conflicts with {name}")
         rate = float(self.sample_rate)
         period = float(self.sweep_times[channel_key])

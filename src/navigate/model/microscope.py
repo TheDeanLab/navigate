@@ -1496,7 +1496,7 @@ class Microscope:
         exposure_times, sweep_times = self.calculate_exposure_sweep_times()
         self.remote_focus.move(exposure_times, sweep_times, offset)
 
-    def update_stage_limits(self, limits_flag: bool | None = None) -> None:
+    def update_stage_limits(self, limits_flag: Optional[bool] = None) -> None:
         """Update stage limits.
 
         Parameters

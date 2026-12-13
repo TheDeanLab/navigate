@@ -17,7 +17,8 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -278,7 +279,9 @@ def import_bdv_registration(
                     or address.fragment
                 ):
                     raise ValueError("BDV image paths must refer to local files")
-                return Path(unquote(address.path))
+                # Decode using this platform's file-URI rules. On Windows,
+                # /C:/... must become C:\\... rather than a rooted, drive-less path.
+                return Path(url2pathname(address.path))
             if "://" in value:
                 raise ValueError("BDV image paths must refer to local files")
             return Path(value)

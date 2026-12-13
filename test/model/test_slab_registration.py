@@ -175,14 +175,23 @@ def test_xml_matrix_order_is_spim_data_concatenation(tmp_path):
         np.testing.assert_allclose(final[index], corrections[index] @ initial[index])
 
 
-def test_import_accepts_java_file_uri_base_path_and_preserves_binding(tmp_path):
+@pytest.mark.parametrize("authority", ["", "localhost"])
+@pytest.mark.parametrize("uri_target", ["base", "pixels"])
+def test_import_accepts_java_file_uri_base_path_and_preserves_binding(
+    tmp_path, authority, uri_target
+):
     directory = tmp_path / "path with spaces"
     directory.mkdir()
     _, _, _, output, registered, original, _ = project(directory)
     tree = ET.parse(registered)
     base = tree.find("BasePath")
-    base.text = output.as_uri() + "/"
+    uri = output.as_uri().replace("file://", f"file://{authority}")
+    base.text = uri + "/"
     base.set("type", "absolute")
+    if uri_target == "pixels":
+        pixels = tree.find("./SequenceDescription/ImageLoader/n5")
+        pixels.text = uri + "/" + pixels.text
+        pixels.set("type", "absolute")
     destination = tmp_path / "registered.xml"
     tree.write(destination)
     imported = import_bdv_registration(output, destination)

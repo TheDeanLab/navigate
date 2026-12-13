@@ -354,6 +354,12 @@ class AcquireBarController(GUIController):
         user with the opportunity to fill in fields that describe the experiment and
         also dictate the save path of the data in a standardized format.
         """
+        calibration = getattr(
+            self.parent_controller, "pixel_size_calibration_controller", None
+        )
+        if calibration is not None and calibration.busy:
+            self.parent_controller.execute("stop_acquire")
+            return
         slab_bridge = getattr(self.parent_controller, "slab_command_bridge", None)
         if slab_bridge is not None and slab_bridge.busy:
             self.parent_controller.execute("slab_cancel")

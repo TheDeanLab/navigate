@@ -588,17 +588,26 @@ class Controller:
         bool
             Whether capture started, or False if preparation was canceled.
         """
-        if getattr(self, "stop_acquisition_flag", False):
+
+        def cancelled() -> bool:
+            return getattr(self, "stop_acquisition_flag", False) or (
+                command == "pixel_size_calibration"
+                and getattr(self, "pixel_size_calibration_cancelled", False)
+            )
+
+        if cancelled():
             return False
         name = self.configuration["experiment"]["MicroscopeState"]["microscope_name"]
         additional = (
             tuple(self.additional_microscopes_configs) if command == "acquire" else ()
         )
+        if command == "pixel_size_calibration":
+            self.model.run_command("pixel_size_calibration_validate", *args)
         result = self.model.prepare_camera_buffers(name, additional)
 
         def accept_preparation() -> bool:
             self._bind_camera_buffer(result)
-            if self.stop_acquisition_flag:
+            if cancelled():
                 return False
             if command == "acquire":
                 self.launch_additional_microscopes()
@@ -608,7 +617,7 @@ class Controller:
             return True
 
         accepted = self._run_on_main_thread(accept_preparation, wait=True)
-        if not accepted or self.stop_acquisition_flag:
+        if not accepted or cancelled():
             self.model.cancel_prepared_capture()
             return False
         try:
@@ -858,6 +867,10 @@ class Controller:
         self._set_autofocus_acquisition_state("idle")
         self._set_autofocus_state(False)
 
+        calibration = getattr(self, "pixel_size_calibration_controller", None)
+        if calibration is not None and calibration.busy:
+            calibration.capture_finished(str(error))
+
     def _on_capture_started(self, microscope_name: str) -> None:
         """Apply post-start capture UI updates on the Tk thread.
 
@@ -872,13 +885,19 @@ class Controller:
         """
         self.acquire_bar_controller.view.acquire_btn.configure(text="Stop")
         self.acquire_bar_controller.view.acquire_btn.configure(state="normal")
-        self._set_autofocus_acquisition_state("running")
+        display_state = self.configuration["experiment"]["MicroscopeState"]
+        calibration = getattr(self, "pixel_size_calibration_controller", None)
+        if calibration is not None and calibration.busy and not calibration.saving:
+            display_state = calibration.display_state
+            self._set_autofocus_acquisition_state("calibrating")
+        else:
+            self._set_autofocus_acquisition_state("running")
         self.camera_view_controller.initialize_non_live_display(
-            self.configuration["experiment"]["MicroscopeState"],
+            display_state,
             self.configuration["experiment"]["CameraParameters"][microscope_name],
         )
         self.mip_setting_controller.initialize_non_live_display(
-            self.configuration["experiment"]["MicroscopeState"],
+            display_state,
             self.configuration["experiment"]["CameraParameters"][microscope_name],
         )
         self.camera_setting_controller.update_readout_time()
@@ -936,6 +955,11 @@ class Controller:
         self._set_autofocus_acquisition_state("idle")
         self._set_autofocus_state(False)
 
+        if mode == "pixel_size_calibration":
+            calibration = getattr(self, "pixel_size_calibration_controller", None)
+            if calibration is not None:
+                calibration.capture_finished()
+
     def change_microscope(self, microscope_name: str, zoom: str | None = None) -> bool:
         """Change the microscope configuration.
 
@@ -952,6 +976,9 @@ class Controller:
             ``True`` when the microscope or zoom is updated successfully,
             otherwise ``False``.
         """
+        calibration = getattr(self, "pixel_size_calibration_controller", None)
+        if calibration is not None and calibration.block_command("change_microscope"):
+            return False
         slab_bridge = getattr(self, "slab_command_bridge", None)
         if slab_bridge is not None and slab_bridge.block_legacy("change_microscope"):
             return False
@@ -1082,6 +1109,9 @@ class Controller:
         -------
         None
         """
+        calibration = getattr(self, "pixel_size_calibration_controller", None)
+        if calibration is not None and calibration.block_command("load_experiment"):
+            return
         slab_bridge = getattr(self, "slab_command_bridge", None)
         if slab_bridge is not None and slab_bridge.block_legacy("load_experiment"):
             return
@@ -1146,6 +1176,9 @@ class Controller:
             Concatenated warning message if validation fails, otherwise an empty
             string.
         """
+        calibration = getattr(self, "pixel_size_calibration_controller", None)
+        if calibration is not None and calibration.block_command("save_experiment"):
+            return "Finish optical calibration before updating experiment settings."
         slab_bridge = getattr(self, "slab_command_bridge", None)
         if slab_bridge is not None and slab_bridge.block_legacy("save_experiment"):
             return "Cancel the active slab before updating experiment settings."
@@ -1340,12 +1373,19 @@ class Controller:
             as ``"get_stage_position"``, return structured data.
         """
 
+        calibration = getattr(self, "pixel_size_calibration_controller", None)
+        if calibration is not None and calibration.block_command(command):
+            return
         slab_bridge = getattr(self, "slab_command_bridge", None)
         if slab_bridge is not None:
             if command in slab_bridge.COMMANDS:
                 return slab_bridge.dispatch(command, *args)
             if slab_bridge.block_legacy(command):
                 return
+        if command == "pixel_size_calibration":
+            if calibration is not None:
+                calibration.start()
+            return
         if command in ("acquire", "acquire_and_save") and (
             getattr(self.acquire_bar_controller, "mode", None) == "continuous-slab"
         ):

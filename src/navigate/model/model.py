@@ -1301,6 +1301,18 @@ class Model:
             return None.
         """
         logging.info(f"Received command: {command}, {args}, {kwargs}")
+        if getattr(self, "_pixel_size_calibrating", False) and command not in (
+            "stop",
+            "pixel_size_calibration_cancel",
+            "terminate",
+        ):
+            raise RuntimeError(
+                "Finish optical calibration before changing acquisition settings."
+            )
+        if command == "pixel_size_calibration_cancel":
+            self.stop_acquisition = True
+            self.stop_stage()
+            return self.run_command("stop")
         if command in (
             "slab_preview",
             "slab_acquire",
@@ -1328,11 +1340,25 @@ class Model:
         if command == "terminate":
             self.terminate()
             return
+        if command == "pixel_size_calibration_validate":
+            from navigate.model.features.pixel_size_calibration import (
+                validate_pixel_size_calibration,
+            )
+
+            validate_pixel_size_calibration(self, args[0])
+            return True
         if not self.data_buffer:
             logging.debug("Shared Memory Not Set Up.")
             return
 
-        if command == "acquire":
+        if command == "pixel_size_calibration":
+            from navigate.model.features.pixel_size_calibration import (
+                start_pixel_size_calibration,
+            )
+
+            start_pixel_size_calibration(self, args[0])
+
+        elif command == "acquire":
             """Begin an acquisition."""
             if (
                 self.configuration is not None
@@ -1841,6 +1867,9 @@ class Model:
         if self.image_writer is not None:
             close_writer(self.image_writer)
 
+        self._pixel_size_calibrating = False
+        self._pixel_size_calibration_frame_ready = None
+
         #: obj: Add on feature.
         self.addon_feature = None
 
@@ -1889,6 +1918,12 @@ class Model:
                 self.pause_data_event.clear()
                 self.pause_data_event.wait()
                 wait_num = self.camera_wait_iterations
+            frame_ready = getattr(self, "_pixel_size_calibration_frame_ready", None)
+            if frame_ready is not None and not frame_ready.wait(0.05):
+                # Calibration deliberately waits for stage motion and settling
+                # between frames. Count camera retries only after that wait.
+                wait_num = self.camera_wait_iterations
+                continue
             start_time = time.perf_counter_ns()
             frame_ids = self.active_microscope.camera.get_new_frame()
 
@@ -2223,6 +2258,11 @@ class Model:
         # Run the acquisition
         start_time = time.perf_counter_ns()
         try:
+            frame_ready = getattr(self, "_pixel_size_calibration_frame_ready", None)
+            if frame_ready is not None:
+                if self.stop_acquisition:
+                    return
+                frame_ready.set()
             self.active_microscope.turn_on_laser()
             self.active_microscope.daq.run_acquisition(
                 wait_until_done=self.is_data_thread_on
@@ -3366,11 +3406,16 @@ class ASIModel(Model):
 
         # Run the acquisition
         try:
+            frame_ready = getattr(self, "_pixel_size_calibration_frame_ready", None)
+            if frame_ready is not None:
+                if self.stop_acquisition:
+                    return
+                frame_ready.set()
             self.active_microscope.daq.run_acquisition()
             self.logger.info("ASIModel: Acquisition started.")
         except:  # noqa
             self.active_microscope.daq.stop_acquisition()
-            if self.active_microscope.current_channel == 0:
+            if frame_ready is not None or self.active_microscope.current_channel == 0:
                 self.stop_acquisition = True
                 self.event_queue.put(
                     (

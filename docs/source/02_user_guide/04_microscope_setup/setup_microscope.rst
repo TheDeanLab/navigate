@@ -14,3 +14,4 @@ conventions, configuration files, multi-camera operation, and SNR map setup.
    01_software_configuration/software_configuration
    02_multiple_cameras/multiple_cameras
    03_snr/snr
+   04_pixel_size_calibration

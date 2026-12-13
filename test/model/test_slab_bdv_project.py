@@ -538,3 +538,38 @@ def test_reference_serialization_preserves_cross_drive_and_unc_targets(
     resolved = path_type(decoded)
     if expected_type == "absolute":
         assert resolved == path_type(target)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX umask permission semantics")
+@pytest.mark.parametrize("mask,expected", [(0o022, 0o755), (0o027, 0o750)])
+def test_project_publication_preserves_umask_for_shared_analysis(
+    tmp_path, mask, expected
+):
+    source = acquire(tmp_path)
+    previous = os.umask(mask)
+    try:
+        project = export_bigstitcher_project(source)
+    finally:
+        os.umask(previous)
+    assert project.stat().st_mode & 0o777 == expected
+    assert (project / "sources").stat().st_mode & 0o777 == expected
+    assert (project / "dataset.xml").stat().st_mode & 0o777 == expected & 0o666
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Foreign Windows paths on POSIX")
+@pytest.mark.parametrize(
+    "foreign", ["file:/D:/acq", "file:///D%3A/acq", "file:////server/share/acq"]
+)
+def test_normalization_rejects_windows_uris_without_publishing_copy(tmp_path, foreign):
+    source = acquire(tmp_path)
+    project = export_bigstitcher_project(source)
+    original = project / "registered.xml"
+    tree = ET.parse(project / "dataset.xml")
+    tree.find("BasePath").text = foreign
+    tree.find("BasePath").set("type", "absolute")
+    tree.write(original)
+    before = original.read_bytes()
+    with pytest.raises(ValueError, match="Windows file URI"):
+        normalize_saved_xml(original)
+    assert original.read_bytes() == before
+    assert not original.with_name("registered-compatible.xml").exists()

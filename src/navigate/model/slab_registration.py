@@ -15,13 +15,14 @@ from dataclasses import dataclass
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 import xml.etree.ElementTree as ET
 
 import numpy as np
+
+from navigate.tools.slab_xml_paths import local_reference_path
 
 if TYPE_CHECKING:
     from navigate.model.slab_export import ReconstructionProfile
@@ -268,33 +269,32 @@ def import_bdv_registration(
         return result
 
     def pixels(path: Path) -> tuple[str, Path]:
-        def local_path(value: str) -> Path:
-            # SPIM Data's Java writer uses URI-valued absolute BasePath entries,
-            # including escaped spaces. Only local files may bind this export.
-            address = urlsplit(value)
-            if address.scheme == "file":
-                if (
-                    address.netloc not in ("", "localhost")
-                    or address.query
-                    or address.fragment
-                ):
-                    raise ValueError("BDV image paths must refer to local files")
-                # Decode using this platform's file-URI rules. On Windows,
-                # /C:/... must become C:\\... rather than a rooted, drive-less path.
-                return Path(url2pathname(address.path))
-            if "://" in value:
-                raise ValueError("BDV image paths must refer to local files")
-            return Path(value)
+        def local_path(node: ET.Element) -> Path:
+            try:
+                return Path(
+                    local_reference_path(
+                        node.text or "",
+                        node.get("type", "relative"),
+                        windows=os.name == "nt",
+                    )
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    "BDV image paths must refer to local files with valid path types"
+                ) from exc
 
         root = ET.parse(path).getroot()
-        base = local_path(root.findtext("BasePath") or ".")
+        base_node = root.find("BasePath")
+        base = Path(".") if base_node is None else local_path(base_node)
         if not base.is_absolute():
             base = path.parent / base
         loader = root.find("./SequenceDescription/ImageLoader")
         if loader is None:
             raise ValueError("BDV XML has no image loader")
-        filename = loader.findtext("n5") or loader.findtext("hdf5")
-        if not filename:
+        filename = loader.find("n5")
+        if filename is None:
+            filename = loader.find("hdf5")
+        if filename is None or not filename.text:
             raise ValueError("Registration supports the exported N5 or HDF5 loader")
         return loader.attrib.get("format", ""), (base / local_path(filename)).resolve()
 

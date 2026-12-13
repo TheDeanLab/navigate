@@ -158,13 +158,23 @@ started:
        --min-correlation 0.3 --max-pair-shift-um 20 \
        --fusion-voxel-um 4 --max-fusion-voxels 100000000
 
+The runner loads only installed JAR files under Fiji's ``jars`` and ``plugins``
+folders, excluding pending updater files and Java runtime libraries. If Fiji
+contains more than one bundled Java runtime, add
+``--java-home /opt/Fiji.app/java/linux64/<runtime>`` to select one explicitly.
+The loader qualification script accepts the same option.
+
 These are bounded starting parameters, not universal acceptance criteria. The
 runner uses BigStitcher phase correlation and translation-only global
 optimization for a single timepoint and channel. Its ``--downsample`` factors
 are relative to the exported base volume. It records candidate and rejected
 pairwise shifts, correlations, connected components, fitted corrections, and
 residuals in ``bigstitcher-report.json``. It writes a separate ``registered.xml``
-and checks that its input XML remained unchanged.
+and checks that its input XML remained unchanged. When the input XML already
+contains stitching results, its registered transforms remain the starting
+placement, but its old pairwise links are cleared before this run evaluates
+new links. The report records the number discarded, so rejected or unevaluated
+old links cannot silently influence the new optimization.
 
 Disconnected groups are anchored separately. Their relative placement remains
 dependent on the initial geometry and is reported as

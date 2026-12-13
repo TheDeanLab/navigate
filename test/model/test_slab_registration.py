@@ -230,3 +230,49 @@ def test_registration_rejects_bad_affines(tmp_path, bad):
     document["entries"][0]["correction_xyz"] = bad.tolist()
     with pytest.raises(ValueError):
         TileRegistration.from_dict(document)
+
+
+@pytest.mark.parametrize("relative_target", ["base", "pixels"])
+def test_import_decodes_relative_uri_paths_and_preserves_image_binding(
+    tmp_path, relative_target
+):
+    from urllib.parse import quote
+    import os
+
+    directory = tmp_path / "path with spaces #100%"
+    directory.mkdir()
+    _, _, _, output, registered, original, _ = project(directory)
+    tree = ET.parse(registered)
+    destination = tmp_path / "relocated.xml"
+    base = tree.find("BasePath")
+    base.text = quote(
+        os.path.relpath(output, destination.parent).replace(os.sep, "/"), safe="/"
+    )
+    base.set("type", "relative")
+    if relative_target == "pixels":
+        base.text = "."
+        pixels = tree.find("./SequenceDescription/ImageLoader/n5")
+        pixels.text = quote(
+            os.path.relpath(output / pixels.text, destination.parent).replace(
+                os.sep, "/"
+            ),
+            safe="/",
+        )
+        pixels.set("type", "relative")
+    tree.write(destination)
+    imported = import_bdv_registration(output, destination)
+    assert imported.to_dict()["entries"] == original.to_dict()["entries"]
+
+
+@pytest.mark.parametrize("target", ["base", "pixels"])
+def test_import_rejects_mismatched_xml_path_type(tmp_path, target):
+    _, _, _, output, registered, _, _ = project(tmp_path)
+    tree = ET.parse(registered)
+    node = tree.find(
+        "BasePath" if target == "base" else "./SequenceDescription/ImageLoader/n5"
+    )
+    node.set("type", "absolute")
+    node.text = "." if target == "base" else "dataset.n5"
+    tree.write(registered)
+    with pytest.raises(ValueError, match="valid path types"):
+        import_bdv_registration(output, registered)

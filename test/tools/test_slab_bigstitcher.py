@@ -110,3 +110,91 @@ def test_fusion_audit_includes_narrow_height_overlap_between_grid_planes():
     )
     assert np.any((indices[:, 2] >= 97) & (indices[:, 2] <= 98))
     assert len(indices) > 16**3
+
+
+def test_fiji_runtime_ignores_pending_updates_jdk_jars_and_deletion_markers(
+    tmp_path, monkeypatch
+):
+    from navigate.tools.slab_bigstitcher import fiji_runtime
+
+    monkeypatch.setattr("navigate.tools.slab_bigstitcher.sys.platform", "linux")
+    installed = ["jars/a.jar", "jars/linux64/native.jar", "plugins/BigStitcher.jar"]
+    ignored = ["update/jars/a.jar", "java/jdk/lib/rt.jar", "arbitrary/extra.jar"]
+    for name in installed + ignored + ["java/jdk/lib/server/libjvm.so"]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"installed")
+    (tmp_path / "jars/deleted.jar").touch()
+    # A pending updater runtime must not influence runtime selection either.
+    pending = tmp_path / "update/java/other/libjvm.so"
+    pending.parent.mkdir(parents=True)
+    pending.write_bytes(b"pending")
+    jvm, jars = fiji_runtime(tmp_path)
+    assert jvm == tmp_path / "java/jdk/lib/server/libjvm.so"
+    assert jars == tuple(sorted(tmp_path / name for name in installed))
+
+
+@pytest.mark.parametrize(
+    "platform,library",
+    [("win32", "jvm.dll"), ("darwin", "libjvm.dylib"), ("linux", "libjvm.so")],
+)
+def test_multiple_fiji_runtimes_require_explicit_java_home(
+    tmp_path, monkeypatch, platform, library
+):
+    from navigate.tools.slab_bigstitcher import fiji_runtime
+
+    monkeypatch.setattr("navigate.tools.slab_bigstitcher.sys.platform", platform)
+    (tmp_path / "jars").mkdir()
+    (tmp_path / "jars/a.jar").write_bytes(b"installed")
+    for name in ("jdk-b", "jdk-a"):
+        path = tmp_path / "java" / name / "lib" / library
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"jvm")
+    with pytest.raises(ValueError, match="--java-home"):
+        fiji_runtime(tmp_path)
+    home = tmp_path / "java/jdk-b"
+    assert fiji_runtime(tmp_path, home)[0] == home / "lib" / library
+
+
+def test_reregistration_drops_links_not_accepted_by_current_run():
+    from types import SimpleNamespace
+    from navigate.tools.slab_bigstitcher import clear_pairwise_results
+
+    class JavaMap(dict):
+        def size(self) -> int:
+            return len(self)
+
+    results = JavaMap({(0, 1): "stale accepted", (1, 2): "now rejected"})
+    data = SimpleNamespace(
+        getStitchingResults=lambda: SimpleNamespace(getPairwiseResults=lambda: results)
+    )
+    assert clear_pairwise_results(data) == 2
+    results[(0, 2)] = "accepted in this run"
+    assert connected_components([0, 1, 2], list(results)) == [[0, 2], [1]]
+    assert list(results.values()) == ["accepted in this run"]
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+def test_saved_reregistration_keeps_only_current_links_and_other_metadata(
+    tmp_path, accepted
+):
+    import xml.etree.ElementTree as ET
+    from navigate.tools.slab_bigstitcher import replace_saved_pairwise_results
+
+    path = tmp_path / "registered.xml"
+    path.write_text("""<SpimData><BasePath type="relative">.</BasePath>
+<ViewRegistrations><ViewRegistration setup="0"/></ViewRegistrations>
+<StitchingResults><PairwiseResult id="old"/><PairwiseResult id="current"/>
+<OtherMetadata evidence="keep"/></StitchingResults></SpimData>""")
+    current = (
+        '<StitchingResults><PairwiseResult id="current"/></StitchingResults>'
+        if accepted
+        else "<StitchingResults/>"
+    )
+    replace_saved_pairwise_results(path, current)
+    root = ET.parse(path).getroot()
+    links = root.findall("StitchingResults/PairwiseResult")
+    assert [node.get("id") for node in links] == (["current"] if accepted else [])
+    assert root.find("StitchingResults/OtherMetadata").get("evidence") == "keep"
+    assert root.find("ViewRegistrations/ViewRegistration").get("setup") == "0"
+    assert root.find("BasePath").text == "."

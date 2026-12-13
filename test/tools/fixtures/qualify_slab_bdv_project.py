@@ -24,18 +24,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True)
     parser.add_argument("--fiji", required=True)
+    parser.add_argument("--java-home", type=Path)
     parser.add_argument("--report", required=True)
     parser.add_argument("--relocate", action="store_true")
     args = parser.parse_args()
     import jpype
     from navigate.model.slab_bdv_project import normalize_saved_xml
+    from navigate.tools.slab_bigstitcher import fiji_runtime
 
     fiji = Path(args.fiji).resolve()
+    jvm, jars = fiji_runtime(fiji, args.java_home)
     jpype.startJVM(
-        str(next(fiji.rglob("libjvm.so"))),
+        str(jvm),
         "-Djava.awt.headless=true",
         "-Xmx2g",
-        classpath=[str(p) for p in fiji.rglob("*.jar")],
+        classpath=[str(p) for p in jars],
     )
     J = jpype.JClass
     project = Path(args.project).resolve()

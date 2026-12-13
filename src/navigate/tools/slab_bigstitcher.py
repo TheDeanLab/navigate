@@ -16,8 +16,10 @@ import itertools
 import json
 import math
 from pathlib import Path
+import sys
 import time
 from typing import Any
+import xml.etree.ElementTree as ET
 
 import numpy as np
 
@@ -232,6 +234,82 @@ def fusion_sample_indices(
     return np.unique(np.concatenate(samples), axis=0)
 
 
+def fiji_runtime(
+    fiji: Path, java_home: Path | None = None
+) -> tuple[Path, tuple[Path, ...]]:
+    """Select an installed Fiji JVM and classpath without updater staging files.
+
+    Parameters
+    ----------
+    fiji : pathlib.Path
+        Installed Fiji application directory containing ``jars`` and ``plugins``.
+    java_home : pathlib.Path, optional
+        Explicit Java home when more than one bundled runtime is installed.
+
+    Returns
+    -------
+    pathlib.Path
+        Platform-specific JVM library. Ambiguous installations require an
+        explicit Java home rather than choosing a filesystem-order candidate.
+    tuple of pathlib.Path
+        Sorted, nonempty installed JAR files under ``jars`` and ``plugins``.
+    """
+    library = {"win32": "jvm.dll", "darwin": "libjvm.dylib"}.get(
+        sys.platform, "libjvm.so"
+    )
+    runtime_root = fiji / "java" if java_home is None else java_home
+    jvms = sorted(p for p in runtime_root.rglob(library) if p.is_file())
+    if not jvms:
+        raise ValueError(f"Fiji Java home must contain {library}")
+    if len(jvms) != 1:
+        raise ValueError("Multiple JVMs found; select one with --java-home")
+    jars = tuple(
+        sorted(
+            p
+            for directory in (fiji / "jars", fiji / "plugins")
+            for p in directory.rglob("*.jar")
+            if p.is_file() and p.stat().st_size > 0
+        )
+    )
+    if not jars:
+        raise ValueError("Fiji must contain installed jars or plugins")
+    return jvms[0], jars
+
+
+def clear_pairwise_results(data: Any) -> int:
+    """Discard saved pair links before evaluating a new registration run.
+
+    Previously registered transforms remain the starting placement, but stale
+    links must not enter this run's optimization or connectivity report.
+    """
+    results = data.getStitchingResults().getPairwiseResults()
+    discarded = int(results.size())
+    results.clear()
+    return discarded
+
+
+def replace_saved_pairwise_results(path: Path, current_results_xml: str) -> None:
+    """Replace only saved pair links with the current in-memory results.
+
+    Fiji 9.0.11 retains loaded PairwiseResult elements as unknown XML, even
+    after its in-memory map is cleared. A fresh stitching-results serializer
+    supplies only current links; preserve all other saved project metadata.
+    """
+    current = ET.fromstring(current_results_xml)
+    if current.tag != "StitchingResults":
+        raise ValueError("Expected serialized StitchingResults")
+    tree = ET.parse(path)
+    root = tree.getroot()
+    stored = root.find("StitchingResults")
+    if stored is None:
+        stored = ET.SubElement(root, "StitchingResults")
+    for child in list(stored):
+        if child.tag == "PairwiseResult":
+            stored.remove(child)
+    stored.extend(current.findall("PairwiseResult"))
+    tree.write(path, encoding="utf-8", xml_declaration=True)
+
+
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """Register one-timepoint BDV strips and save a separate diagnostic fusion."""
     import jpype
@@ -241,17 +319,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if destination.exists():
         raise ValueError("Output directory must be new; previous results are preserved")
     fiji = args.fiji.resolve(strict=True)
-    jvms = list(fiji.rglob("libjvm.so"))
-    if not jvms:
-        raise ValueError("Fiji must contain a bundled Java libjvm.so")
+    jvm, jars = fiji_runtime(fiji, getattr(args, "java_home", None))
     if jpype.isJVMStarted():
         raise RuntimeError("Run this command in its own process, before starting a JVM")
     jpype.startJVM(
-        str(jvms[0]),
+        str(jvm),
         "-Djava.awt.headless=true",
         f"-Xmx{args.heap_gb}g",
         f"-XX:ActiveProcessorCount={args.threads}",
-        classpath=[str(p) for p in sorted(fiji.rglob("*.jar"))],
+        classpath=[str(p) for p in jars],
     )
     J = jpype.JClass
     ArrayList = J("java.util.ArrayList")
@@ -283,14 +359,17 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     ids = [int(v.getViewSetupId()) for v in views]
     if len(set(ids)) != len(ids):
         raise ValueError("Duplicate setup IDs")
+    discarded_links = clear_pairwise_results(data)
     destination.mkdir(parents=True)
     report: dict[str, Any] = {
         "input_xml": str(source),
         "input_xml_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "fiji": str(fiji),
+        "java_library": str(jvm),
+        "discarded_previous_pairwise_results": discarded_links,
         "software_jars": [
             p.name
-            for p in sorted((fiji / "jars").glob("*.jar"))
+            for p in jars
             if p.name.startswith(
                 ("BigStitcher-", "multiview-reconstruction-", "spim_data-")
             )
@@ -551,6 +630,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         )
         registered_xml = destination / "registered.xml"
         io.save(data, str(registered_xml))
+        # A fresh serializer avoids the old writer's preserved unknown XML.
+        results_xml = J(
+            "net.preibisch.mvrecon.fiji.spimdata.stitchingresults.XmlIoStitchingResults"
+        )().toXml(data.getStitchingResults())
+        replace_saved_pairwise_results(
+            registered_xml,
+            str(J("org.jdom2.output.XMLOutputter")().outputString(results_xml)),
+        )
         report["registered_xml"] = str(registered_xml)
         report["registration_seconds"] = time.monotonic() - started
         save_report()
@@ -727,6 +814,11 @@ def main() -> None:
     """Parse options for the optional offline BigStitcher command."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fiji", type=Path, required=True)
+    parser.add_argument(
+        "--java-home",
+        type=Path,
+        help="Select a Java home if Fiji contains multiple bundled runtimes",
+    )
     parser.add_argument("--input-xml", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument(

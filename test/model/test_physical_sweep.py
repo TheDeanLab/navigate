@@ -980,6 +980,46 @@ def test_height_window_cannot_be_reset_by_second_preflight(setup):
         setup.backend.preflight(setup.plan)
 
 
+@pytest.mark.parametrize("current", [-0.5, -0.1, 1500.1, 1500.5])
+def test_height_readback_tolerance_passes_both_preflight_span_checks(setup, current):
+    adapter = setup.backend.motion_adapter
+    adapter.height_window_um = None
+    adapter.axis_windows_um = {}
+    adapter.motion["max_height_span_um"] = 1501
+    adapter.motion["axis_max_span_um"] = {"Z": 1501}
+    setup.positions["Z"] = current
+    plan = multi_plan(setup)
+    plan = replace(
+        plan,
+        sweeps=tuple(replace(s, height_um=s.height_index * 1500) for s in plan.sweeps),
+    )
+    setup.backend.preflight(plan)
+    assert adapter.height_window_um == (-0.5, 1500.5)
+    assert adapter.axis_windows_um["Z"] == (-0.5, 1500.5)
+    # Rechecking never grows the frozen window or permits unplanned movement.
+    setup.backend.preflight(plan)
+    setup.positions["Z"] = 1500.6
+    with pytest.raises(ValueError, match="span including current readback 1500.6"):
+        setup.backend.preflight(plan)
+    assert adapter.height_window_um == (-0.5, 1500.5)
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_stricter_physical_height_policy_still_rejects_preflight(setup):
+    adapter = setup.backend.motion_adapter
+    adapter.height_window_um = None
+    adapter.axis_windows_um = {}
+    adapter.motion["max_height_span_um"] = 1501
+    adapter.motion["axis_max_span_um"] = {"Z": 30}
+    plan = multi_plan(setup)
+    with pytest.raises(
+        ValueError,
+        match="Physical Z travel.*planned span 30.*configured travel allowance 29",
+    ):
+        setup.backend.preflight(plan)
+    setup.tiger.move_axis.assert_not_called()
+
+
 def test_unknown_axis_mapping_rejects_rows(setup):
     setup.backend.sessions.clear()
     setup.backend.stage.axes_mapping["x"] = "Z"

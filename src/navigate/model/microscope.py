@@ -226,8 +226,9 @@ class Microscope:
             self.microscope_name
         ].keys():
 
-            # Skip the daq and stage devices. These are handled separately.
-            if device_name in ["daq", "stage"]:
+            # DAQ and stage devices are handled separately; continuous_slab is
+            # an acquisition profile, not a device.
+            if device_name in ["daq", "stage", "continuous_slab"]:
                 continue
             is_plugin = False
             device_connection = None

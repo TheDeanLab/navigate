@@ -20,6 +20,62 @@ from navigate.model.sweep_contract import SweepSpec
 from navigate.tools.slab_geometry import SlabPlan, SweepPlan
 
 
+def _height_travel_window(
+    targets: list[float], current: float, configured_span: float, label: str
+) -> tuple[float, float]:
+    """Validate planned travel and include the current readback within tolerance.
+
+    The configured span reserves 0.5 µm at each end for positioning. Planned
+    targets must fit the remaining allowance exactly. Only the current readback
+    may extend that span by 0.5 µm. Retain padding around targets and readback
+    when space permits; clip only surplus readback padding at the span limit
+    so the frozen window never exceeds the configured span.
+
+    Parameters
+    ----------
+    targets : list[float]
+        Planned absolute height targets in micrometers.
+    current : float
+        Current absolute height readback in micrometers.
+    configured_span : float
+        Maximum frozen window width, including positioning margins.
+    label : str
+        Height role or physical-axis name for validation errors.
+
+    Returns
+    -------
+    tuple[float, float]
+        Inclusive lower and upper limits of the frozen travel window.
+    """
+    tolerance = 0.5
+    allowance = configured_span - 2 * tolerance
+    if not targets or not all(math.isfinite(v) for v in [current, *targets]):
+        raise ValueError(
+            f"{label} travel requires finite targets and current readback; "
+            f"current readback {current:g} µm, configured travel allowance "
+            f"{allowance:g} µm (window {configured_span:g} µm)"
+        )
+    lower, upper = min(targets), max(targets)
+    planned_span = upper - lower
+    actual_span = max(upper, current) - min(lower, current)
+    if planned_span > allowance or actual_span > allowance + tolerance:
+        raise ValueError(
+            f"{label} travel exceeds the configured allowance: planned span "
+            f"{planned_span:.9g} µm, span including current readback {actual_span:.9g} µm; "
+            f"configured travel allowance {allowance:g} µm "
+            f"(window {configured_span:g} µm, readback tolerance ±{tolerance:g} µm). "
+            f"Targets {lower:.9g} to {upper:.9g} µm; current readback {current:.9g} µm."
+        )
+    window_lower = min(lower, current) - tolerance
+    window_upper = max(upper, current) + tolerance
+    if window_upper - window_lower > configured_span:
+        if current < lower:
+            window_lower = window_upper - configured_span
+        else:
+            window_upper = window_lower + configured_span
+    return window_lower, window_upper
+
+
 class ASISlabStageAdapter(SlabStageAdapter):
     """Use the existing ASI connection; preserve controller-wide ownership."""
 
@@ -103,12 +159,9 @@ class ASISlabStageAdapter(SlabStageAdapter):
             self._validate_targets(plan, sweep)
         height = self.tiger.get_axis_position_um(self.height)
         heights = [height, *(s.height_um for s in plan.sweeps)]
-        if (
-            not all(math.isfinite(v) for v in heights)
-            or max(heights) - min(heights) > self.motion["max_height_span_um"] - 1
-        ):
-            raise ValueError("Height travel exceeds the configured span (2 mm maximum)")
-        window = (min(heights) - 0.5, max(heights) + 0.5)
+        window = _height_travel_window(
+            heights[1:], height, self.motion["max_height_span_um"], "Height"
+        )
         if self.height_window_um is not None and not all(
             self.height_window_um[0] <= h <= self.height_window_um[1] for h in heights
         ):
@@ -146,19 +199,25 @@ class ASISlabStageAdapter(SlabStageAdapter):
                     values.extend((sweep.slow_um - margin, sweep.slow_um + margin))
                 elif axis == self.height:
                     values.append(sweep.height_um)
-            if (
+            if axis == self.height:
+                window = _height_travel_window(
+                    values[1:], values[0], span, f"Physical {axis}"
+                )
+            elif (
                 not all(math.isfinite(v) for v in values)
                 or max(values) - min(values) > span - 1
             ):
                 raise ValueError(
                     f"Physical {axis} travel exceeds its configured maximum span"
                 )
+            else:
+                window = (min(values) - 0.5, max(values) + 0.5)
             old = self.axis_windows_um.get(axis)
             if old is not None and not all(old[0] <= v <= old[1] for v in values):
                 raise ValueError(
                     f"Physical {axis} moved outside the frozen travel window"
                 )
-            self.axis_windows_um[axis] = old or (min(values) - 0.5, max(values) + 0.5)
+            self.axis_windows_um[axis] = old or window
 
     def check_position(self, axis: str, position: float) -> None:
         """Enforce declared physical-axis windows during moves and readbacks."""

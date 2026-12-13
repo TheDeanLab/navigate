@@ -34,10 +34,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 from navigate.model.slab_export import (
-    ReconstructionBinding,
     ReconstructionProfile,
-    synthetic_reconstruction_profile,
 )
+from navigate.model.slab_profiles import default_reconstruction_profile
 from navigate.model.slab_reader import SavedSlab, SavedSweep, open_saved_slab
 from navigate.model.slab_manifest import plan_to_dict
 from navigate.model.slab_registration import TileRegistration
@@ -46,8 +45,6 @@ from navigate.tools.slab_geometry import SweepPlan
 from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
 from navigate.tools.slab_viewer_process import READY_PREFIX
 from navigate.tools.slab_reconstruction import (
-    ReconstructionCalibration,
-    SweepTiming,
     SweepTransform,
 )
 
@@ -125,43 +122,8 @@ def _contrast(
 
 
 def _default_profile(source: SavedSlab) -> tuple[ReconstructionProfile, list[str]]:
-    """Prefer confirmed simulation timing; label physical geometric assumptions."""
-    if all(item.simulation for item in source.manifest.capabilities):
-        return synthetic_reconstruction_profile(source), []
-    exposure = source.manifest.requested_context.get("exposure_time_ms")
-    if (
-        isinstance(exposure, bool)
-        or not isinstance(exposure, (int, float))
-        or not math.isfinite(exposure)
-        or exposure <= 0
-    ):
-        raise ValueError(
-            "Physical viewing requires a profile or saved exposure_time_ms"
-        )
-    warning = (
-        "Geometric preview only: global exposure timing and zero trigger latency "
-        "are assumed from the saved requested exposure. Rolling/grouped row timing "
-        "is not corrected; planned encoder positions are not measured trajectories."
-    )
-    timing = SweepTiming(
-        exposure_ns=round(exposure * 1e6),
-        provenance="assumed",
-        evidence_reference="source_manifest.requested_context.exposure_time_ms",
-    )
-    keys = dict.fromkeys(
-        (s.view.view_id, s.channel) for s in source.manifest.plan.sweeps
-    )
-    return (
-        ReconstructionProfile(
-            "geometric-preview-assumed-global-timing",
-            source.manifest.identity_hash,
-            tuple(
-                ReconstructionBinding(view, channel, ReconstructionCalibration(timing))
-                for view, channel in keys
-            ),
-        ),
-        [warning],
-    )
+    """Retain the viewer helper while sharing its policy with BigStitcher."""
+    return default_reconstruction_profile(source)
 
 
 def _describe(

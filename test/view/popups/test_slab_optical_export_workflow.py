@@ -16,6 +16,7 @@ import re
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 from urllib.parse import urljoin, urlsplit
@@ -344,6 +345,94 @@ def test_real_tk_specimen_preset_acquisition_and_automatic_export(
         )
     assert total == manifest.plan.total_frames
     assert not (root / ".slab-owner").exists()
+
+
+def test_real_tk_bigstitcher_forward_then_reverse_without_restart(workflow, tmp_path):
+    """One popup and service acquire both directions and publish four raw tiles."""
+    view = workflow.view
+    controller = workflow.controller
+    service = workflow.service
+    assert view.variables["create_bigstitcher_project"].get() == "no"
+    view.inputs["create_bigstitcher_project"].invoke()
+    assert view.variables["create_bigstitcher_project"].get() == "yes"
+    assert (
+        workflow.configuration["experiment"]["ContinuousSlab"][
+            "create_bigstitcher_project"
+        ]
+        is True
+    )
+    for direction, name in ((1, "forward"), (-1, "reverse")):
+        source_root = tmp_path / name
+        view.variables["output_directory"].set(str(source_root))
+        view.variables["direction"].set("+1" if direction == 1 else "-1")
+        view.buttons["preview"].invoke()
+        workflow.until(lambda: controller._preview_settings is not None)
+        frozen = copy.deepcopy(controller._preview_settings)
+        assert frozen["create_bigstitcher_project"] is True
+        assert frozen["optical_geometry"] == workflow.optics
+        assert len(view.sweeps.get_children()) == 4
+        assert "Minimum achieved" in view.overlap_summary.get()
+        assert "below requested overlap" not in view.overlap_summary.get()
+        assert view.buttons["acquire"].instate(["!disabled"])
+        view.buttons["acquire"].invoke()
+        workflow.until(lambda: controller._terminal_received)
+        assert service.join(10)
+        status = service.status()
+        assert status["status"] == "complete", status
+        assert status["cleanup_safe"] and not status["recovery_required"]
+        assert status["bigstitcher_status"] == "complete", status
+        assert status["bigstitcher_error"] is None
+        assert status["complete_sweeps"] == 4
+        assert not controller._busy
+        assert "BigStitcher project saved" in view.status.get()
+        assert view.inputs["create_bigstitcher_project"].instate(["!disabled"])
+
+        project = Path(status["bigstitcher_directory"])
+        xml = ET.parse(project / "dataset.xml").getroot()
+        setups = xml.findall("SequenceDescription/ViewSetups/ViewSetup")
+        registrations = xml.findall("ViewRegistrations/ViewRegistration")
+        assert len(setups) == len(registrations) == 4
+        metadata = json.loads((project / "project.json").read_text())
+        assert metadata["source_complete"] is True
+        assert metadata["image_data_copied"] is False
+        assert metadata["image_data_resampled"] is False
+        assert (project / metadata["source_root"]).resolve() == source_root.resolve()
+        assert metadata["selected_sweep_indices"] == [0, 1, 2, 3]
+        manifest = load_slab_manifest(source_root)
+        assert metadata["source_manifest_identity"] == manifest.identity_hash
+        assert len(manifest.plan.height_positions_um) == 2
+        assert len(manifest.plan.slow_positions_um) == 2
+        # Optional project publication must not alter the resumable raw identity.
+        assert "create_bigstitcher_project" not in manifest.requested_context
+        total_saved = 0
+        for registration, setup, sweep, attempt in zip(
+            registrations, metadata["setups"], manifest.plan.sweeps, manifest.attempts
+        ):
+            assert np.sign(sweep.signed_step_um) == direction
+            assert setup["height_index"] == sweep.height_index
+            assert setup["row_index"] == sweep.row_index
+            assert (source_root / setup["raw_array"] / ".zarray").is_file()
+            records, checkpoint = read_attempt(attempt.result)
+            assert attempt.execution_complete and checkpoint["complete"]
+            assert len(records) == sweep.frame_count
+            total_saved += len(records)
+            affine = np.fromstring(
+                registration.findtext("ViewTransform/affine"), sep=" "
+            ).reshape(3, 4)
+            np.testing.assert_allclose(
+                affine[:, 2],
+                [direction * manifest.plan.sampling.mechanical_spacing_um, 0, 0],
+            )
+            np.testing.assert_allclose(
+                affine[:, 1], [-np.sqrt(0.5), 0, np.sqrt(0.5)], atol=1e-12
+            )
+        assert total_saved == manifest.plan.total_frames
+        assert not (source_root / ".slab-owner").exists()
+        with open_saved_slab(source_root) as source:
+            assert len(source.sweeps) == 4
+        assert workflow.controller is controller and workflow.service is service
+    assert workflow.operation_threads
+    assert all(thread != workflow.owner for thread in workflow.operation_threads)
 
 
 @pytest.mark.parametrize("direction", [1, -1])

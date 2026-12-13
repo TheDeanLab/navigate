@@ -10,6 +10,11 @@ should move relative to their initial placement. Fusion samples and blends the
 aligned strips into a new image. Neither operation changes the acquired pixels,
 stage coordinates, or specimen reference.
 
+For the optional metadata-only project referring directly to an acquisition's
+existing Zarr pixels, see :ref:`slab_project_and_sampling`. The explicit N5/HDF5
+exports below create separate image copies and remain useful for offline
+rechunking, registration proxies, or pyramids on another machine.
+
 This is an offline workflow. Close acquisition and any viewer holding the raw
 source lease before exporting. The commands do not initialize microscope devices.
 Use the **navigate** Python environment; from a source checkout, run them with

@@ -8,6 +8,10 @@ geometry. The reference locates the specimen relative to the stage. Optical
 geometry describes where camera pixels sample that specimen. Neither the
 geometry editor nor the viewer moves a stage or enables illumination.
 
+For live sampling feedback, minimum-overlap interpretation, and the optional
+BigStitcher project over the same acquired Zarr pixels, see
+:ref:`slab_project_and_sampling`.
+
 Set the geometry
 ----------------
 

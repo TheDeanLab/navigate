@@ -13,12 +13,13 @@ from pathlib import Path
 import subprocess
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from tkinter import filedialog
 from typing import Any
 from uuid import uuid4
 
-from navigate.tools.slab_geometry import Bounds3D, SlabRequest
-from navigate.tools.slab_calibration import SlabCalibration
+from navigate.tools.slab_geometry import Bounds3D, SlabRequest, height_positions
+from navigate.tools.slab_calibration import AxisRoles, SlabCalibration
 from navigate.tools.slab_viewer_process import (
     stop_viewer_process,
     wait_for_viewer_ready,
@@ -80,6 +81,7 @@ DEFAULT_VALUES = {
     "acquisition_id": "",
     "exposure_time_ms": "1.0",
     "save_neuroglancer": "yes",
+    "create_bigstitcher_project": "no",
 }
 
 
@@ -129,6 +131,7 @@ class ContinuousSlabController:
         self._optical_microscope = ""
         self._file_token: str | None = None
         self._viewer_after_id: str | None = None
+        self._sampling_after_id: str | None = None
         self._traces: list[tuple[Any, str]] = []
         settings = _plain(
             parent_controller.configuration["experiment"].get("ContinuousSlab", {})
@@ -162,6 +165,7 @@ class ContinuousSlabController:
         self._update_buttons()
         if getattr(self.parent_controller, "_slab_viewer_process", None) is not None:
             self._check_viewer_process()
+        self._schedule_sampling_update()
 
     def _microscope_name(self) -> str:
         """Return the instrument owning the current optical snapshot."""
@@ -254,6 +258,9 @@ class ContinuousSlabController:
         values["save_neuroglancer"] = (
             "yes" if settings.get("save_neuroglancer", True) is True else "no"
         )
+        values["create_bigstitcher_project"] = (
+            "yes" if settings.get("create_bigstitcher_project", False) is True else "no"
+        )
         values["resume"] = "resume" if settings.get("resume", False) else "new"
         height_range = settings.get("height_range_um")
         if height_range:
@@ -336,6 +343,7 @@ class ContinuousSlabController:
                 self.view.status.set(self._optical_load_error)
         finally:
             self._updating = False
+        self._schedule_sampling_update()
 
     def _show_calibration(self) -> None:
         calibration = self._calibration or {}
@@ -494,6 +502,7 @@ class ContinuousSlabController:
                 self.view.status.set(f"Correct this view before switching: {error}")
                 return
             self._show_optical_view(selected)
+            self._schedule_sampling_update()
             return
         self._changed()
         self.view.optical_summary.set(
@@ -877,6 +886,7 @@ class ContinuousSlabController:
             "optical_geometry_source": self._optical_source,
             "optical_microscope": self._optical_microscope,
             "save_neuroglancer": values["save_neuroglancer"] == "yes",
+            "create_bigstitcher_project": values["create_bigstitcher_project"] == "yes",
         }
 
     def _persist(self, settings: dict[str, Any]) -> None:
@@ -884,9 +894,197 @@ class ContinuousSlabController:
             _snapshot(settings)
         )
 
+    def _persist_data_preferences(self) -> None:
+        """Retain independent choices even while acquisition entries are invalid."""
+        experiment = self.parent_controller.configuration["experiment"]
+        settings = _snapshot(experiment.get("ContinuousSlab", {}))
+        for name in ("create_bigstitcher_project", "save_neuroglancer"):
+            value = self.view.variables[name].get()
+            if value in ("yes", "no"):
+                settings[name] = value == "yes"
+        experiment["ContinuousSlab"] = settings
+
+    def _schedule_sampling_update(self) -> None:
+        """Debounce small geometry calculations on the Tk owner, without I/O."""
+        if self._sampling_after_id is not None:
+            self.view.popup.after_cancel(self._sampling_after_id)
+            self._sampling_after_id = None
+        if not self._closed and not self._busy:
+            self._sampling_after_id = self.view.popup.after(
+                150, self._update_sampling_feedback
+            )
+
+    def _update_sampling_feedback(self) -> None:
+        """Describe sampling independently of bounds, exposure, paths, or hardware."""
+        from navigate.tools.slab_diagnostics import geometry_diagnostics
+
+        self._sampling_after_id = None
+        if self._closed or self._busy:
+            return
+        if self._calibration is None:
+            self.view.sampling_summary.set(
+                "Load a calibration to see physical sampling."
+            )
+            self.view.sampling_details.set("")
+            self.view.overlap_summary.set(
+                "Load a calibration to see usable coverage and overlap."
+            )
+            return
+        try:
+            if self._optical_load_error:
+                raise ValueError(self._optical_load_error)
+            self._store_optical_view()
+            calibration = SlabCalibration.from_dict(self._calibration)
+            values = {
+                key: variable.get().strip()
+                for key, variable in self.view.variables.items()
+            }
+            roles = AxisRoles(
+                **{
+                    role: values[role + "_axis"] or None
+                    for role in ("fast", "slow", "height", "focus")
+                }
+            )
+            if (
+                roles.fast != calibration.roles.fast
+                and values["timing_mode"] == "encoder"
+            ):
+                raise ValueError(
+                    "Changing the encoder fast axis requires a matching calibration"
+                )
+            calibration = replace(calibration, roles=roles)
+            if self._optical_document is not None:
+                calibration = OpticalGeometryDocument.from_dict(
+                    self._optical_document
+                ).compile(calibration)
+            request = SlabRequest(
+                # These feedback calculations do not plan or move through a volume.
+                bounds=Bounds3D((0, 0, 0), (1, 1, 1)),
+                spacing_um=float(values["spacing_um"]),
+                frame_rate_hz=float(values["frame_rate_hz"]),
+                spacing_mode=values["spacing_mode"],
+                spacing_view=values["spacing_view"] or None,
+                timing_mode=values["timing_mode"],
+                view_ids=tuple(
+                    item.strip()
+                    for item in values["view_ids"].split(",")
+                    if item.strip()
+                ),
+            )
+            report = geometry_diagnostics(calibration, request)
+        except (ValueError, TypeError, KeyError) as error:
+            self.view.sampling_summary.set(f"Sampling unavailable: {error}")
+            self.view.sampling_details.set("")
+            self.view.overlap_summary.set(
+                "Correct the geometry or sampling entries to see overlap."
+            )
+            return
+        overlap_error = None
+        try:
+            heights: tuple[float, ...] = ()
+            mode = values["height_mode"]
+            if mode == "list":
+                parts = values["height_positions_um"].split(",")
+                if len(parts) > 256:
+                    raise ValueError(
+                        "Preview to evaluate more than 256 height positions"
+                    )
+                heights = tuple(float(item.strip()) for item in parts)
+            elif mode == "range":
+                heights = height_positions(
+                    *(
+                        float(values[key])
+                        for key in (
+                            "height_start_um",
+                            "height_end_um",
+                            "height_step_um",
+                        )
+                    ),
+                    max_positions=256,
+                )
+            elif mode != "auto":
+                raise ValueError("Choose automatic, list, or range heights")
+            request = replace(
+                request,
+                slow_overlap=float(values["slow_overlap_percent"]) / 100,
+                height_overlap=float(values["height_overlap_percent"]) / 100,
+                height_positions_um=heights,
+            )
+            report = geometry_diagnostics(calibration, request)
+        except (ValueError, TypeError, KeyError) as error:
+            overlap_error = str(error)
+        self._render_geometry_feedback(report)
+        if overlap_error:
+            self.view.overlap_summary.set(f"Overlap unavailable: {overlap_error}")
+
+    def _render_geometry_feedback(self, report: dict[str, Any]) -> None:
+        """Render authoritative shared geometry diagnostics, never derive spacing."""
+        sampling = report["sampling"]
+        lines = [
+            f"Mechanical pitch: {sampling['mechanical_spacing_um']:.6g} µm · "
+            f"speed: {sampling['speed_um_s']:.6g} µm/s at {sampling['frame_rate_hz']:.6g} Hz"
+        ]
+        details = []
+        details.append(
+            f"Requested pitch: {sampling['requested_spacing_um']:.6g} µm "
+            f"({sampling['spacing_mode']}); displayed spacing includes encoder quantization."
+        )
+        divider = sampling.get("encoder_divider")
+        if divider is not None:
+            lines[0] += f" · encoder ÷{divider}"
+        for view in report["views"]:
+            lines.append(
+                f"{view['view_id']}: camera row/column pixels "
+                f"{view['row_pixel_size_um']:.6g} / {view['column_pixel_size_um']:.6g} µm; "
+                f"plane spacing {view['normal_spacing_um']:.6g} µm"
+            )
+            vectors = [
+                f"{label} {tuple(round(value, 6) for value in view[key])}"
+                for label, key in (
+                    ("row", "row_vector_um"),
+                    ("column", "column_vector_um"),
+                    ("positive scan step", "positive_fast_step_vector_um"),
+                )
+            ]
+            details.append(
+                f"{view['view_id']} specimen XYZ steps (µm): " + "; ".join(vectors)
+            )
+        qualifications = sorted(
+            {
+                item["qualification"]["status"]
+                for item in (self._optical_document or {}).get("views", [])
+            }
+        )
+        qualification = ", ".join(qualifications) if qualifications else "unqualified"
+        lines.append(
+            f"Optics: {qualification}. Native oblique sampling; reconstruction voxel size is a separate choice. Geometry does not qualify hardware timing."
+        )
+        self.view.sampling_summary.set("\n".join(lines))
+        self.view.sampling_details.set("\n".join(details))
+        overlap_lines = []
+        for role, label in (("slow", "Row"), ("height", "Height")):
+            item = report["overlap"][role]
+            overlap_lines.append(
+                f"{label}: {item['requested_percent']:.6g}% requested; usable extent "
+                f"{item['usable_extent_um']:.6g} µm; maximum step {item['max_step_um']:.6g} µm."
+            )
+            if item["minimum_percent"] is not None:
+                overlap_lines.append(
+                    f"Minimum achieved: {item['minimum_percent']:.6g}% "
+                    f"({item['minimum_um']:.6g} µm)"
+                    + (" — below requested overlap." if not item["sufficient"] else ".")
+                )
+            elif item.get("position_count") == 1:
+                overlap_lines.append("One position; no adjacent overlap to evaluate.")
+            else:
+                overlap_lines.append("Preview to evaluate the planned positions.")
+        self.view.overlap_summary.set("\n".join(overlap_lines))
+
     def _changed(self, *_: Any) -> None:
         if self._updating or self._closed or self._busy:
             return
+        self._persist_data_preferences()
+        self._schedule_sampling_update()
         self._file_token = None
         self._preview_settings = None
         self._execution_allowed = False
@@ -1047,6 +1245,12 @@ class ContinuousSlabController:
         if self._terminal_received:
             return
         status = payload.get("status")
+        diagnostics = payload.get("geometry_diagnostics")
+        if isinstance(diagnostics, dict):
+            if self._sampling_after_id is not None:
+                self.view.popup.after_cancel(self._sampling_after_id)
+                self._sampling_after_id = None
+            self._render_geometry_feedback(diagnostics)
         if status == "calibration":
             if self._busy or not isinstance(payload.get("calibration"), dict):
                 return
@@ -1091,6 +1295,7 @@ class ContinuousSlabController:
                 )
                 + "Review roles and preview the slab."
             )
+            self._schedule_sampling_update()
         elif status == "preview":
             if self._busy:
                 return
@@ -1186,6 +1391,18 @@ class ContinuousSlabController:
                     self.view.status.get()
                     + " Neuroglancer visualization saved; use Open Neuroglancer."
                 )
+            if payload.get("bigstitcher_error"):
+                self.view.status.set(
+                    self.view.status.get()
+                    + " BigStitcher project: "
+                    + str(payload["bigstitcher_error"])
+                )
+            elif payload.get("bigstitcher_directory"):
+                self.view.status.set(
+                    self.view.status.get()
+                    + " BigStitcher project saved: "
+                    + str(payload["bigstitcher_directory"])
+                )
         self._update_buttons()
 
     @staticmethod
@@ -1212,6 +1429,12 @@ class ContinuousSlabController:
 
     def _render_preview(self, preview: dict[str, Any]) -> None:
         summary = preview.get("summary", preview)
+        diagnostics = preview.get("geometry_diagnostics")
+        if isinstance(diagnostics, dict):
+            if self._sampling_after_id is not None:
+                self.view.popup.after_cancel(self._sampling_after_id)
+                self._sampling_after_id = None
+            self._render_geometry_feedback(diagnostics)
         count = summary.get("sweep_count", summary.get("total_sweeps", "?"))
         duration = summary.get("imaging_seconds")
         duration_text = (
@@ -1233,6 +1456,10 @@ class ContinuousSlabController:
             f"{len(preview.get('blockers', []))} execution blockers; "
             "checked camera settings and qualification details are in Readiness."
         )
+        if isinstance(diagnostics, dict):
+            self.view.preview_summary.set(
+                self.view.preview_summary.get() + "\n" + self.view.overlap_summary.get()
+            )
         readiness = [
             (
                 "Synthetic preview: no physical hardware qualification."
@@ -1247,6 +1474,16 @@ class ContinuousSlabController:
             "Execution blockers:",
             *["• " + item for item in preview.get("blockers", [])],
         ]
+        if isinstance(diagnostics, dict):
+            readiness.extend(
+                (
+                    "",
+                    self.view.sampling_summary.get(),
+                    self.view.sampling_details.get(),
+                    self.view.overlap_summary.get(),
+                    str(diagnostics.get("support_convention", "")),
+                )
+            )
         if "native_raster_eligible_count" in summary:
             readiness.extend(
                 (
@@ -1339,6 +1576,10 @@ class ContinuousSlabController:
         if self._viewer_after_id is not None:
             self.view.popup.after_cancel(self._viewer_after_id)
             self._viewer_after_id = None
+        self._persist_data_preferences()
+        if self._sampling_after_id is not None:
+            self.view.popup.after_cancel(self._sampling_after_id)
+            self._sampling_after_id = None
         self._closed = True
         for variable, trace in self._traces:
             variable.trace_remove("write", trace)

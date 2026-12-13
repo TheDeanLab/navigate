@@ -4,7 +4,7 @@ from dataclasses import asdict
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import xml.etree.ElementTree as ET
 
@@ -13,6 +13,8 @@ import pytest
 
 from navigate.model.slab_acquisition import SlabAcquisitionService
 from navigate.model.slab_bdv_project import (
+    _local_reference_path,
+    _normalized_xml_reference,
     export_bigstitcher_project,
     normalize_saved_xml,
 )
@@ -237,7 +239,16 @@ def test_lease_wrong_profile_and_unsafe_destinations(tmp_path):
         export_bigstitcher_project(
             source, output_directory=source / "sub/../../outside"
         )
-    (source / "link").symlink_to(tmp_path, target_is_directory=True)
+
+
+def test_symlink_project_destination_is_rejected(tmp_path):
+    source = acquire(tmp_path)
+    try:
+        (source / "link").symlink_to(tmp_path, target_is_directory=True)
+    except OSError as error:
+        if os.name == "nt" and getattr(error, "winerror", None) == 1314:
+            pytest.skip("Windows account lacks symbolic-link creation privilege")
+        raise
     with pytest.raises(ValueError):
         export_bigstitcher_project(source, output_directory=source / "link/project")
 
@@ -263,6 +274,7 @@ def test_group_conflict_and_failed_publication_preserve_source(tmp_path, monkeyp
     assert not (source / ".slab-owner").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Directory fsync is POSIX-only")
 @pytest.mark.parametrize("rollback_fails", [False, True])
 def test_publication_fsync_failure_keeps_container_consistent(
     tmp_path, monkeypatch, rollback_fails
@@ -310,16 +322,17 @@ def test_derived_optics_separate_project_keeps_original_positions(tmp_path):
     assert all(after[k] == v for k, v in before.items())
 
 
-def test_normalization_preserves_transforms_and_rebases_paths(tmp_path):
-    source = acquire(tmp_path)
+@pytest.mark.parametrize("uri_paths", [False, True])
+def test_normalization_preserves_transforms_and_rebases_paths(tmp_path, uri_paths):
+    source = acquire(tmp_path / "sample #100%20")
     project = export_bigstitcher_project(source)
     tree = ET.parse(project / "dataset.xml")
     tree.find("BasePath").set("type", "absolute")
-    tree.find("BasePath").text = project.as_uri()
+    tree.find("BasePath").text = project.as_uri() if uri_paths else str(project)
     inner = tree.find('.//ImageLoader[@format="bdv.multimg.zarr"]')
     inner.set("version", "3.1")
     inner.find("zarr").set("type", "absolute")
-    inner.find("zarr").text = source.as_uri()
+    inner.find("zarr").text = source.as_uri() if uri_paths else str(source)
     original = project / "registered.xml"
     tree.write(original)
     before = original.read_bytes()
@@ -381,3 +394,147 @@ def test_normalization_preserves_relative_sidecar_base_after_save_as(tmp_path):
     assert result.find("InterestPointReference").text == "interestpoints/a.ip.txt"
     zarr = result.find('.//ImageLoader[@format="bdv.multimg.zarr"]/zarr')
     assert (resolved_base / unquote(zarr.text)).resolve() == source
+
+
+@pytest.mark.parametrize(
+    "text,reference_type,windows,expected",
+    [
+        ("/data/sample #100%20", "absolute", False, "/data/sample #100%20"),
+        (
+            "file:///data/sample%20%23100%2520",
+            "absolute",
+            False,
+            "/data/sample #100%20",
+        ),
+        ("file://localhost/data/sample", "absolute", False, "/data/sample"),
+        ("../sample%20%23100%2520", "relative", False, "../sample #100%20"),
+        (r"C:\data\sample #100%20", "absolute", True, r"C:\data\sample #100%20"),
+        ("D:/data/sample #100%20", "absolute", True, "D:/data/sample #100%20"),
+        (
+            "file:///C:/data/sample%20%23100%2520",
+            "absolute",
+            True,
+            r"C:\data\sample #100%20",
+        ),
+        ("file:/D:/data/sample", "absolute", True, r"D:\data\sample"),
+        ("file://LOCALHOST/C:/data/sample", "absolute", True, r"C:\data\sample"),
+        (
+            r"\\server\share\data #100%20",
+            "absolute",
+            True,
+            r"\\server\share\data #100%20",
+        ),
+        (
+            "file://server/share/data%20%23100%2520",
+            "absolute",
+            True,
+            r"\\server\share\data #100%20",
+        ),
+        ("file:////server/share/data", "absolute", True, r"\\server\share\data"),
+        ("../sample%20%23100%2520", "relative", True, "../sample #100%20"),
+    ],
+)
+def test_reference_decoder_preserves_platform_targets(
+    text, reference_type, windows, expected
+):
+    """Exercise Windows rules on every CI host without touching foreign paths."""
+    assert _local_reference_path(text, reference_type, windows=windows) == expected
+
+
+@pytest.mark.parametrize(
+    "text,reference_type,windows",
+    [
+        ("", "relative", False),
+        ("/data/sample", "relative", False),
+        ("../data/sample", "absolute", False),
+        ("file:relative/path", "absolute", False),
+        ("https://example.test/data", "absolute", False),
+        ("file:///data?query", "absolute", False),
+        ("file:///data#fragment", "absolute", False),
+        ("file://server/share/data", "absolute", False),
+        ("file:///data/%00", "absolute", False),
+        ("data/%00", "relative", False),
+        (r"C:relative\data", "absolute", True),
+        (r"C:\data", "relative", True),
+        (r"\data", "absolute", True),
+        (r"\data", "relative", True),
+        ("file:C:relative", "absolute", True),
+        ("file:///C:relative", "absolute", True),
+        ("file:///data", "absolute", True),
+        ("file://server", "absolute", True),
+        ("file://user@server/share/data", "absolute", True),
+        ("file://server:999/share/data", "absolute", True),
+        ("file:///C:/data?query", "absolute", True),
+        ("file:///C:/data#fragment", "absolute", True),
+        ("file:///C:/data/%00", "absolute", True),
+        ("/C:/data", "absolute", True),
+        ("../C:/data", "relative", True),
+    ],
+)
+def test_reference_decoder_rejects_ambiguous_or_nonfilesystem_paths(
+    text, reference_type, windows
+):
+    with pytest.raises(ValueError):
+        _local_reference_path(text, reference_type, windows=windows)
+
+
+@pytest.mark.parametrize(
+    "target,anchor,windows,expected_type,expected_text",
+    [
+        (
+            "/data/run #100%20",
+            "/data/project",
+            False,
+            "relative",
+            "../run%20%23100%2520",
+        ),
+        ("/data/project", "/data/project", False, "relative", "."),
+        (
+            r"C:\data\run #100%20",
+            r"C:\data\project",
+            True,
+            "relative",
+            "../run%20%23100%2520",
+        ),
+        (r"C:\data\project", r"C:\data\project", True, "relative", "."),
+        (
+            r"D:\data\run #100%20",
+            r"C:\data\project",
+            True,
+            "absolute",
+            "file:///D:/data/run%20%23100%2520",
+        ),
+        (
+            r"\\server\share\run #100%20",
+            r"\\server\share\project",
+            True,
+            "relative",
+            "../run%20%23100%2520",
+        ),
+        (
+            r"\\server\share\run #100%20",
+            r"C:\data\project",
+            True,
+            "absolute",
+            "file://server/share/run%20%23100%2520",
+        ),
+        (
+            r"\\server\share\run",
+            r"\\other\share\project",
+            True,
+            "absolute",
+            "file://server/share/run",
+        ),
+    ],
+)
+def test_reference_serialization_preserves_cross_drive_and_unc_targets(
+    target, anchor, windows, expected_type, expected_text
+):
+    path_type = PureWindowsPath if windows else PurePosixPath
+    assert _normalized_xml_reference(
+        path_type(target), path_type(anchor), windows=windows
+    ) == (expected_type, expected_text)
+    decoded = _local_reference_path(expected_text, expected_type, windows=windows)
+    resolved = path_type(decoded)
+    if expected_type == "absolute":
+        assert resolved == path_type(target)

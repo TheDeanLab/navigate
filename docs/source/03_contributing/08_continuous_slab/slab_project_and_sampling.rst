@@ -202,6 +202,13 @@ project saved with the affected Fiji version. The corrected upstream loader
 accepts the selections without this workaround. Installed Fiji files are not
 patched by project creation.
 
+The helper accepts native Windows paths and file URIs, including UNC network
+shares. It retains relative references where possible. If Fiji saved the XML
+on a different drive or share from its original project, those references must
+remain absolute file URIs. This preserves their targets but does not make that
+cross-drive arrangement portable; keep the complete acquisition and its
+original relative project together when sharing it.
+
 Qualification performed December 12, 2026
 ------------------------------------------
 

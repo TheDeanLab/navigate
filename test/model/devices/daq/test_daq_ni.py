@@ -1088,13 +1088,17 @@ def test_digital_camera_rejects_invalid_timing_without_tasks(ni_module, period, 
     assert factory.created == []
 
 
-def test_digital_camera_rejects_master_output_collision(ni_module):
+@pytest.mark.parametrize("setting", ["master_trigger_out_line", "laser_port_switcher"])
+@pytest.mark.parametrize(
+    "resource", ["/Dev1/port0/line0", "dev1/port0/line0", "/dEv1/PORT0/LINE0"]
+)
+def test_digital_camera_rejects_output_collision(ni_module, setting, resource):
     module, factory, _ = ni_module
     daq = _digital_daq(module)
     daq.configuration["configuration"]["microscopes"]["ScopeA"]["daq"][
-        "master_trigger_out_line"
-    ] = "/Dev1/port0/line0"
-    with pytest.raises(ValueError, match="conflicts"):
+        setting
+    ] = resource
+    with pytest.raises(ValueError, match=f"Camera trigger conflicts with {setting}"):
         daq.prepare_acquisition("channel_1")
     assert factory.created == []
 

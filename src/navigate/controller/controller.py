@@ -1394,11 +1394,12 @@ class Controller:
         def worker() -> None:
             error = None
             try:
+                from navigate.tools.slab_viewer_process import stop_viewer_process
+
                 # Same resource as startup: this also catches an in-flight launch.
                 owned = getattr(self, "_slab_viewer_process", None)
                 if owned is not None and owned.poll() is None:
-                    owned.terminate()
-                    owned.wait(timeout=10)
+                    stop_viewer_process(owned)
                 self._slab_viewer_process = None
             except Exception as exc:
                 error = str(exc)

@@ -54,6 +54,14 @@ there. The value is the complete versioned document produced by
 :guilabel:`Save optical JSON…`, including its views and qualification records;
 it is not a filename and does not belong inside the hardware profile.
 
+Without a microscope preset, the popup initially imports the loaded specimen's
+camera vectors and center unchanged. These unedited imported optics follow any
+later specimen calibration, including corrected vectors, view names, or image
+shapes. Editing a view, loading optical JSON, or applying a microscope preset
+makes that optical document independent of subsequent specimen changes. This
+choice persists when the popup closes and reopens. Incompatible explicit optics
+are reported rather than silently replaced.
+
 To install a microscope preset:
 
 #. Set and apply the intended optical geometry, then save its optical JSON.
@@ -136,6 +144,10 @@ distribution, use::
 From the source checkout, use::
 
    python -m pip install -e ".[neuroglancer]"
+
+The extra selects a compatible viewer for the active Python version: the
+Neuroglancer 2.40 series on Python 3.9, and 2.41.2 or later on Python 3.10 and
+newer. Both supported paths are tested with the real local viewer client.
 
 Use :guilabel:`Open Neuroglancer` to launch the saved acquisition in a browser.
 Both the client application and image data are served locally. No external

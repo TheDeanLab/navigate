@@ -30,6 +30,7 @@ def test_exit_waits_for_owned_viewer_and_does_not_block_tk():
     controller = make_controller()
     process = MagicMock()
     process.poll.return_value = None
+    process.wait.return_value = 0
     controller._slab_viewer_process = process
 
     assert controller._close_slab_viewer_before_exit()
@@ -39,7 +40,8 @@ def test_exit_waits_for_owned_viewer_and_does_not_block_tk():
     controller.execute.assert_not_called()
 
     run_shutdown_worker(controller)
-    process.terminate.assert_called_once_with()
+    process.stdin.close.assert_called_once_with()
+    process.terminate.assert_not_called()
     process.wait.assert_called_once_with(timeout=10)
     assert controller._slab_viewer_process is None
     assert not controller._slab_viewer_closing
@@ -52,10 +54,12 @@ def test_exit_queues_after_inflight_viewer_startup():
     assert controller._close_slab_viewer_before_exit()
     process = MagicMock()
     process.poll.return_value = None
+    process.wait.return_value = 0
     controller._slab_viewer_process = process
     controller._slab_viewer_launching = False
     run_shutdown_worker(controller)
-    process.terminate.assert_called_once_with()
+    process.stdin.close.assert_called_once_with()
+    process.terminate.assert_not_called()
     controller.execute.assert_called_once_with("exit")
 
 
@@ -67,6 +71,7 @@ def test_exit_retains_viewer_on_shutdown_timeout(monkeypatch):
     controller = make_controller()
     process = MagicMock()
     process.poll.return_value = None
+    process.wait.return_value = 0
     process.wait.side_effect = subprocess.TimeoutExpired("viewer", 10)
     controller._slab_viewer_process = process
     assert controller._close_slab_viewer_before_exit()

@@ -208,6 +208,205 @@ def test_modified_viewer_transform_cannot_redirect_or_misplace_data(tmp_path):
         pass
 
 
+def test_roundoff_in_saved_descriptors_is_portable_but_served_values_are_rebuilt(
+    tmp_path,
+):
+    root, _ = acquire(tmp_path)
+    output = export_neuroglancer(root)
+    path = output / "sources.json"
+    document = json.loads(path.read_text())
+    expected = document["sources"][0]["matrix"][0][3]
+    document["sources"][0]["matrix"][0][3] = float(np.nextafter(expected, np.inf))
+    document["sources"][0]["contrast_range"][1] = float(
+        np.nextafter(document["sources"][0]["contrast_range"][1], np.inf)
+    )
+    path.write_text(json.dumps(document))
+    service = start_viewer(output, open_browser=False)
+    try:
+        from urllib.parse import unquote
+
+        state = json.loads(unquote(service.url.split("#!", 1)[1]))
+        assert state["layers"][0]["source"]["transform"]["matrix"][0][3] == expected
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("key", ["shape", "crop_start", "chunks"])
+def test_integer_descriptor_fields_remain_exact(tmp_path, key):
+    root, _ = acquire(tmp_path)
+    output = export_neuroglancer(root)
+    path = output / "sources.json"
+    document = json.loads(path.read_text())
+    document["sources"][0][key][0] += 1
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match="transforms differ"):
+        start_viewer(output, open_browser=False)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), True])
+def test_nonfinite_or_boolean_geometry_coefficients_are_rejected(value):
+    from navigate.model.slab_neuroglancer import _same_metadata
+
+    assert not _same_metadata({"matrix": [[1.0]]}, {"matrix": [[value]]})
+
+
+def test_optical_recompile_allows_only_roundoff_and_reads_utf8(tmp_path, monkeypatch):
+    from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
+
+    root, plan = acquire(tmp_path)
+    geometry = default_optical_geometry(plan.calibration)
+    geometry["views"][0]["camera_identity"] = "camera µ ±"
+    output = export_neuroglancer(root, optical_geometry=geometry)
+    geometry_path = output / "optical-geometry.json"
+    geometry_path.write_text(json.dumps(geometry, ensure_ascii=False), encoding="utf-8")
+    read_text = Path.read_text
+
+    def portable_read(path, *args, **kwargs):
+        if path.parent == output:
+            assert kwargs.get("encoding") == "utf-8"
+        return read_text(path, *args, **kwargs)
+
+    compile_geometry = OpticalGeometryDocument.compile
+
+    def roundoff(document, calibration):
+        compiled = compile_geometry(document, calibration)
+        view = compiled.views[0]
+        row = list(view.row_vector_um)
+        row[0] = float(np.nextafter(row[0], np.inf))
+        return replace(
+            compiled,
+            views=(replace(view, row_vector_um=tuple(row)), *compiled.views[1:]),
+        )
+
+    monkeypatch.setattr(Path, "read_text", portable_read)
+    monkeypatch.setattr(OpticalGeometryDocument, "compile", roundoff)
+    service = start_viewer(output, open_browser=False)
+    service.close()
+
+
+def test_export_directory_inherits_normal_umask_permissions(tmp_path):
+    import os
+    import stat
+
+    if os.name != "posix":
+        pytest.skip("POSIX permission bits")
+    root, _ = acquire(tmp_path)
+    sibling = root / "ordinary-directory"
+    sibling.mkdir()
+    output = export_neuroglancer(root)
+    assert stat.S_IMODE(output.stat().st_mode) == stat.S_IMODE(sibling.stat().st_mode)
+
+
+@pytest.mark.parametrize("stop_before_ready", [False, True])
+def test_stdin_eof_releases_cli_lease_on_all_platforms(tmp_path, stop_before_ready):
+    import subprocess
+    import sys
+    import queue
+    import threading
+
+    from navigate.tools.slab_viewer_process import stop_viewer_process
+
+    root, _ = acquire(tmp_path)
+    export_neuroglancer(root)
+    script = """
+import sys, time
+from navigate.model import slab_neuroglancer, slab_reader
+original = slab_reader._verify_complete
+def slow_verify(*args):
+    print('source lease held', flush=True)
+    time.sleep(0.5)
+    return original(*args)
+slab_reader._verify_complete = slow_verify
+raise SystemExit(slab_neuroglancer.main(sys.argv[1:]))
+"""
+    command = (
+        [sys.executable, "-c", script]
+        if stop_before_ready
+        else [sys.executable, "-m", "navigate.model.slab_neuroglancer"]
+    )
+    command += [
+        str(root),
+        "--no-browser",
+        "--exit-on-stdin-eof",
+        "--viewer-url",
+        "https://neuroglancer-demo.appspot.com",
+    ]
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        lines = queue.Queue()
+        reader = threading.Thread(
+            target=lambda: lines.put(process.stdout.readline()), daemon=True
+        )
+        reader.start()
+        line = lines.get(timeout=20)
+        reader.join(timeout=1)
+        assert not reader.is_alive()
+        assert line.startswith(
+            "source lease held"
+            if stop_before_ready
+            else "https://neuroglancer-demo.appspot.com/#!"
+        )
+        assert (root / ".slab-owner").exists()
+        stop_viewer_process(process)
+        assert not (root / ".slab-owner").exists()
+        with open_saved_slab(root):
+            pass
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+        process.stdout.close()
+        process.stderr.close()
+
+
+def test_failed_startup_exits_cleanly_while_owner_stdin_is_still_open(tmp_path):
+    import subprocess
+    import sys
+
+    root, _ = acquire(tmp_path)
+    output = export_neuroglancer(root)
+    path = output / "sources.json"
+    document = json.loads(path.read_text())
+    document["sources"][0]["matrix"][0][3] += 100
+    path.write_text(json.dumps(document))
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "navigate.model.slab_neuroglancer",
+            str(root),
+            "--exit-on-stdin-eof",
+            "--no-browser",
+            "--viewer-url",
+            "http://localhost:8000",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # Deliberately keep the GUI's pipe open while the startup exception exits.
+        assert process.wait(timeout=20) == 1
+        error = process.stderr.read()
+        assert "transforms differ" in error
+        assert "Fatal Python error" not in error
+        assert not (root / ".slab-owner").exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+        process.stdin.close()
+        process.stdout.close()
+        process.stderr.close()
+
+
 @pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
 def test_browser_launch_failure_stops_server_before_releasing_source(
     tmp_path, monkeypatch, failure
@@ -293,7 +492,9 @@ def test_unreadable_verified_chunk_returns_error_not_zarr_fill(tmp_path):
         service.close()
 
 
-@pytest.mark.parametrize("disconnect", [BrokenPipeError, ConnectionResetError])
+@pytest.mark.parametrize(
+    "disconnect", [BrokenPipeError, ConnectionResetError, ConnectionAbortedError]
+)
 def test_cancelled_chunk_is_not_reported_as_a_source_failure(
     tmp_path, monkeypatch, disconnect
 ):
@@ -675,7 +876,9 @@ def test_cli_selects_local_client_unless_explicitly_overridden(
         "start_viewer" if not external else "start_local_viewer",
         unused,
     )
-    monkeypatch.setattr(slab_neuroglancer.threading.Event, "wait", lambda self: None)
+    monkeypatch.setattr(
+        slab_neuroglancer.threading.Event, "wait", lambda self, timeout=None: True
+    )
     args = [str(tmp_path), "--no-browser"]
     if external:
         args += ["--viewer-url", "http://localhost:8000"]
@@ -692,6 +895,34 @@ def test_cli_selects_local_client_unless_explicitly_overridden(
         ),
         "closed",
     ]
+
+
+@pytest.mark.parametrize("signal_name", ["SIGINT", "SIGTERM"])
+def test_late_shutdown_signal_cannot_interrupt_lease_cleanup(
+    tmp_path, monkeypatch, signal_name
+):
+    import signal
+    from types import SimpleNamespace
+    from navigate.model import slab_neuroglancer
+
+    cleaned = []
+    previous = signal.getsignal(getattr(signal, signal_name))
+
+    def close():
+        signal.raise_signal(getattr(signal, signal_name))
+        cleaned.append(True)
+
+    monkeypatch.setattr(
+        slab_neuroglancer,
+        "start_local_viewer",
+        lambda *args, **kwargs: SimpleNamespace(url="http://test", close=close),
+    )
+    monkeypatch.setattr(
+        slab_neuroglancer.threading.Event, "wait", lambda self, timeout=None: True
+    )
+    assert slab_neuroglancer.main([str(tmp_path), "--no-browser"]) == 0
+    assert cleaned == [True]
+    assert signal.getsignal(getattr(signal, signal_name)) == previous
 
 
 @pytest.mark.parametrize("direction", [1, -1])

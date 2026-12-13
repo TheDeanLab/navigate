@@ -58,6 +58,23 @@ def test_imported_vectors_remain_identical_and_do_not_claim_qualification(calibr
     assert OpticalGeometryDocument.from_dict(data).compile(calibration) is calibration
 
 
+@pytest.mark.parametrize(
+    "value", ["20261211", "2026-W50-5", "2026-1-1", "2026-02-30", "２０２６-１２-１１"]
+)
+def test_qualification_dates_require_portable_calendar_format(calibration, value):
+    document = default_optical_geometry(calibration)
+    document["views"][0]["qualification"]["date"] = value
+    with pytest.raises(ValueError, match="date must be YYYY-MM-DD"):
+        OpticalGeometryDocument.from_dict(document)
+
+
+@pytest.mark.parametrize("value", ["", "2026-12-11", "2024-02-29"])
+def test_qualification_dates_accept_calendar_dates(calibration, value):
+    document = default_optical_geometry(calibration)
+    document["views"][0]["qualification"]["date"] = value
+    assert OpticalGeometryDocument.from_dict(document).to_dict() == document
+
+
 @pytest.mark.parametrize("angle", [-45, 45, -35, 61.5])
 def test_arbitrary_angle_in_explicit_specimen_xz_plane(calibration, angle):
     document = OpticalGeometryDocument.from_dict(

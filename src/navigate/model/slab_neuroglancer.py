@@ -11,18 +11,22 @@ XYZ micrometers, using the existing reconstruction calibration machinery.
 from __future__ import annotations
 
 import argparse
+import _thread
 from dataclasses import dataclass
 import itertools
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 import secrets
 import signal
 import shutil
-import tempfile
+import sys
 import threading
 from typing import Any
+from math import isclose, isfinite
+from uuid import uuid4
 from urllib.parse import quote, unquote, urlsplit
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +43,7 @@ from navigate.model.slab_manifest import plan_to_dict
 from navigate.tools.slab_derived_optics import DerivedOpticalGeometry
 from navigate.tools.slab_geometry import SweepPlan
 from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
+from navigate.tools.slab_viewer_process import READY_PREFIX
 from navigate.tools.slab_reconstruction import (
     ReconstructionCalibration,
     SweepTiming,
@@ -55,6 +60,37 @@ _DERIVED_SCHEMA = "navigate.neuroglancer.optical-reconstruction"
 
 def _json_bytes(value: Any) -> bytes:
     return (json.dumps(value, indent=2, allow_nan=False) + "\n").encode("utf-8")
+
+
+def _same_metadata(expected: Any, actual: Any) -> bool:
+    """Compare portable metadata with tight tolerance only for computed floats.
+
+    IDs, indices, shapes, crops and strings remain exact. Float roundoff from
+    libm, NumPy and BLAS may differ across machines; the served state is always
+    rebuilt from the verified source rather than these saved coefficients.
+    """
+    if isinstance(expected, dict):
+        return (
+            isinstance(actual, dict)
+            and expected.keys() == actual.keys()
+            and all(
+                _same_metadata(value, actual[key]) for key, value in expected.items()
+            )
+        )
+    if isinstance(expected, (list, tuple)):
+        return (
+            isinstance(actual, (list, tuple))
+            and len(expected) == len(actual)
+            and all(_same_metadata(a, b) for a, b in zip(expected, actual))
+        )
+    if type(expected) is float:
+        return (
+            type(actual) in (int, float)
+            and isfinite(expected)
+            and isfinite(actual)
+            and isclose(expected, actual, rel_tol=1e-12, abs_tol=1e-12)
+        )
+    return type(expected) is type(actual) and expected == actual
 
 
 def _contrast(
@@ -248,7 +284,10 @@ def _optical_snapshot(
 
         optical_document = OpticalGeometryDocument.from_dict(optical_geometry)
         compiled = optical_document.compile(source.manifest.plan.calibration)
-        if compiled.views != source.manifest.plan.calibration.views:
+        if not _same_metadata(
+            compiled.to_dict()["views"],
+            source.manifest.plan.calibration.to_dict()["views"],
+        ):
             raise ValueError(
                 "Optical geometry vectors differ from the frozen acquisition"
             )
@@ -520,7 +559,8 @@ def _export_package(
             raise FileExistsError(
                 "Neuroglancer package already exists; preserve or remove it explicitly"
             )
-        temporary = Path(tempfile.mkdtemp(prefix=".neuroglancer-", dir=parent))
+        temporary = parent / f".neuroglancer-{uuid4().hex}"
+        temporary.mkdir()
         try:
             for name, content in files.items():
                 (temporary / name).write_bytes(content)
@@ -585,7 +625,7 @@ def start_viewer(
     package = Path(package_dir).expanduser().resolve()
     if (package / "slab_manifest.json").is_file():
         package = package / "visualization" / "neuroglancer"
-    document = json.loads((package / "sources.json").read_text())
+    document = json.loads((package / "sources.json").read_text(encoding="utf-8"))
     if (
         document.get("schema") not in (_SCHEMA, _DERIVED_SCHEMA)
         or type(document.get("schema_version")) is not int
@@ -622,12 +662,14 @@ def start_viewer(
         if source.manifest.identity_hash != document["source_manifest_identity"]:
             raise ValueError("Acquisition identity differs from viewer package")
         if (
-            json.loads((package / "calibration.json").read_text())
+            json.loads((package / "calibration.json").read_text(encoding="utf-8"))
             != source.manifest.plan.calibration.to_dict()
         ):
             raise ValueError("Viewer calibration differs from frozen acquisition")
         profile = ReconstructionProfile.from_dict(
-            json.loads((package / "reconstruction-profile.json").read_text())
+            json.loads(
+                (package / "reconstruction-profile.json").read_text(encoding="utf-8")
+            )
         )
         if profile.source_manifest_identity != source.manifest.identity_hash:
             raise ValueError("Reconstruction profile belongs to another acquisition")
@@ -636,7 +678,9 @@ def start_viewer(
             raise ValueError(
                 "Profile bindings must exactly cover planned views/channels"
             )
-        geometry = json.loads((package / "optical-geometry.json").read_text())
+        geometry = json.loads(
+            (package / "optical-geometry.json").read_text(encoding="utf-8")
+        )
         _, warnings = _optical_snapshot(source, geometry)
         if profile.profile_id == "geometric-preview-assumed-global-timing":
             _, physical_warnings = _default_profile(source)
@@ -644,15 +688,15 @@ def start_viewer(
         derived = None
         if is_derived:
             derived = DerivedOpticalGeometry.from_dict(
-                json.loads((package / "derivation.json").read_text())
+                json.loads((package / "derivation.json").read_text(encoding="utf-8"))
             )
             if document.get("derivation_fingerprint") != derived.fingerprint:
                 raise ValueError(
                     "Derived optical geometry fingerprint differs from package"
                 )
-            if json.loads((package / "source-plan.json").read_text()) != json.loads(
-                _json_bytes(plan_to_dict(source.manifest.plan))
-            ):
+            if json.loads(
+                (package / "source-plan.json").read_text(encoding="utf-8")
+            ) != json.loads(_json_bytes(plan_to_dict(source.manifest.plan))):
                 raise ValueError("Derived source plan differs from frozen acquisition")
             warnings.extend(_derived_warnings(source, profile, derived))
         if any(b.calibration.timing.provenance == "assumed" for b in profile.bindings):
@@ -672,7 +716,7 @@ def start_viewer(
                 "Viewer provenance or qualification warnings differ from verified source"
             )
         expected = _descriptions(source, profile, derived)
-        if expected != document["sources"]:
+        if not _same_metadata(expected, document["sources"]):
             raise ValueError(
                 "Viewer sources or transforms differ from verified acquisition"
             )
@@ -689,7 +733,7 @@ def start_viewer(
             def handle(self) -> None:
                 try:
                     super().handle()
-                except (BrokenPipeError, ConnectionResetError):
+                except ConnectionError:
                     # Moving through a volume cancels obsolete browser requests.
                     # A disconnected reader is not a failed source chunk.
                     self.close_connection = True
@@ -954,6 +998,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-incomplete", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument(
+        "--exit-on-stdin-eof",
+        action="store_true",
+        help="Exit cleanly when the owning GUI closes its stdin pipe",
+    )
+    parser.add_argument(
         "--profile",
         type=Path,
         help="Acquisition-bound reconstruction profile JSON for export",
@@ -1002,15 +1051,29 @@ def main(argv: list[str] | None = None) -> int:
             raise KeyboardInterrupt
 
     previous_sigterm = signal.signal(signal.SIGTERM, request_stop)
+    previous_sigint = signal.signal(signal.SIGINT, request_stop)
     service = None
     try:
+        if args.exit_on_stdin_eof:
+
+            def watch_owner() -> None:
+                # interrupt_main unwinds verification/export context managers as
+                # well as the serving loop, without Windows TerminateProcess.
+                # Avoid buffered stdin's lock: the daemon can still be waiting
+                # when startup fails and Python finalizes its buffered streams.
+                while os.read(sys.stdin.fileno(), 1):
+                    pass
+                if not stopped.is_set():
+                    _thread.interrupt_main()
+
+            threading.Thread(target=watch_owner, daemon=True).start()
         package = args.source
         if args.export:
             profile = (
                 None
                 if args.profile is None
                 else ReconstructionProfile.from_dict(
-                    json.loads(args.profile.read_text())
+                    json.loads(args.profile.read_text(encoding="utf-8"))
                 )
             )
             incomplete_policy = "skip" if args.skip_incomplete else "error"
@@ -1022,7 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
                 package = export_optical_reconstruction(
                     package,
                     args.reconstruction_name,
-                    json.loads(args.derive_optics.read_text()),
+                    json.loads(args.derive_optics.read_text(encoding="utf-8")),
                     profile,
                     incomplete_policy=incomplete_policy,
                 )
@@ -1035,15 +1098,24 @@ def main(argv: list[str] | None = None) -> int:
                 package, open_browser=not args.no_browser, viewer_url=args.viewer_url
             )
         print(service.url, flush=True)
-        stopped.wait()
+        if args.exit_on_stdin_eof:
+            print(READY_PREFIX + json.dumps({"url": service.url}), flush=True)
+        # Windows delivers interrupt_main's pending SIGINT when the main thread
+        # next runs Python. A bounded wait also lets owner EOF interrupt idle
+        # serving there. The signal handler sets stopped before unwinding, so a
+        # second interrupt cannot interrupt lease cleanup.
+        while not stopped.wait(0.1):
+            pass
     except KeyboardInterrupt:
         return 0
     finally:
+        stopped.set()
         try:
             if service is not None:
                 service.close()
         finally:
             signal.signal(signal.SIGTERM, previous_sigterm)
+            signal.signal(signal.SIGINT, previous_sigint)
     return 0
 
 

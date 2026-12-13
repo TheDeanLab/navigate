@@ -36,6 +36,22 @@ def frozen(service, settings):
     return service.preview(settings)["preview"]["normalized_settings"]
 
 
+@pytest.mark.parametrize("source", ["calibration", "explicit"])
+def test_preview_preserves_optical_authoring_source(tmp_path, source):
+    settings = settings_for(tmp_path)
+    settings["optical_geometry_source"] = source
+    assert (
+        frozen(SlabAcquisitionService(), settings)["optical_geometry_source"] == source
+    )
+
+
+def test_preview_rejects_unknown_optical_authoring_source(tmp_path):
+    settings = settings_for(tmp_path)
+    settings["optical_geometry_source"] = "unknown"
+    with pytest.raises(ValueError, match="Optical geometry source"):
+        frozen(SlabAcquisitionService(), settings)
+
+
 @pytest.mark.parametrize("mode", ["encoder", "cyclic"])
 def test_preview_is_readonly_and_complete_multiheight_job_persists_identity(
     tmp_path, mode

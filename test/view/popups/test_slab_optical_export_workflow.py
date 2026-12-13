@@ -128,8 +128,9 @@ class SlabGuiHarness:
         service_stopped = self.service.join(10)
         process = getattr(self, "_slab_viewer_process", None)
         if process is not None and process.poll() is None:
-            process.terminate()
-            process.wait(timeout=10)
+            from navigate.tools.slab_viewer_process import stop_viewer_process
+
+            stop_viewer_process(process)
         for thread in self.threads:
             thread.join(timeout=10)
             assert not thread.is_alive()

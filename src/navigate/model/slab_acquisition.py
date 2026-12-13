@@ -185,6 +185,10 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         if not isinstance(value["optical_microscope"], str):
             raise ValueError("Optical microscope owner must be a name")
         normalized["optical_microscope"] = value["optical_microscope"]
+    if "optical_geometry_source" in value:
+        if value["optical_geometry_source"] not in ("calibration", "explicit"):
+            raise ValueError("Optical geometry source must be calibration or explicit")
+        normalized["optical_geometry_source"] = value["optical_geometry_source"]
     if normalized["resume"]:
         if not output:
             raise ValueError("Choose the existing slab directory to resume")

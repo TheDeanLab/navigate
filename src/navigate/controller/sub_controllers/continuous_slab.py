@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import math
 import os
 from pathlib import Path
@@ -18,6 +19,10 @@ from uuid import uuid4
 
 from navigate.tools.slab_geometry import Bounds3D, SlabRequest
 from navigate.tools.slab_calibration import SlabCalibration
+from navigate.tools.slab_viewer_process import (
+    stop_viewer_process,
+    wait_for_viewer_ready,
+)
 from navigate.tools.slab_optical_geometry import (
     OpticalGeometryDocument,
     default_optical_geometry,
@@ -118,10 +123,12 @@ class ContinuousSlabController:
         self._calibration: dict[str, Any] | None = None
         self._calibration_path = ""
         self._optical_document: dict[str, Any] | None = None
+        self._optical_source = "calibration"
         self._optical_load_error: str | None = None
         self._optical_view_id = ""
         self._optical_microscope = ""
         self._file_token: str | None = None
+        self._viewer_after_id: str | None = None
         self._traces: list[tuple[Any, str]] = []
         settings = _plain(
             parent_controller.configuration["experiment"].get("ContinuousSlab", {})
@@ -153,6 +160,8 @@ class ContinuousSlabController:
         self.view.popup.protocol("WM_DELETE_WINDOW", self.close_popup)
         self.view.popup.bind("<Escape>", lambda event: self.close_popup())
         self._update_buttons()
+        if getattr(self.parent_controller, "_slab_viewer_process", None) is not None:
+            self._check_viewer_process()
 
     def _microscope_name(self) -> str:
         """Return the instrument owning the current optical snapshot."""
@@ -274,9 +283,11 @@ class ContinuousSlabController:
             self._calibration = _snapshot(calibration) if calibration else None
             self._optical_load_error = None
             self._optical_document = None
+            self._optical_source = "calibration"
             self._optical_microscope = self._microscope_name()
             try:
                 saved_optical = settings.get("optical_geometry")
+                source = settings.get("optical_geometry_source")
                 owner = settings.get("optical_microscope")
                 configured_optical = self._microscope_optics()
                 if owner is not None and owner != self._optical_microscope:
@@ -287,12 +298,32 @@ class ContinuousSlabController:
                     saved_optical = None
                 if saved_optical is None:
                     saved_optical = configured_optical
+                    source = "explicit" if configured_optical is not None else None
+                elif source is None and calibration and configured_optical is None:
+                    # Recognize unedited snapshots saved before source tracking.
+                    source = (
+                        "calibration"
+                        if saved_optical
+                        == default_optical_geometry(
+                            SlabCalibration.from_dict(calibration)
+                        )
+                        else "explicit"
+                    )
+                if source == "calibration" and configured_optical is not None:
+                    saved_optical, source = configured_optical, "explicit"
+                elif source == "calibration" and calibration:
+                    saved_optical = default_optical_geometry(
+                        SlabCalibration.from_dict(calibration)
+                    )
                 optical = (
                     OpticalGeometryDocument.from_dict(_snapshot(saved_optical))
                     if saved_optical is not None
                     else None
                 )
                 self._optical_document = optical.to_dict() if optical else None
+                self._optical_source = source or (
+                    "explicit" if optical is not None else "calibration"
+                )
                 self._validate_optical_binding()
             except (TypeError, ValueError, KeyError, AttributeError) as error:
                 self._optical_load_error = (
@@ -316,10 +347,13 @@ class ContinuousSlabController:
             )
         views = tuple(view["view_id"] for view in calibration.get("views", ()))
         self.view.inputs["spacing_view"].configure(values=("",) + views)
-        if calibration and self._optical_document is None:
+        if calibration and (
+            self._optical_document is None or self._optical_source == "calibration"
+        ):
             self._optical_document = default_optical_geometry(
                 SlabCalibration.from_dict(calibration)
             )
+            self._optical_source = "calibration"
         self.view.optical_inputs["view_id"].configure(values=views)
         self.view.set_optical_available(bool(views))
         self._show_optical_view(
@@ -439,6 +473,8 @@ class ContinuousSlabController:
         checked = OpticalGeometryDocument.from_dict(document)
         checked.compile(SlabCalibration.from_dict(self._calibration))
         self._optical_document = checked.to_dict()
+        if item != previous:
+            self._optical_source = "explicit"
 
     def _optical_changed(self, name: str) -> None:
         """Preserve per-view edits and invalidate frozen acquisition previews."""
@@ -504,6 +540,7 @@ class ContinuousSlabController:
             checked = OpticalGeometryDocument.from_dict(document)
             checked.compile(SlabCalibration.from_dict(self._calibration))
             self._optical_document = checked.to_dict()
+            self._optical_source = "explicit"
             self._optical_load_error = None
             self._show_optical_view(self._optical_view_id)
             self._changed()
@@ -542,6 +579,7 @@ class ContinuousSlabController:
                 self.view.status.set("Optical geometry: " + error)
                 return
             self._optical_document = document
+            self._optical_source = "explicit"
             self._optical_load_error = None
             self._show_optical_view(self._optical_view_id)
             self._changed()
@@ -552,7 +590,7 @@ class ContinuousSlabController:
         def worker() -> None:
             try:
                 document = OpticalGeometryDocument.from_dict(
-                    json.loads(Path(path).read_text())
+                    json.loads(Path(path).read_text(encoding="utf-8"))
                 )
                 document.compile(SlabCalibration.from_dict(calibration))
                 result, error = document.to_dict(), None
@@ -616,8 +654,11 @@ class ContinuousSlabController:
             if not self._closed:
                 self.view.status.set(message)
                 self._update_buttons()
+                if self._viewer_after_id is None:
+                    self._check_viewer_process()
 
         def worker() -> None:
+            process = None
             try:
                 previous = getattr(self.parent_controller, "_slab_viewer_process", None)
                 if previous is not None and previous.poll() is None:
@@ -627,36 +668,67 @@ class ContinuousSlabController:
                 package = Path(output) / "visualization" / "neuroglancer"
                 if not (package / "sources.json").is_file():
                     raise ValueError("No saved Neuroglancer visualization in this run")
-                with (package / "viewer-launch.log").open("ab") as log:
+                if importlib.util.find_spec("neuroglancer") is None:
+                    raise RuntimeError(
+                        "Neuroglancer is not installed. Install navigate-micro[neuroglancer] "
+                        "(or .[neuroglancer] for a source checkout)."
+                    )
+                log_path = package / "viewer-launch.log"
+                with log_path.open("ab") as log:
+                    offset = log.tell()
                     process = subprocess.Popen(
                         [
                             sys.executable,
                             "-m",
                             "navigate.model.slab_neuroglancer",
                             output,
+                            "--exit-on-stdin-eof",
                         ],
-                        stdin=subprocess.DEVNULL,
+                        stdin=subprocess.PIPE,
                         stdout=log,
                         stderr=log,
                     )
                 self.parent_controller._slab_viewer_process = process
-                try:
-                    return_code = process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    return_code = None
-                if return_code is not None and return_code != 0:
-                    raise RuntimeError(
-                        "Viewer launch failed; see "
-                        + str(package / "viewer-launch.log")
-                    )
-                message = "Neuroglancer launcher started. Data are served locally; see viewer-launch.log for the URL."
+                url = wait_for_viewer_ready(process, log_path, offset)
+                message = "Neuroglancer ready: " + url
             except Exception as error:
                 message = str(error)
+                if process is not None and process.poll() is None:
+                    try:
+                        stop_viewer_process(process)
+                    except Exception as cleanup_error:
+                        message += "; shutdown not confirmed: " + str(cleanup_error)
             finally:
                 self.parent_controller._slab_viewer_launching = False
             self.parent_controller._run_on_main_thread(finish, message)
 
         self._file_work(worker)
+
+    def _check_viewer_process(self) -> None:
+        """Refresh stopped-viewer controls through Tk's own timer."""
+        self._viewer_after_id = None
+        if self._closed:
+            return
+        process = getattr(self.parent_controller, "_slab_viewer_process", None)
+        if process is None:
+            return
+        if (
+            process is not None
+            and process.poll() is not None
+            and not getattr(self.parent_controller, "_slab_viewer_launching", False)
+            and getattr(self.parent_controller, "_slab_viewer_process", None) is process
+        ):
+            self.parent_controller._slab_viewer_process = None
+            self._update_buttons()
+            if process.returncode != 0 and not self._busy:
+                self.view.status.set(
+                    "Neuroglancer exited unexpectedly; see viewer-launch.log. "
+                    "Dataset release is not confirmed."
+                )
+        if self.parent_controller._slab_viewer_process is not None:
+            self._viewer_after_id = self.view.popup.after(
+                1000, self._check_viewer_process
+            )
 
     def stop_neuroglancer(self) -> None:
         """Release only the viewer process started by this Navigate instance."""
@@ -671,9 +743,7 @@ class ContinuousSlabController:
 
         def worker() -> None:
             try:
-                if process.poll() is None:
-                    process.terminate()
-                    process.wait(timeout=10)
+                stop_viewer_process(process)
                 if (
                     getattr(self.parent_controller, "_slab_viewer_process", None)
                     is process
@@ -804,6 +874,7 @@ class ContinuousSlabController:
             "acquisition_id": values["acquisition_id"],
             "exposure_time_ms": exposure,
             "optical_geometry": _snapshot(self._optical_document),
+            "optical_geometry_source": self._optical_source,
             "optical_microscope": self._optical_microscope,
             "save_neuroglancer": values["save_neuroglancer"] == "yes",
         }
@@ -981,6 +1052,10 @@ class ContinuousSlabController:
                 return
             calibration: dict[str, Any] = _snapshot(payload["calibration"])
             self._calibration = calibration
+            if self._optical_source == "calibration":
+                self._optical_document = default_optical_geometry(
+                    SlabCalibration.from_dict(calibration)
+                )
             try:
                 self._validate_optical_binding()
                 self._optical_load_error = None
@@ -1009,7 +1084,12 @@ class ContinuousSlabController:
                 pass
             self.view.status.set(
                 self._optical_load_error
-                or "Specimen calibration loaded; optical geometry retained. Review roles and preview the slab."
+                or (
+                    "Specimen calibration loaded; optical geometry refreshed from its views. "
+                    if self._optical_source == "calibration"
+                    else "Specimen calibration loaded; optical geometry retained. "
+                )
+                + "Review roles and preview the slab."
             )
         elif status == "preview":
             if self._busy:
@@ -1256,6 +1336,9 @@ class ContinuousSlabController:
         if self._busy:
             self.view.popup.withdraw()
             return
+        if self._viewer_after_id is not None:
+            self.view.popup.after_cancel(self._viewer_after_id)
+            self._viewer_after_id = None
         self._closed = True
         for variable, trace in self._traces:
             variable.trace_remove("write", trace)

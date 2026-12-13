@@ -118,10 +118,18 @@ jobs:
           verbose: true
 
   neuroglancer:
-    name: Neuroglancer client and GUI (Python 3.11)
+    name: Neuroglancer client and GUI (Python ${{ matrix.python-version }})
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.9"
+            constraints: constraints/windows-py39.txt
+          - python-version: "3.11"
+            constraints: constraints/windows-py311.txt
     env:
       MPLBACKEND: Agg
       PYTHONPATH: src
@@ -131,18 +139,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb xauth libegl1 libopengl0
-      - name: Set up Python 3.11
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: |
-            constraints/windows-py311.txt
+            ${{ matrix.constraints }}
             pyproject.toml
       - name: Install dependencies including the real viewer
         run: |
           python -m pip install --upgrade pip
-          pip install -c constraints/windows-py311.txt -e ".[dev,neuroglancer]"
+          pip install -c ${{ matrix.constraints }} -e ".[dev,neuroglancer]"
           python -c "import neuroglancer; from importlib.metadata import version; print('Neuroglancer', version('neuroglancer'))"
       - name: Test local client, GUI launch, and shutdown
         timeout-minutes: 10
@@ -163,7 +171,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: neuroglancer-test-results
+          name: neuroglancer-test-results-py${{ matrix.python-version }}
           path: neuroglancer-test-results.xml
           if-no-files-found: ignore
 

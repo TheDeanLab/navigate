@@ -586,6 +586,81 @@ def test_optical_import_preserves_geometry_without_configured_preset():
     parent.execute.assert_not_called()
 
 
+@pytest.mark.parametrize("change", ["vectors", "shape", "view_id"])
+@pytest.mark.parametrize("reopen", [False, True])
+def test_unedited_imported_optics_follow_new_calibration(change, reopen):
+    from navigate.tools.slab_calibration import SlabCalibration
+    from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
+
+    controller, parent, view, _ = make_controller(
+        {"calibration": make_calibration().to_dict()}
+    )
+    if reopen:
+        settings = controller._collect_settings()
+        controller, parent, view, _ = make_controller(settings)
+    specimen = make_calibration().to_dict()
+    specimen["calibration_id"] = "corrected-specimen"
+    camera = specimen["views"][0]
+    if change == "vectors":
+        camera["row_vector_um"] = [-value for value in camera["row_vector_um"]]
+        camera["center_um"] = [5.0, 0.0, 0.0]
+    elif change == "shape":
+        camera["shape"] = [10, 20]
+    else:
+        camera["view_id"] = "replacement-camera"
+    view.variables["calibration_path"].set("/corrected-specimen.json")
+    assert controller.import_calibration()
+    controller.handle_status(
+        {
+            "request_id": controller._request_id,
+            "status": "calibration",
+            "calibration": specimen,
+        }
+    )
+    settings = controller._collect_settings()
+    assert settings["optical_geometry_source"] == "calibration"
+    document = OpticalGeometryDocument.from_dict(settings["optical_geometry"])
+    assert document.compile(SlabCalibration.from_dict(specimen)).to_dict() == specimen
+    assert controller._optical_load_error is None
+    assert "refreshed from its views" in view.status.get()
+
+
+def test_legacy_unedited_optical_snapshot_remains_calibration_derived():
+    from navigate.tools.slab_optical_geometry import default_optical_geometry
+
+    calibration = make_calibration()
+    controller, _, _, _ = make_controller(
+        {
+            "calibration": calibration.to_dict(),
+            "optical_geometry": default_optical_geometry(calibration),
+        }
+    )
+    assert controller._collect_settings()["optical_geometry_source"] == "calibration"
+
+
+def test_explicit_optical_edit_survives_calibration_reload_and_popup_reopen():
+    controller, _, view, _ = make_controller(
+        {"calibration": make_calibration().to_dict()}
+    )
+    view.optical_variables["center_um"].set("5, 0, 0")
+    assert controller.apply_optical_view()
+    settings = controller._collect_settings()
+    assert settings["optical_geometry_source"] == "explicit"
+    optics = settings["optical_geometry"]
+    controller, _, view, _ = make_controller(settings)
+    view.variables["calibration_path"].set("/new-specimen.json")
+    assert controller.import_calibration()
+    controller.handle_status(
+        {
+            "request_id": controller._request_id,
+            "status": "calibration",
+            "calibration": make_calibration().to_dict(),
+        }
+    )
+    assert controller._collect_settings()["optical_geometry"] == optics
+    assert "optical geometry retained" in view.status.get()
+
+
 def nominal_optics(calibration=None):
     from navigate.tools.slab_optical_geometry import default_optical_geometry
 
@@ -839,6 +914,43 @@ def test_optical_save_load_uses_worker_and_restores_document(tmp_path, monkeypat
     assert controller._collect_settings()["optical_geometry"] == original
 
 
+def test_optical_load_decodes_utf8_independently_of_windows_locale(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+    import navigate.controller.sub_controllers.continuous_slab as module
+
+    controller, parent, _, queued = make_controller(
+        {"calibration": make_calibration().to_dict()}
+    )
+    document = nominal_optics()
+    document["views"][0]["camera_identity"] = "Camera µ ±"
+    document["views"][0]["qualification"].update(
+        method="Beads ±0.1 µm", evidence="測定"
+    )
+    path = tmp_path / "unicode-optics.json"
+    path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+    original_read_text = Path.read_text
+
+    def windows_read_text(self, encoding=None, errors=None):
+        return original_read_text(self, encoding=encoding or "cp1252", errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", windows_read_text)
+    monkeypatch.setattr(
+        module.filedialog, "askopenfilename", lambda **kwargs: str(path)
+    )
+    controller.load_optical_geometry()
+    worker = parent.threads_pool.createThread.call_args.args[1]
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    for callback, args in queued:
+        callback(*args)
+    settings = controller._collect_settings()
+    assert settings["optical_geometry"] == document
+    assert settings["optical_geometry_source"] == "explicit"
+
+
 def test_neuroglancer_launcher_does_not_read_tk_on_worker(tmp_path, monkeypatch):
     import subprocess
     import navigate.controller.sub_controllers.continuous_slab as module
@@ -851,7 +963,11 @@ def test_neuroglancer_launcher_does_not_read_tk_on_worker(tmp_path, monkeypatch)
     (package / "sources.json").write_text("{}")
     process = MagicMock()
     process.poll.return_value = None
-    process.wait.side_effect = subprocess.TimeoutExpired("viewer", 1)
+    process.wait.return_value = 0
+    monkeypatch.setattr(module.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(
+        module, "wait_for_viewer_ready", lambda *args: "http://127.0.0.1:1234/v/test/"
+    )
     launch = MagicMock(return_value=process)
     monkeypatch.setattr(module.subprocess, "Popen", launch)
     controller.open_neuroglancer()
@@ -860,27 +976,48 @@ def test_neuroglancer_launcher_does_not_read_tk_on_worker(tmp_path, monkeypatch)
     thread = threading.Thread(target=worker)
     thread.start()
     thread.join()
-    assert launch.call_args.args[0][-1] == str(tmp_path)
+    assert launch.call_args.args[0][-2:] == [str(tmp_path), "--exit-on-stdin-eof"]
+    assert launch.call_args.kwargs["stdin"] is subprocess.PIPE
     for callback, args in queued:
         callback(*args)
-    assert "launcher started" in view.status.get()
+    assert "Neuroglancer ready" in view.status.get()
     parent.execute.assert_not_called()
 
 
-def test_neuroglancer_stop_only_terminates_owned_process_off_tk():
+def test_neuroglancer_stop_closes_only_owned_process_stdin_off_tk():
     controller, parent, view, queued = make_controller()
     process = MagicMock()
     process.poll.return_value = None
     parent._slab_viewer_process = process
+    process.wait.return_value = 0
     controller.stop_neuroglancer()
     process.terminate.assert_not_called()
     worker = parent.threads_pool.createThread.call_args.args[1]
     thread = threading.Thread(target=worker)
     thread.start()
     thread.join()
-    process.terminate.assert_called_once()
+    process.stdin.close.assert_called_once()
+    process.terminate.assert_not_called()
     process.wait.assert_called_once_with(timeout=10)
     assert parent._slab_viewer_process is None
     for callback, args in queued:
         callback(*args)
     assert "dataset released" in view.status.get()
+
+
+def test_viewer_exit_monitor_survives_edits_and_refreshes_controls():
+    controller, parent, view, _ = make_controller()
+    process = MagicMock()
+    process.poll.return_value = None
+    parent._slab_viewer_process = process
+    view.popup.after.return_value = "viewer-timer"
+    controller._check_viewer_process()
+    assert controller._viewer_after_id == "viewer-timer"
+    view.variables["spacing_um"].set("2")
+    assert controller._viewer_after_id == "viewer-timer"
+    process.poll.return_value = 1
+    process.returncode = 1
+    controller._check_viewer_process()
+    assert parent._slab_viewer_process is None
+    assert view.buttons["stop_neuroglancer"].options["state"] == "disabled"
+    assert "release is not confirmed" in view.status.get()

@@ -18,6 +18,7 @@ from datetime import date
 import hashlib
 import json
 import math
+import re
 from numbers import Integral, Real
 from typing import Any
 
@@ -169,6 +170,8 @@ def _validate_view(
         if not isinstance(qualification[key], str):
             raise ValueError(f"Qualification {key} must be text")
     if qualification["date"]:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", qualification["date"]):
+            raise ValueError("Optical qualification date must be YYYY-MM-DD")
         try:
             date.fromisoformat(qualification["date"])
         except ValueError as error:

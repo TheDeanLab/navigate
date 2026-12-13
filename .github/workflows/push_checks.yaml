@@ -117,6 +117,56 @@ jobs:
           name: codecov-${{ matrix.operating-system }}-${{ matrix.python-tag }}
           verbose: true
 
+  neuroglancer:
+    name: Neuroglancer client and GUI (Python 3.11)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MPLBACKEND: Agg
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libegl1 libopengl0
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            constraints/windows-py311.txt
+            pyproject.toml
+      - name: Install dependencies including the real viewer
+        run: |
+          python -m pip install --upgrade pip
+          pip install -c constraints/windows-py311.txt -e ".[dev,neuroglancer]"
+          python -c "import neuroglancer; from importlib.metadata import version; print('Neuroglancer', version('neuroglancer'))"
+      - name: Test local client, GUI launch, and shutdown
+        timeout-minutes: 10
+        run: |
+          xvfb-run -a python -m pytest -p no:xvfb -p no:cov -o addopts= --durations=10 \
+            --junitxml=neuroglancer-test-results.xml \
+            test/model/test_slab_neuroglancer.py::test_installed_local_client_serves_its_own_assets_and_pixels \
+            test/model/test_slab_neuroglancer.py::test_installed_local_cli_sigterm_releases_both_servers \
+            test/view/popups/test_slab_optical_export_workflow.py::test_gui_local_launcher_serves_client_and_pixels_and_stop_releases_source
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          report = ET.parse("neuroglancer-test-results.xml")
+          skipped = report.findall(".//testcase/skipped")
+          if skipped:
+              raise SystemExit("Real Neuroglancer integration tests must run, not skip")
+          PY
+      - name: Upload Neuroglancer test results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: neuroglancer-test-results
+          path: neuroglancer-test-results.xml
+          if-no-files-found: ignore
+
   experimental-python:
     name: Experimental Python 3.12 (${{ matrix.operating-system }})
     if: github.event_name != 'schedule'

@@ -7,6 +7,8 @@ The small parent harness supplies the application's worker/dispatcher boundary.
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
+import gc
 import json
 from pathlib import Path
 from queue import Empty, Queue
@@ -15,7 +17,7 @@ import subprocess
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.parse import urljoin, urlsplit
 from urllib.request import urlopen
 
@@ -123,7 +125,7 @@ class SlabGuiHarness:
     def close(self) -> None:
         if self.service.busy:
             self.service.cancel()
-        assert self.service.join(10)
+        service_stopped = self.service.join(10)
         process = getattr(self, "_slab_viewer_process", None)
         if process is not None and process.poll() is None:
             process.terminate()
@@ -131,15 +133,130 @@ class SlabGuiHarness:
         for thread in self.threads:
             thread.join(timeout=10)
             assert not thread.is_alive()
+        assert service_stopped, "Synthetic slab acquisition worker did not stop"
         if not self.controller._closed:
             self.controller.close_popup()
+        # Release Tk-owning callback cycles before restoring automatic GC.
+        self.service._emit = None
+        while not self.pending.empty():
+            self.pending.get_nowait()
+        self.controller._traces.clear()
+        self.controller.view = None
+        self.controller.parent_controller = None
+        self.view = None
+
+    def workers_stopped(self) -> bool:
+        """Check every worker before restoring process-wide automatic GC."""
+        return self.service.join(0) and all(
+            not thread.is_alive() for thread in self.threads
+        )
+
+
+@contextmanager
+def main_thread_collection(
+    workers_stopped: Callable[[], bool] | None = None,
+) -> Iterator[None]:
+    """Keep cyclic Tk finalizers on their owner in this in-process harness.
+
+    Navigate normally runs the model in a separate process. This integration
+    harness deliberately runs its acquisition worker beside Tk, so automatic
+    cyclic collection on that worker could finalize a destroyed Tk interpreter
+    left by an earlier test. Collect before workers start and after they join;
+    ordinary reference-counted cleanup remains enabled throughout.
+    """
+    assert threading.current_thread() is threading.main_thread()
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        gc.collect()
+        yield
+    finally:
+        gc.collect()
+        # A failed join must remain a test failure without a later worker GC
+        # abort obscuring the diagnostic. Leave automatic GC off on that path.
+        if enabled and (workers_stopped is None or workers_stopped()):
+            gc.enable()
 
 
 @pytest.fixture
 def workflow(tk_root, tmp_path):
-    harness = SlabGuiHarness(tk_root, tmp_path)
-    yield harness
-    harness.close()
+    harness = None
+    with main_thread_collection(
+        workers_stopped=lambda: harness is None or harness.workers_stopped()
+    ):
+        harness = SlabGuiHarness(tk_root, tmp_path)
+        try:
+            yield harness
+        finally:
+            harness.close()
+
+
+@pytest.mark.parametrize("originally_enabled", [True, False])
+def test_workflow_collects_stale_cycles_on_owner_and_restores_gc(
+    originally_enabled: bool,
+) -> None:
+    """Worker allocations must not finalize stale Tk-like object cycles."""
+    previous = gc.isenabled()
+    finalized = []
+    owner = threading.get_ident()
+
+    class OwnedCycle:
+        def __init__(self) -> None:
+            self.cycle = self
+
+        def __del__(self) -> None:
+            finalized.append(threading.get_ident())
+
+    try:
+        gc.disable()
+        OwnedCycle()  # Represents a destroyed popup retained by a Python cycle.
+        if originally_enabled:
+            gc.enable()
+        with pytest.raises(RuntimeError, match="test cleanup"):
+            with main_thread_collection():
+                assert finalized == [owner]
+                assert not gc.isenabled()
+                worker = threading.Thread(
+                    target=lambda: [OwnedCycle() for _ in range(2000)]
+                )
+                worker.start()
+                worker.join(timeout=5)
+                assert not worker.is_alive()
+                assert finalized == [owner]
+                raise RuntimeError("test cleanup")
+        assert len(finalized) == 2001
+        assert set(finalized) == {owner}
+        assert gc.isenabled() == originally_enabled
+    finally:
+        if previous:
+            gc.enable()
+        else:
+            gc.disable()
+
+
+def test_failed_worker_join_does_not_restore_unsafe_automatic_gc() -> None:
+    """A worker leak remains an explicit failure, never a secondary Tcl abort."""
+    previous = gc.isenabled()
+    release = threading.Event()
+    worker = threading.Thread(target=release.wait, daemon=True)
+    try:
+        gc.enable()
+        with pytest.raises(AssertionError, match="worker did not stop"):
+            with main_thread_collection(workers_stopped=lambda: not worker.is_alive()):
+                worker.start()
+                worker.join(timeout=0.01)
+                assert not worker.is_alive(), "worker did not stop"
+        assert worker.is_alive()
+        assert not gc.isenabled()
+    finally:
+        release.set()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        gc.collect()
+        if previous:
+            gc.enable()
+        else:
+            gc.disable()
 
 
 def acquire_changed_specimen(

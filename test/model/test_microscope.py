@@ -30,6 +30,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 #
 
+import logging
 import pytest
 import random
 from unittest.mock import MagicMock
@@ -116,10 +117,17 @@ def test_device_loader_skips_slab_profile_but_warns_for_unknown_devices(
     dummy_model: DummyModel,
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Keep acquisition profiles while preserving unknown-device diagnostics."""
     from navigate.model.microscope import Microscope
     from test.model.slab_instrument_helpers import instrument
+
+    # Application setup and camera tests configure a non-propagating model
+    # logger. Capture real records directly, independent of that shared state.
+    logger = logging.Logger("microscope-device-loader-test", level=logging.DEBUG)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr("navigate.model.microscope.logger", logger)
 
     name = dummy_model.active_microscope_name
     config = dummy_model.configuration["configuration"]["microscopes"][name]
@@ -140,6 +148,7 @@ def test_device_loader_skips_slab_profile_but_warns_for_unknown_devices(
         assert microscope.camera is not None
         assert microscope.stages_list
     finally:
+        logger.removeHandler(caplog.handler)
         del config["continuous_slab"]
         del config["unknown_device"]
 

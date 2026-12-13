@@ -181,6 +181,24 @@ def test_start_freezes_settings_without_calling_model_on_tk(popup):
     assert args[2]["start"] == 12
 
 
+@pytest.mark.parametrize("reverse, average, expected", [(False, 1, 6), (True, 3, 36)])
+def test_progress_total_uses_scan_endpoint_passes_and_averaging(
+    popup, reverse, average, expected
+):
+    controller, parent, view, _, _ = popup
+    state = parent.configuration["experiment"]["MicroscopeState"]
+    state.update(number_z_steps=100, timepoints=10, is_multiposition=True)
+    state["channels"]["channel_2"] = {"is_selected": True}
+    view.variables["step"].set(2)
+    view.variables["distance"].set(9)  # The final step is shorter.
+    view.variables["reverse"].set(reverse)
+    view.variables["average"].set(average)
+    controller.start()
+    assert controller.expected_frames == expected
+    view.variables["average"].set(10)
+    assert controller.expected_frames == expected
+
+
 def test_preview_uses_only_calibration_channel_without_relabeling_experiment(popup):
     controller, parent, view, _, _ = popup
     state = parent.configuration["experiment"]["MicroscopeState"]

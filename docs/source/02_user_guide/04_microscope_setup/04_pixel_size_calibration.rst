@@ -46,7 +46,9 @@ Measure
    each pass from that distance beyond its first position. All scan and
    approach targets are checked against enabled stage limits before acquisition.
 7. Press :guilabel:`Run calibration`. The popup reports progress while the main
-   image display shows acquired frames. :guilabel:`Cancel scan` stops acquisition
+   image display shows acquired frames. The acquisition progress bars count all
+   planned frames, including averaging and the reverse pass.
+   :guilabel:`Cancel scan` stops acquisition
    without accepting a result or returning the scanned axis. Normal acquisition
    cleanup can still restore the channel's focus offset.
 
@@ -81,7 +83,9 @@ Press :guilabel:`Accept and save` to replace the current microscope/zoom's
 ``zoom.pixel_size`` entry in the configuration file shown in the header.
 The file also records the scan settings, camera and channel settings, initial
 stage coordinates, binning, timestamp, fit diagnostics and individual measurements
-under ``zoom.pixel_size_calibration``. After the write
+under ``zoom.pixel_size_calibration``. Missing pixel-size entries that were
+defaulted at startup can be calibrated and saved. Existing comments and
+unrelated configuration text are preserved. After the write
 succeeds, the new value is immediately used by the running software and its
 field-of-view calculations. Other zoom entries are preserved. This calibration
 applies to all channels at that microscope/zoom; it is not channel-specific.

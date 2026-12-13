@@ -307,7 +307,10 @@ class PixelSizeCalibration:
             self.model.stop_acquisition = True
         self.frame_ready.clear()
         self.ready.set()
-        if self.complete and self.result is not None:
+        self.error = self.error or getattr(
+            self.model, "_pixel_size_calibration_error", ""
+        )
+        if self.complete and self.result is not None and not self.error:
             try:
                 position = self.model.get_stage_position()
             except Exception as error:
@@ -363,27 +366,95 @@ def start_pixel_size_calibration(model: Any, settings: dict) -> None:
     validate_pixel_size_calibration(model, settings)
     model.imaging_mode = "single"
     model._pixel_size_calibrating = True
+    model._pixel_size_calibration_error = ""
     model.is_acquiring = True
     model.is_save = False
     model.image_writer = None
-    if not model.prepare_acquisition():
-        raise RuntimeError("Could not prepare the camera for calibration.")
-    model.active_microscope.set_stage_position_cache_policy("single")
-    model._pixel_size_calibration_frame_ready = threading.Event()
-    model.signal_container, model.data_container = load_features(
-        model,
-        [
-            {
-                "name": PixelSizeCalibration,
-                "args": (settings, model._pixel_size_calibration_frame_ready),
-            }
-        ],
-    )
-    model.signal_thread = threading.Thread(
-        target=model.run_acquisition, name="Pixel calibration signal"
-    )
-    model.data_thread = threading.Thread(
-        target=model.run_data_process, name="Pixel calibration data"
-    )
-    model.signal_thread.start()
-    model.data_thread.start()
+    workers_ready = threading.Event()
+    startup_failed = threading.Event()
+    started_threads: list[threading.Thread] = []
+
+    def run_signal() -> None:
+        """Report failures outside the feature container and release the data loop."""
+        workers_ready.wait()
+        if startup_failed.is_set():
+            return
+        try:
+            model.run_acquisition()
+        except Exception as error:
+            model._pixel_size_calibration_error = str(error)
+            model.signal_acquisition_complete = False
+            model.logger.exception("Optical calibration signal acquisition failed")
+            model.event_queue.put(("warning", f"Optical calibration failed: {error}"))
+        finally:
+            # Camera polling is gated during stage motion. A failed signal
+            # worker must stop that wait instead of relying on camera timeout.
+            model.stop_acquisition = True
+
+    def run_data() -> None:
+        """Unwind camera errors that occur before the standard data-loop cleanup."""
+        workers_ready.wait()
+        if startup_failed.is_set():
+            return
+        try:
+            model.run_data_process()
+        except Exception as error:
+            model.stop_acquisition = True
+            model.signal_acquisition_complete = False
+            model.logger.exception("Optical calibration data acquisition failed")
+            if model._pixel_size_calibrating:
+                model._pixel_size_calibration_error = str(error)
+                model.event_queue.put(
+                    ("warning", f"Optical calibration failed: {error}")
+                )
+                if model.pause_data_ready_lock.locked():
+                    model.pause_data_ready_lock.release()
+                try:
+                    model.end_acquisition()
+                except Exception:
+                    model.logger.exception(
+                        "Unable to clean up calibration data failure"
+                    )
+                finally:
+                    model.show_img_pipe.send("stop")
+            # If end_acquisition raised, it already released calibration state
+            # and run_data_process's finally already sent the stop notification.
+
+    try:
+        if not model.prepare_acquisition():
+            raise RuntimeError("Could not prepare the camera for calibration.")
+        model.active_microscope.set_stage_position_cache_policy("single")
+        model._pixel_size_calibration_frame_ready = threading.Event()
+        model.signal_container, model.data_container = load_features(
+            model,
+            [
+                {
+                    "name": PixelSizeCalibration,
+                    "args": (settings, model._pixel_size_calibration_frame_ready),
+                }
+            ],
+        )
+        model.signal_thread = threading.Thread(
+            target=run_signal, name="Pixel calibration signal"
+        )
+        model.data_thread = threading.Thread(
+            target=run_data, name="Pixel calibration data"
+        )
+        model.signal_thread.start()
+        started_threads.append(model.signal_thread)
+        model.data_thread.start()
+        started_threads.append(model.data_thread)
+        workers_ready.set()
+    except Exception:
+        model.stop_acquisition = True
+        startup_failed.set()
+        workers_ready.set()
+        # Workers cannot touch hardware until both starts succeed. Join any
+        # started worker before teardown releases the calibration command guard.
+        for thread in started_threads:
+            thread.join()
+        try:
+            model.end_acquisition()
+        except Exception:
+            model.logger.exception("Unable to clean up calibration startup failure")
+        raise

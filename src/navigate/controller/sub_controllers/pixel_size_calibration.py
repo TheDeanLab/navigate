@@ -42,6 +42,7 @@ class PixelSizeCalibrationController:
         self.request_id = None
         self.measurement = None
         self.display_state = None
+        self.expected_frames = 0
         self.target = None
         self.parent.register_event_listener("pixel_size_calibration", self.handle_event)
         self.view.popup.protocol("WM_DELETE_WINDOW", self.close)
@@ -259,6 +260,11 @@ class PixelSizeCalibrationController:
             self.view.status.set(str(error))
             return
         self.request_id = settings["request_id"]
+        self.expected_frames = (
+            len(positions)
+            * (2 if settings["reverse"] else 1)
+            * int(settings["average"])
+        )
         self.display_state = copy_proxy_object(
             self.parent.configuration["experiment"]["MicroscopeState"]
         )

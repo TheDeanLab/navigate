@@ -199,6 +199,33 @@ class TestAcquireBarController:
         assert after_stop == 0, "Progress Bar did not stop"
         assert after_ovr == 0, "Progress Bar did not stop"
 
+    def test_calibration_progress_uses_frozen_scan_frames(self, monkeypatch):
+        controller = self.acquire_bar_controller
+        monkeypatch.setattr(
+            controller.parent_controller,
+            "pixel_size_calibration_controller",
+            SimpleNamespace(expected_frames=66),
+            raising=False,
+        )
+        for received, percent in (
+            (0, 0),
+            (1, 100 / 66),
+            (33, 50),
+            (66, 100),
+            (67, 100),
+        ):
+            controller.progress_bar(
+                images_received=received,
+                microscope_state={},  # Experiment totals do not apply to calibration.
+                mode="pixel_size_calibration",
+            )
+            for bar in (controller.view.CurAcq, controller.view.OvrAcq):
+                assert str(bar["mode"]) == "determinate"
+                assert float(bar["value"]) == pytest.approx(percent)
+            assert controller.view.total_acquisition_label["text"] == "--:--:--"
+        controller.progress_bar(0, {}, "pixel_size_calibration", stop=True)
+        assert controller.view.total_acquisition_label["text"] == "00:00:00"
+
     def test_progress_bar_uses_multiposition_configuration(self, monkeypatch):
         configuration = self.acquire_bar_controller.parent_controller.configuration
         shared_microscope_state = configuration["experiment"]["MicroscopeState"]

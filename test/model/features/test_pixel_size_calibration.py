@@ -366,3 +366,278 @@ def test_resolution_change_excludes_calibration_before_hardware(scan):
     with pytest.raises(RuntimeError, match="zoom change"):
         start_pixel_size_calibration(model, settings)
     model.prepare_acquisition.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["camera", "plugin", "feature"])
+def test_cleanup_failure_releases_calibration_command_guard(scan, failure):
+    model, _, _ = scan
+    model._pixel_size_calibrating = True
+    model._pixel_size_calibration_frame_ready = threading.Event()
+    model.is_acquiring = True
+    model.active_microscope.end_acquisition = Mock()
+    model.active_microscope.update_stage_limits = Mock()
+    model.microscopes = {"scope": model.active_microscope}
+    model.virtual_microscopes = {}
+    plugin = SimpleNamespace(end_acquisition_model=Mock())
+    model.imaging_mode = "single"
+    model.plugin_acquisition_modes = {"single": plugin}
+    signal = SimpleNamespace(cleanup=Mock())
+    model.signal_container = signal
+    model.data_container = SimpleNamespace(cleanup=Mock())
+    model.image_writer = None
+    failing_cleanup = {
+        "camera": model.active_microscope.end_acquisition,
+        "plugin": plugin.end_acquisition_model,
+        "feature": signal.cleanup,
+    }[failure]
+    failing_cleanup.side_effect = RuntimeError("cleanup failure")
+
+    with pytest.raises(RuntimeError, match="cleanup failure"):
+        Model.end_acquisition(model)
+
+    assert not model._pixel_size_calibrating
+    assert model._pixel_size_calibration_frame_ready is None
+    assert not model.is_acquiring
+    signal.cleanup.assert_called_once()
+    name, warning = model.event_queue.get_nowait()
+    assert name == "warning" and "cleanup failure" in warning
+    Model.run_command(model, "stage_limits", True)
+    model.active_microscope.update_stage_limits.assert_called_once_with(True)
+
+
+def prepare_worker_model(model: SimpleNamespace) -> None:
+    """Connect real acquisition cleanup/data-loop methods to the fake devices."""
+    scope = model.active_microscope
+    scope.end_acquisition = Mock()
+    scope.set_stage_position_cache_policy = Mock()
+    scope.camera.get_new_frame = Mock(return_value=[])
+    model.virtual_microscopes = {}
+    model.plugin_acquisition_modes = {}
+    model.prepare_acquisition = Mock(return_value=True)
+    model.end_acquisition = lambda: Model.end_acquisition(model)
+    model.run_data_process = lambda: Model.run_data_process(model)
+    model.camera_wait_iterations = 1
+    model.ask_to_pause_data_thread = False
+    model._should_drain_signal_completed_frames = lambda: False
+    model.pause_data_ready_lock = threading.Lock()
+    model.show_img_pipe = Mock()
+    model.logger = Mock()
+
+
+def test_signal_worker_crash_stops_waiting_data_thread_and_reports_error(scan):
+    model, settings, _ = scan
+    prepare_worker_model(model)
+    signal_entered = threading.Event()
+    release_failure = threading.Event()
+
+    def acquire():
+        model.signal_container.run()
+        signal_entered.set()
+        assert release_failure.wait(2)
+        # A stage metadata or buffer error occurs outside the feature container,
+        # before the trigger has opened the data loop's camera-polling gate.
+        raise RuntimeError("stage metadata failed")
+
+    model.run_acquisition = acquire
+    start_pixel_size_calibration(model, settings)
+    try:
+        assert signal_entered.wait(2)
+        assert model.data_thread.is_alive()
+        model.active_microscope.camera.get_new_frame.assert_not_called()
+        release_failure.set()
+        model.signal_thread.join(2)
+        model.data_thread.join(2)
+
+        assert not model.signal_thread.is_alive()
+        assert not model.data_thread.is_alive()
+        assert not model._pixel_size_calibrating
+        assert not model.is_acquiring
+        assert model._pixel_size_calibration_frame_ready is None
+        model.active_microscope.end_acquisition.assert_called_once()
+        model.show_img_pipe.send.assert_called_once_with("stop")
+        events = []
+        while not model.event_queue.empty():
+            events.append(model.event_queue.get())
+        assert any(
+            name == "warning" and "stage metadata failed" in payload
+            for name, payload in events
+        )
+        outcomes = [
+            payload for name, payload in events if name == "pixel_size_calibration"
+        ]
+        assert len(outcomes) == 1
+        assert outcomes[0]["status"] == "failed"
+        assert outcomes[0]["error"] == "stage metadata failed"
+        assert "result" not in outcomes[0]
+    finally:
+        release_failure.set()
+        model.stop_acquisition = True
+        model.signal_thread.join(2)
+        model.data_thread.join(2)
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_camera_preparation_failure_releases_calibration_state(scan, cleanup_fails):
+    model, settings, _ = scan
+    prepare_worker_model(model)
+    model.prepare_acquisition.side_effect = RuntimeError("camera prepare failed")
+    if cleanup_fails:
+        model.active_microscope.end_acquisition.side_effect = RuntimeError(
+            "camera cleanup failed"
+        )
+    with pytest.raises(RuntimeError, match="camera prepare failed"):
+        start_pixel_size_calibration(model, settings)
+
+    assert not model._pixel_size_calibrating
+    assert not model.is_acquiring
+    assert model._pixel_size_calibration_frame_ready is None
+    model.active_microscope.end_acquisition.assert_called_once()
+    model.move_stage.assert_not_called()
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_camera_worker_crash_releases_signal_wait_and_sends_stop_once(
+    scan, cleanup_fails
+):
+    model, settings, _ = scan
+    prepare_worker_model(model)
+    model.active_microscope.camera.get_new_frame.side_effect = RuntimeError(
+        "camera disconnected"
+    )
+    if cleanup_fails:
+        model.active_microscope.end_acquisition.side_effect = RuntimeError(
+            "camera cleanup failed"
+        )
+
+    def acquire():
+        model.signal_container.run()
+        model._pixel_size_calibration_frame_ready.set()
+        model.signal_container.run(wait_response=True)
+
+    model.run_acquisition = acquire
+    start_pixel_size_calibration(model, settings)
+    try:
+        model.signal_thread.join(2)
+        model.data_thread.join(2)
+
+        assert not model.signal_thread.is_alive()
+        assert not model.data_thread.is_alive()
+        assert not model._pixel_size_calibrating
+        assert not model.is_acquiring
+        assert model._pixel_size_calibration_frame_ready is None
+        model.show_img_pipe.send.assert_called_once_with("stop")
+        model.active_microscope.end_acquisition.assert_called_once()
+        events = []
+        while not model.event_queue.empty():
+            events.append(model.event_queue.get())
+        assert any(
+            name == "warning" and "camera disconnected" in payload
+            for name, payload in events
+        )
+        if cleanup_fails:
+            assert any(
+                name == "warning" and "camera cleanup failed" in payload
+                for name, payload in events
+            )
+        outcomes = [
+            payload for name, payload in events if name == "pixel_size_calibration"
+        ]
+        assert len(outcomes) == 1
+        assert outcomes[0]["status"] == "failed"
+        assert "result" not in outcomes[0]
+    finally:
+        model.stop_acquisition = True
+        model.signal_thread.join(2)
+        model.data_thread.join(2)
+
+
+def test_hardware_cleanup_failure_does_not_offer_completed_fit(scan):
+    model, settings, _ = scan
+    prepare_worker_model(model)
+    model._pixel_size_calibrating = True
+    model.imaging_mode = "single"
+    model.image_writer = None
+    model.active_microscope.end_acquisition.side_effect = RuntimeError(
+        "camera cleanup failed"
+    )
+    feature = PixelSizeCalibration(model, settings)
+    feature.complete = True
+    feature.result = {"acceptable": True, "pixel_size_um": 0.4}
+    model.signal_container = SimpleNamespace(cleanup=feature.cleanup)
+
+    with pytest.raises(RuntimeError, match="camera cleanup failed"):
+        Model.end_acquisition(model)
+
+    name, payload = model.event_queue.get_nowait()
+    assert name == "pixel_size_calibration" and payload["status"] == "failed"
+    assert "camera cleanup failed" in payload["error"]
+    assert "result" not in payload
+    name, warning = model.event_queue.get_nowait()
+    assert name == "warning" and "camera cleanup failed" in warning
+    assert not model._pixel_size_calibrating
+
+
+def test_second_worker_start_failure_does_not_race_hardware_cleanup(scan, monkeypatch):
+    model, settings, _ = scan
+    prepare_worker_model(model)
+    model.run_acquisition = Mock()
+    real_start = threading.Thread.start
+
+    def fail_data_start(thread: threading.Thread) -> None:
+        if thread.name == "Pixel calibration data":
+            raise RuntimeError("worker start failed")
+        real_start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_data_start)
+    with pytest.raises(RuntimeError, match="worker start failed"):
+        start_pixel_size_calibration(model, settings)
+
+    assert not model.signal_thread.is_alive()
+    assert model.data_thread.ident is None
+    assert not model._pixel_size_calibrating
+    assert not model.is_acquiring
+    model.run_acquisition.assert_not_called()
+    model.move_stage.assert_not_called()
+    model.active_microscope.end_acquisition.assert_called_once()
+
+
+def test_camera_failure_retains_device_ownership_until_signal_io_finishes(scan):
+    model, settings, _ = scan
+    prepare_worker_model(model)
+    signal_in_io = threading.Event()
+    release_signal_io = threading.Event()
+    model.active_microscope.camera.get_new_frame.side_effect = RuntimeError(
+        "camera disconnected"
+    )
+
+    def acquire():
+        model.signal_container.run()
+        signal_in_io.set()
+        model._pixel_size_calibration_frame_ready.set()
+        assert release_signal_io.wait(2)
+
+    model.run_acquisition = acquire
+    start_pixel_size_calibration(model, settings)
+    try:
+        assert signal_in_io.wait(2)
+        name, warning = model.event_queue.get(timeout=2)
+        assert name == "warning" and "camera disconnected" in warning
+        assert model.signal_thread.is_alive()
+        assert model._pixel_size_calibrating and model.is_acquiring
+        model.active_microscope.end_acquisition.assert_not_called()
+        model.show_img_pipe.send.assert_not_called()
+
+        release_signal_io.set()
+        model.signal_thread.join(2)
+        model.data_thread.join(2)
+        assert not model.signal_thread.is_alive()
+        assert not model.data_thread.is_alive()
+        assert not model._pixel_size_calibrating
+        assert not model.is_acquiring
+        model.active_microscope.end_acquisition.assert_called_once()
+        model.show_img_pipe.send.assert_called_once_with("stop")
+    finally:
+        release_signal_io.set()
+        model.stop_acquisition = True
+        model.signal_thread.join(2)
+        model.data_thread.join(2)

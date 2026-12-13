@@ -1834,6 +1834,17 @@ class Model:
         Sets the current channel to 0, clears the signal and data containers,
         disconnects buffer in live mode and closes the shutters."""
         Model._require_slab_idle(self)
+        if getattr(self, "_pixel_size_calibrating", False):
+            self.stop_acquisition = True
+            signal_thread = getattr(self, "signal_thread", None)
+            if (
+                signal_thread is not None
+                and signal_thread is not threading.current_thread()
+                and signal_thread.is_alive()
+            ):
+                # A camera failure can arrive while a stage/DAQ call is still
+                # running. Keep ownership until that worker has stopped.
+                signal_thread.join()
         self.is_acquiring = False
         self._relative_stack_plan = None
         self._stack_progress_token = None
@@ -1848,30 +1859,50 @@ class Model:
                     ("warning", f"Unable to close acquisition output: {error}")
                 )
 
-        self.active_microscope.end_acquisition()
-        for microscope_name in self.virtual_microscopes:
-            self.virtual_microscopes[microscope_name].end_acquisition()
-            if hasattr(self.virtual_microscopes[microscope_name], "image_writer"):
-                close_writer(self.virtual_microscopes[microscope_name].image_writer)
+        try:
+            try:
+                self.active_microscope.end_acquisition()
+                for microscope_name in self.virtual_microscopes:
+                    self.virtual_microscopes[microscope_name].end_acquisition()
+                    if hasattr(
+                        self.virtual_microscopes[microscope_name], "image_writer"
+                    ):
+                        close_writer(
+                            self.virtual_microscopes[microscope_name].image_writer
+                        )
 
-        plugin_obj = self.plugin_acquisition_modes.get(self.imaging_mode, None)
-        if plugin_obj and hasattr(plugin_obj, "end_acquisition_model"):
-            getattr(plugin_obj, "end_acquisition_model")(self)
+                plugin_obj = self.plugin_acquisition_modes.get(self.imaging_mode, None)
+                if plugin_obj and hasattr(plugin_obj, "end_acquisition_model"):
+                    getattr(plugin_obj, "end_acquisition_model")(self)
+            except Exception as error:
+                if getattr(self, "_pixel_size_calibrating", False):
+                    self._pixel_size_calibration_error = (
+                        f"Unable to finish calibration cleanup: {error}"
+                    )
+                raise
+            finally:
+                # Feature cleanup reports the calibration outcome and releases
+                # its signal/data handshake even if hardware teardown fails.
+                if hasattr(self, "signal_container"):
+                    self.signal_container.cleanup()
+                    delattr(self, "signal_container")
+                if hasattr(self, "data_container"):
+                    self.data_container.cleanup()
+                    delattr(self, "data_container")
+                if self.image_writer is not None:
+                    close_writer(self.image_writer)
+        except Exception as error:
+            if getattr(self, "_pixel_size_calibrating", False):
+                self.event_queue.put(
+                    ("warning", f"Unable to finish calibration cleanup: {error}")
+                )
+            raise
+        finally:
+            self._pixel_size_calibrating = False
+            self._pixel_size_calibration_frame_ready = None
 
-        if hasattr(self, "signal_container"):
-            self.signal_container.cleanup()
-            delattr(self, "signal_container")
-        if hasattr(self, "data_container"):
-            self.data_container.cleanup()
-            delattr(self, "data_container")
-        if self.image_writer is not None:
-            close_writer(self.image_writer)
-
-        self._pixel_size_calibrating = False
-        self._pixel_size_calibration_frame_ready = None
-
-        #: obj: Add on feature.
-        self.addon_feature = None
+            #: obj: Add on feature.
+            self.addon_feature = None
 
     def run_data_process(
         self, num_of_frames: Optional[int] = 0, data_func: Optional[callable] = None

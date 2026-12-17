@@ -220,7 +220,9 @@ def test_disabled_height_style_is_dimmed_without_changing_other_entries(tk_root)
         view.popup.destroy()
 
 
-def test_native_controls_are_opt_in_and_do_not_overlap_help(popup):
+def test_native_controls_are_opt_in_and_do_not_overlap_help(
+    popup: ContinuousSlabPopup,
+) -> None:
     assert popup.inputs["scan_execution"].cget("values") == (
         "Independent rows",
         "Native raster",
@@ -236,7 +238,10 @@ def test_native_controls_are_opt_in_and_do_not_overlap_help(popup):
     assert help_labels[0].grid_info()["row"] == 7
     assert popup.inputs["settling_time_ms"].grid_info()["row"] == 5
     popup.notebook.select(scheduling)
-    popup.popup.update_idletasks()
+    # Windows needs window mapping/configure events, not just idle layout work,
+    # before the selected notebook tab has its actual on-screen dimensions.
+    popup.popup.update()
+    assert scheduling.winfo_ismapped()
     entry = popup.inputs["settling_time_ms"]
     assert entry.winfo_y() + entry.winfo_height() < help_labels[0].winfo_y()
     assert (

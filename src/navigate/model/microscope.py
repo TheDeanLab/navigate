@@ -30,7 +30,7 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 # Standard Library imports
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import logging
 import math
 import importlib  # noqa: F401
@@ -39,7 +39,7 @@ import reprlib
 import threading
 import time
 from math import isfinite
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 # Third-party imports
 import numpy as np
@@ -790,36 +790,56 @@ class Microscope:
 
         This function stops the acquisition, which includes stopping the data
         acquisition system, closing the camera image series, closing the shutter,
-        turning off the lasers, and moving the stage to the central focus
-        position if it was moved during the acquisition. It also stops the stage if
-        it is moving.
+        and turning off the lasers. It also stops stage motion without commanding
+        any stage position changes.
 
         For ASI daq systems, it also stops the ASI galvos (TG-1000 waveforms in SAM mode
         4 must be manually shut off).
-        """
-        self.daq.stop_acquisition()
-        for i, k in enumerate(self.galvo):
-            galvo_type = self.configuration["configuration"]["microscopes"][
-                self.microscope_name
-            ]["galvo"][i]["hardware"]["type"]
-            if galvo_type in ("asi.ASI", "ASI"):
-                self.galvo[k].turn_off()
 
-        self.stop_stage()
-        if self.acquisition_focus_restore_position is not None:
-            self.move_stage(
-                {"f_abs": self.acquisition_focus_restore_position},
-                wait_until_done=True,
-            )
-        if self.camera.is_acquiring:
-            self.camera.close_image_series()
-        self.shutter.close_shutter()
+        Each shutdown step is attempted even if another step fails. All failures
+        are logged, and the first exception is re-raised after cleanup.
+        """
+        errors: List[Exception] = []
+
+        @contextmanager
+        def cleanup_step(description: str) -> Iterator[None]:
+            """Record a shutdown failure while allowing remaining steps to run."""
+            try:
+                yield
+            except Exception as error:
+                errors.append(error)
+                logger.exception(
+                    "Acquisition cleanup failed for %s: %s",
+                    self.microscope_name,
+                    description,
+                )
+
+        with cleanup_step("stop DAQ"):
+            self.daq.stop_acquisition()
+        for i, k in enumerate(self.galvo):
+            with cleanup_step(f"stop galvo {k}"):
+                galvo_type = self.configuration["configuration"]["microscopes"][
+                    self.microscope_name
+                ]["galvo"][i]["hardware"]["type"]
+                if galvo_type in ("asi.ASI", "ASI"):
+                    self.galvo[k].turn_off()
+
+        with cleanup_step("stop stage"):
+            self.stop_stage()
+        with cleanup_step("close camera image series"):
+            if self.camera.is_acquiring:
+                self.camera.close_image_series()
+        with cleanup_step("close shutter"):
+            self.shutter.close_shutter()
         for k in self.laser:
-            self.laser[k].turn_off()
+            with cleanup_step(f"turn off laser {k}"):
+                self.laser[k].turn_off()
         self.current_channel = 0
         self.central_focus = None
         self.zero_defocus_focus = None
         self.acquisition_focus_restore_position = None
+        if errors:
+            raise errors[0]
         logger.info("Acquisition Ended")
 
     def turn_on_laser(self) -> None:

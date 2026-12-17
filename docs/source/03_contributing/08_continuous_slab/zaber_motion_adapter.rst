@@ -20,6 +20,17 @@ and must not exceed the saved maximum speed.
 
 Preparation validates the controller and peripheral serial numbers, homing state,
 warnings, travel limits, calibrated role mapping and unchanged configuration.
+When an :ref:`approved servo profile <zaber_servo_profiles>` is configured,
+preflight also compares the initial LIVE tuning, startup preset contents and
+selection, identities, firmware and acceleration against that profile. Merely
+remaining unchanged during a session does not establish correct initial tuning.
+The confirmed context includes the profile checksum, load description, verification
+time and observed values. These checks never apply tuning. Existing configurations
+without a profile retain their previous motion-only commissioning behavior.
+Profile verification also precedes preparation, arming and each new motion,
+including a successful return. If the profile file becomes unavailable, confirmed
+stop and cleanup can still release ownership after checking unchanged hardware
+settings; a file error alone must not trap the controller in recovery.
 Manual knobs and pre-existing firmware triggers must already be disabled.
 The caller must reserve the controller against external software. The shared
 connection rejects ordinary moves, stops and close operations from other
@@ -119,8 +130,8 @@ margin, frame budgets and physical excursion policies. For Zaber,
 such as ``'1'`` and ``'2'``. ``motion.acceleration_ms`` remains an ASI profile field;
 the Zaber adapter never applies it or derives an acceleration write from it.
 
-Encoder and PXI work still required
-------------------------------------------
+Encoder observations and remaining acquisition work
+---------------------------------------------------
 
 The motion adapter deliberately reports ``supports_encoder_frame_events=False``
 and ``supports_native_raster=False``. The physical acquisition backend rejects
@@ -128,15 +139,64 @@ it before preparing DAQ tasks or arming the camera. A supplied encoder scale or
 terminal name is a declaration, not verified output calibration. Internal
 nanometre position units are not the external quadrature-output scale.
 
-When the PXI connection and appropriate receiver wiring are available:
+The PXI connection and terminated Y wiring are now available. Bench count tests
+on December 10, 2026 used Y only, with three 120 ohm differential terminations,
+T8 minimum output spacing of 6,400 ns and 1 microsecond NI A/B filters. At
+interpolation 100, the nominal output is 0.2 micrometres per X4 count
+(5,000 counts/mm). The NI linear encoder distance per full A/B cycle is
+0.8 micrometres; it is not the distance per X4 count.
 
-1. Measure the encoder output electrical levels, polarity, scale and direction
-   with the scope and NI counters. Check both axes and both travel directions.
+Three forward/reverse pairs at each speed gave these results:
+
+.. list-table:: Y count observations on the floating table
+   :header-rows: 1
+
+   * - Speed
+     - Commanded travel
+     - NI and scope net counts
+   * - 14 micrometres/second
+     - 56 micrometres
+     - +280 / -280 (nominal +280 / -280)
+   * - 1,400 micrometres/second
+     - 2,800 micrometres
+     - +13,998 / -13,998 (nominal +14,000 / -14,000)
+
+NI and scope agreed on all twelve passes, and each round trip returned zero net
+counts. The faster traversals consistently differed by 0.4 micrometres from
+nominal travel. The cause remains unresolved; this is not established NI-specific
+count loss and is not a calibrated scale correction. Scope and NI used independent
+clocks. Common-clock endpoint comparisons and additional lengths/speeds remain
+necessary before image-spacing qualification.
+
+Seven stationary holds at each output scale remained within one NI count without
+accumulating drift. Boundary recrossings persisted: one fine-scale hold contained
+88,616 sampled edges in eight seconds with zero scope net counts, while the
+ten-second NI record ended at +1. Different record windows prevent a synchronized
+endpoint comparison. Coarse-profile median internal position standard deviation
+changed from 9.22 to 8.09 nm after relocation, but the largest peak-to-peak span
+increased from 88 to 171 nm. These observations do not isolate a table-vibration
+effect. Internal position sampling at four milliseconds does not resolve
+high-frequency vibration.
+
+Peak absolute following error ranged from 3.68--4.62 micrometres at the slow speed
+and 77.79--93.01 micrometres at the faster speed. Guard travel and acquisition
+gating remain necessary; these peaks are not recommended error limits. Acceleration
+and the restored load-specific tuning were preserved. Interpolation was returned
+to 4 with output disabled after testing; production configuration was not changed.
+
+Remaining work for the separate frame-trigger integration:
+
+1. Resolve the Y displacement discrepancy and qualify the other motor's electrical
+   levels, polarity, scale and direction. Keep axis/load-specific qualification
+   evidence rather than applying Y's results to X.
 2. Implement a hardware position-event source that divides encoder positions to
    the requested image spacing and gates a finite scan window. Exclude approach,
    startup, departure, return and reversal edges. Host polling must not generate
    acquisition triggers. Raw A/B transitions do not satisfy the PR's one-event-
-   per-frame contract.
+   per-frame contract. Seven signed counts nominally represent 1.4 micrometres at
+   interpolation 100. Repeated boundary crossings must not generate duplicate
+   frames. Establish whether the installed hardware can generate the required
+   direction-aware events before selecting its implementation.
 3. Verify first/last image positions, exactly one event per frame, finite pulse
    counts, pulse width, camera exposure feedback and missing/duplicate-event
    detection at approximately 1.4 micrometres and 10 Hz (14 micrometres/second).
@@ -146,6 +206,22 @@ When the PXI connection and appropriate receiver wiring are available:
 5. Exercise cancellation, inhibit, stop, reconnect and failed-receiver recovery.
    Add native row-boundary synchronization separately if native raster execution
    is needed. Keep acceleration and tuning at the mounted system's saved values.
+
+Keep quadrature A/B filtering separate from the existing ``EncoderProgram``
+frame-event input filter used for ASI signals. Filtering event pulses does not
+convert quadrature into one event per image. The engineer-reported 10 kHz limit
+also remains to be identified as an edge, cycle or fresh-position update limit;
+the configured electrical spacing does not settle that question. No 5 kHz camera
+qualification has been performed.
+
+The December 10 recovery also exposed a persistence gap: sixteen Y LIVE parameters
+already differed from the verified load-specific profile before an unsuccessful
+home attempt, and matched an older startup preset. After explicit restoration,
+LIVE and preset 1 matched, startup selected 1, and cautious homing with a temporary
+1 mm/s speed cap completed in 128.2 seconds. This motivated the commissioned
+profile guard and explicit persistence controls. It did not establish that
+**navigate** had written the earlier tuning, nor was a subsequent power-cycle
+qualification performed.
 
 These tasks require additional integration and physical qualification. Passing
 the motion-session software tests or a motion-only hardware run does not prove

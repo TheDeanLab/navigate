@@ -565,6 +565,11 @@ class Microscope:
             Dictionary of all the waveforms. None if the camera ROI and binning are
             not set successfully.
         """
+        from navigate.model.devices.stage.servo import StageServoSettings
+
+        for stage in {id(value): value for value in self.stages.values()}.values():
+            if isinstance(stage, StageServoSettings):
+                stage.verify_servo_profile()
         self.current_channel = 0
         self.central_focus = None
         self.zero_defocus_focus = None

@@ -99,6 +99,7 @@ def microscope():
     m.remote_focus = SimpleNamespace(adjust=Mock(return_value={}))
     m.galvo = {"g": SimpleNamespace(adjust=Mock(return_value={}))}
     m.stages_list = []
+    m.stages = {}
     m.output_event_queue = SimpleNamespace(put=Mock())
     return m
 

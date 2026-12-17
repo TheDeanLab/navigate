@@ -131,6 +131,14 @@ Open this popup from :menuselection:`Stage Control --> Advanced Stage Parameters
 It is useful for configuring stage limits, stage home/offset values, and axis
 flip flags used to align microscope coordinate behavior.
 
+For connected Zaber stages that support servo presets, an additional
+:guilabel:`Servo profiles` section shows LIVE tuning, stored startup tuning and
+comparison with an approved profile. Backup, approval and preset actions are
+explicit; the ordinary :guilabel:`Save` button and closing the popup never write
+hardware tuning. See :ref:`zaber_servo_profiles` for commissioning and recovery.
+Home coordinates in this popup are software destinations, not hardware homing
+commands.
+
 For coordinate-system setup guidance, see :ref:`coordinate_system`.
 
 .. _ui_multiposition_tiling_wizard:

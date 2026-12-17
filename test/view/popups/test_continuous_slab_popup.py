@@ -26,10 +26,56 @@ def test_all_fields_and_calibration_choices_exist(popup):
 def test_active_run_locks_entries_and_restores_readonly_choices(popup):
     popup.set_busy(True)
     assert str(popup.inputs["spacing_um"].cget("state")) == "disabled"
+    assert str(popup.inputs["settling_time_ms"].cget("state")) == "disabled"
     assert str(popup.inputs["timing_mode"].cget("state")) == "disabled"
+    assert popup.buttons["use_current_position"].instate(["disabled"])
     popup.set_busy(False)
     assert str(popup.inputs["spacing_um"].cget("state")) == "normal"
     assert str(popup.inputs["timing_mode"].cget("state")) == "readonly"
+
+
+def test_current_position_button_updates_reference_and_fits_calibration_tab(tk_root):
+    from navigate.controller.sub_controllers.continuous_slab import (
+        ContinuousSlabController,
+    )
+    from test.controller.sub_controllers.test_continuous_slab import make_controller
+    from test.tools.test_slab_geometry import make_calibration
+
+    calibration = make_calibration().to_dict()
+    _, parent, _, _ = make_controller({"calibration": calibration})
+    view = ContinuousSlabPopup(tk_root)
+    controller = ContinuousSlabController(view, parent)
+    try:
+        button = view.buttons["use_current_position"]
+        assert button.instate(["!disabled"])
+        button.invoke()
+        assert parent.execute.call_args.args[0] == "slab_reference"
+        assert button.instate(["disabled"])
+        assert view.buttons["preview"].instate(["disabled"])
+        calibration["axes"][2]["reference_um"] = -23808
+        controller.handle_status(
+            dict(
+                request_id=controller._request_id,
+                operation="reference",
+                status="calibration",
+                calibration=calibration,
+                microscope="",
+            )
+        )
+        assert button.instate(["!disabled"])
+        assert "reference -23808 µm" in view.calibration_summary.get()
+        assert view.variables["height_mode"].get() == "auto"
+        assert view.buttons["acquire"].instate(["disabled"])
+        view.notebook.select(button.master)
+        view.popup.geometry("1020x820")
+        tk_root.update()
+        for widget in button.master.winfo_children():
+            assert widget.winfo_y() >= 0
+            assert (
+                widget.winfo_y() + widget.winfo_height() <= button.master.winfo_height()
+            )
+    finally:
+        controller.close_popup()
 
 
 def test_metadata_only_bigstitcher_control_is_opt_in_and_locks_with_acquisition(popup):
@@ -187,7 +233,16 @@ def test_native_controls_are_opt_in_and_do_not_overlap_help(popup):
         if w.winfo_class() == "TLabel" and "Native raster uses" in str(w.cget("text"))
     ]
     assert len(help_labels) == 1
-    assert help_labels[0].grid_info()["row"] == 5
+    assert help_labels[0].grid_info()["row"] == 7
+    assert popup.inputs["settling_time_ms"].grid_info()["row"] == 5
+    popup.notebook.select(scheduling)
+    popup.popup.update_idletasks()
+    entry = popup.inputs["settling_time_ms"]
+    assert entry.winfo_y() + entry.winfo_height() < help_labels[0].winfo_y()
+    assert (
+        help_labels[0].winfo_y() + help_labels[0].winfo_height()
+        <= scheduling.winfo_height()
+    )
     popup.set_busy(True)
     assert str(popup.inputs["scan_execution"].cget("state")) == "disabled"
     assert str(popup.inputs["native_sync_confirmed"].cget("state")) == "disabled"

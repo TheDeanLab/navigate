@@ -59,6 +59,44 @@ def run_job(jobs, ui_calls):
         callback(*args)
 
 
+def test_reference_capture_routes_on_model_worker_without_acquisition_lock(bridge):
+    value, parent, jobs, ui_calls = bridge
+    setup = {"request_id": "reference", "calibration": {"axes": []}}
+    value.dispatch("slab_reference", setup)
+    setup["calibration"]["axes"].append("edited")
+    assert not value.busy
+    parent.model.run_command.assert_not_called()
+    parent.model.run_command.return_value = dict(
+        request_id="reference",
+        sequence=1,
+        operation="reference",
+        status="calibration",
+        calibration={"axes": []},
+    )
+    run_job(jobs, ui_calls)
+    parent.model.run_command.assert_called_once_with(
+        "slab_reference", {"request_id": "reference", "calibration": {"axes": []}}
+    )
+    parent.continuous_slab_controller.handle_status.assert_called_once()
+    parent.set_mode_of_sub.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "pending", ["is_acquiring", "_camera_settings_pending", "_laser_settings_pending"]
+)
+def test_reference_capture_rejects_active_acquisition_or_pending_device_changes(
+    bridge, pending
+):
+    value, parent, jobs, _ = bridge
+    if pending == "is_acquiring":
+        parent.acquire_bar_controller.is_acquiring = True
+    else:
+        setattr(parent, pending, 1)
+    with pytest.raises(RuntimeError):
+        value.dispatch("slab_reference", {"request_id": "reference"})
+    assert not jobs
+
+
 def status(sequence=1, state="running", **changes):
     return {
         "request_id": "request",

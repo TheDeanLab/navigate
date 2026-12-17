@@ -46,6 +46,31 @@ reference, and limits. Physical previews still obtain applicable absolute stage
 limits from the instrument configuration. No second editable travel policy is
 introduced by the optical editor.
 
+Acquire around the current stage position
+--------------------------------------------
+
+#. Stop acquisition and position the specimen at the intended volume center.
+#. In :guilabel:`Calibration`, load the specimen calibration if necessary, check
+   the fast, slow, height and optional focus axes, then click
+   :guilabel:`Use current stage position`.
+#. Check the reference coordinates shown below the axis selectors. The button
+   reads fresh stage coordinates without moving the stage, updates the selected
+   axes' specimen references, and preserves the optical geometry and axis mapping.
+   It selects automatic height placement and clears explicit height and focus
+   lists so the previous specimen's targets are not reused. Blank focus targets
+   use the newly captured focus reference, when a focus axis is selected.
+#. Set the specimen bounds for the desired volume. For a 2 × 2 × 2 mm volume
+   centered at specimen zero, enter −1000 and +1000 µm for each coordinate's
+   minimum and maximum. This centers the volume at the current imaging location
+   when the calibrated view center is (0, 0, 0).
+#. Generate :guilabel:`Preview` and review the absolute motor targets before
+   acquiring. The previous preview cannot be reused after reference capture.
+
+The captured reference is retained with the experiment settings; save the
+experiment to reuse it in a later session. The source calibration JSON is not
+overwritten. Reloading that JSON restores its original reference. Camera centers
+and relative view offsets are preserved, so nonzero view centers still apply.
+
 Keep optics when changing specimens
 ---------------------------------------
 

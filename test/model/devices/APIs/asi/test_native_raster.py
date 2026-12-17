@@ -228,6 +228,29 @@ def test_stage_native_settings_readback_ownership_and_full_restore(tiger, patter
     assert tiger.serial.settings == before and tiger.serial.close_count == 0
 
 
+def test_native_rounded_endpoints_prepare_start_and_restore(tiger) -> None:
+    """Native slow endpoints use the same reporting tolerance before start."""
+    tiger.serial.scan_endpoint_decimal_places = 5
+    before = deepcopy(tiger.serial.settings)
+    fast, slow = axes(tiger)
+    start = -17.297868984687316
+    staged = stage_native_raster(
+        tiger,
+        fast,
+        slow,
+        program(
+            slow_positions_mm=(start, start + 0.2),
+            slow_travel_limits_mm=(-30, 30),
+        ),
+    )
+    staged.start(receivers_ready=True)
+    assert "1SCAN X=83" in tiger.serial.commands
+    staged.stop()
+    staged.restore()
+    assert tiger.serial.settings == before
+    assert not tiger._scan_sessions
+
+
 def test_stage_native_blocks_other_card_and_z_stage_before_mutation(tiger):
     fast, slow = capabilities(tiger, "Z"), capabilities(tiger, "Y")
     with pytest.raises(ScanError, match="same-card Tiger XY"):

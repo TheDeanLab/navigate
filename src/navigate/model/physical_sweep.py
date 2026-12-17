@@ -91,6 +91,7 @@ class PhysicalEncoderBackend:
         daq: Any,
         instrument: Any,
         operating_point: dict[str, float],
+        settling_time_ms: float = 0.0,
         scope_only: bool = False,
         controller_exclusive: bool = False,
         suspend_polling: Callable[[], Any] | None = None,
@@ -133,6 +134,7 @@ class PhysicalEncoderBackend:
             profile=self.instrument,
             controller_exclusive=controller_exclusive,
         )
+        self.motion_adapter.set_settling_time(settling_time_ms)
         self.clock = MonotonicSweepClock()
         self.sessions = []
         self.plan = None
@@ -237,6 +239,7 @@ class PhysicalEncoderBackend:
             "wiring": self.instrument.wiring(),
             "encoder_spacing_um": self.point["spacing_um"],
             "speed_um_s": self.point["speed_um_s"],
+            "settling_time_ms": self.motion_adapter.settling_time_ms,
             "nominal_period_ns": round(self.point["nominal_interval_ms"] * 1e6),
             "actual_period_ns": round(
                 self.point["spacing_um"] / self.point["speed_um_s"] * 1e9

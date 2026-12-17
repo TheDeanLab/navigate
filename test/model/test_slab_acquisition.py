@@ -36,6 +36,21 @@ def frozen(service, settings):
     return service.preview(settings)["preview"]["normalized_settings"]
 
 
+@pytest.mark.parametrize("value", [0.0, 100.0, 250.5])
+def test_preview_freezes_additional_settling(tmp_path, value: float) -> None:
+    settings = settings_for(tmp_path)
+    settings["settling_time_ms"] = value
+    assert frozen(SlabAcquisitionService(), settings)["settling_time_ms"] == value
+
+
+@pytest.mark.parametrize("value", [-1, True, "100", None])
+def test_invalid_settling_rejected_by_worker(tmp_path, value) -> None:
+    settings = settings_for(tmp_path)
+    settings["settling_time_ms"] = value
+    with pytest.raises(ValueError, match="settling time"):
+        frozen(SlabAcquisitionService(), settings)
+
+
 @pytest.mark.parametrize("source", ["calibration", "explicit"])
 def test_preview_preserves_optical_authoring_source(tmp_path, source):
     settings = settings_for(tmp_path)
@@ -409,6 +424,135 @@ def bare_model():
     return model
 
 
+def test_reference_capture_uses_fresh_readback_and_reanchors_next_plan(tmp_path):
+    from unittest.mock import Mock
+
+    model = bare_model()
+    model.active_microscope_name = "main"
+    settings = settings_for(tmp_path)
+    original = copy.deepcopy(settings["calibration"])
+    old = model.run_command("slab_preview", settings)["preview"]["normalized_settings"]
+    positions = dict(
+        travel_pos=10.5, across_pos=-20.25, vertical_pos=30.75, objective_pos=9
+    )
+    model.active_microscope.get_stage_position = Mock(return_value=positions)
+    result = model.run_command(
+        "slab_reference",
+        {
+            "request_id": "new-reference",
+            "microscope": "main",
+            "calibration": original,
+            "axis_roles": original["roles"],
+        },
+    )
+    model.active_microscope.get_stage_position.assert_called_once_with(
+        require_fresh=True
+    )
+    assert result["status"] == "calibration"
+    assert result["operation"] == "reference"
+    captured = result["calibration"]
+    assert captured["calibration_id"] != original["calibration_id"]
+    expected = copy.deepcopy(original)
+    expected["calibration_id"] = captured["calibration_id"]
+    for axis in expected["axes"]:
+        axis["reference_um"] = positions[axis["name"] + "_pos"]
+    assert captured == expected
+    assert settings["calibration"] == original
+    rejected = model.run_command("slab_acquire", old)
+    assert rejected["status"] == "failed" and "preview again" in rejected["error"]
+    settings["calibration"] = captured
+    settings["request"]["focus_positions_um"] = []
+    model.run_command("slab_preview", settings)
+    plan = model._slab_service._plan
+    assert plan.height_positions_um == (30.75,)
+    assert plan.slow_positions_um == (-20.25,)
+    assert plan.sweeps[0].fast_start_um == 10.5
+    assert plan.sweeps[0].focus_um == 9
+    assert not (tmp_path / "slab").exists()
+
+
+@pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), True, "25"])
+def test_reference_capture_rejects_invalid_readback_without_partial_updates(
+    tmp_path, bad
+):
+    model = bare_model()
+    model.active_microscope_name = "main"
+    settings = settings_for(tmp_path)
+    calibration = copy.deepcopy(settings["calibration"])
+    model.active_microscope.get_stage_position = lambda **_: dict(
+        travel_pos=10, across_pos=20, vertical_pos=bad, objective_pos=8
+    )
+    response = model.run_command(
+        "slab_reference",
+        dict(
+            request_id="reference",
+            microscope="main",
+            calibration=calibration,
+            axis_roles=calibration["roles"],
+        ),
+    )
+    assert response["status"] == "failed"
+    assert "finite fresh position" in response["error"]
+    assert response["cleanup_safe"]
+    assert calibration == settings["calibration"]
+    assert model._slab_service._plan is None
+
+
+@pytest.mark.parametrize(
+    "blocked", ["acquisition", "camera", "prepared", "resolution", "microscope", "slab"]
+)
+def test_reference_capture_rejects_busy_or_changed_microscope_before_reading(
+    tmp_path, blocked
+):
+    from unittest.mock import Mock
+
+    model = bare_model()
+    model.active_microscope_name = "main"
+    read = model.active_microscope.get_stage_position = Mock()
+    settings = settings_for(tmp_path)
+    calibration = settings["calibration"]
+    if blocked == "acquisition":
+        model.is_acquiring = True
+    elif blocked == "camera":
+        model.active_microscope.camera.is_acquiring = True
+    elif blocked == "prepared":
+        model._prepared_camera_token = (1, "main")
+    elif blocked == "resolution":
+        model._resolution_change_task = SimpleNamespace(
+            worker=SimpleNamespace(is_alive=lambda: True)
+        )
+    elif blocked == "slab":
+        model._slab_service = SlabAcquisitionService()
+        model._slab_service._recovery_required = True
+    else:
+        model.active_microscope_name = "other"
+    result = model.run_command(
+        "slab_reference",
+        dict(
+            request_id="reference",
+            microscope="main",
+            calibration=calibration,
+            axis_roles=calibration["roles"],
+        ),
+    )
+    assert result["status"] == "failed"
+    read.assert_not_called()
+
+
+def test_reference_capture_keeps_encoder_role_binding_and_ignores_unselected_focus(
+    tmp_path,
+):
+    calibration = settings_for(tmp_path)["calibration"]
+    roles = {**calibration["roles"], "fast": "across", "slow": "travel", "focus": None}
+    service = SlabAcquisitionService()
+    response = service.capture_reference(
+        dict(request_id="reference", calibration=calibration, axis_roles=roles),
+        lambda: dict(travel_pos=10, across_pos=20, vertical_pos=30),
+    )
+    assert response["calibration"]["roles"] == calibration["roles"]
+    assert response["calibration"]["axes"][-1] == calibration["axes"][-1]
+
+
 def test_model_routes_slab_without_legacy_shared_buffer_or_feature_pipeline(tmp_path):
     model = bare_model()
     preview = model.run_command("slab_preview", settings_for(tmp_path))
@@ -518,7 +662,10 @@ def test_installed_physical_service_requires_scope_confirmation(tmp_path):
     assert not (tmp_path / "slab").exists()
 
 
-def test_physical_service_uses_backend_and_reports_actual_cadence(tmp_path):
+@pytest.mark.parametrize("settling", [0.0, 100.0, 20000.0])
+def test_physical_service_uses_backend_and_reports_actual_cadence(
+    tmp_path, settling: float
+) -> None:
     class Backend(SyntheticSweepBackend):
         def create_session(self, spec, ring_capacity):
             # Allow the production writer thread to run as virtual events advance.
@@ -550,6 +697,7 @@ def test_physical_service_uses_backend_and_reports_actual_cadence(tmp_path):
     service = configured_service(factory)
     value = settings_for(tmp_path)
     value.update(backend="physical", scope_only=True, exposure_time_ms=10.0)
+    value["settling_time_ms"] = settling
     value["request"]["frame_rate_hz"] = 10.0
     value["request"]["spacing_um"] = 1.4
     preview = service.preview(value)["preview"]
@@ -557,6 +705,7 @@ def test_physical_service_uses_backend_and_reports_actual_cadence(tmp_path):
     assert preview["normalized_settings"]["request"]["frame_rate_hz"] == pytest.approx(
         13.75 / 1.4
     )
+    assert seen[-1]["settling_time_ms"] == settling
     service.start(preview["normalized_settings"])
     assert service.join(10)
     assert service.status()["status"] == "complete", service.status()
@@ -564,6 +713,8 @@ def test_physical_service_uses_backend_and_reports_actual_cadence(tmp_path):
     manifest = load_slab_manifest(tmp_path / "slab")
     assert manifest.confirmed_context["scope_only"] is True
     assert manifest.confirmed_context["simulation"] is False
+    assert manifest.requested_context.get("settling_time_ms", 0) == settling
+    assert manifest.options.sweep_timeout_ns >= (2 * settling / 1000 + 30) * 1e9
 
 
 @pytest.mark.parametrize("verified", [False, True])

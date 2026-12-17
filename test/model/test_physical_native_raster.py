@@ -514,7 +514,10 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     )
 
     env = physical_setup
+    original_inputs = {"X": 2, "Y": 3, "Z": 22}
+    env.manual_inputs.update(original_inputs)
     env.backend.motion_adapter.motion["row_speed_um_s"] = row_speed
+    env.backend.motion_adapter.set_settling_time(100)
     settling = [0.03631]
     acknowledge = env.tiger._scan_ack.side_effect
     exchange = env.tiger._scan_exchange.side_effect
@@ -581,7 +584,9 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     env.backend.native_raster = True
     session = PhysicalNativeRasterSession(env.backend, specs, 8)
     session.prepare()
+    assert env.manual_inputs == dict.fromkeys("XYZ", 0)
     assert seen[0].fast.travel_limits_mm == (-5, 5)
+    assert seen[0].fast.settling_ms == 100
     assert seen[0].slow_positions_mm == pytest.approx(
         tuple(
             (
@@ -626,7 +631,9 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     session.restore_daq()
     session.restore_stage()
     session.finalize_position(success=False)
+    assert env.manual_inputs == dict.fromkeys("XYZ", 0)
     session.restore_polling()
+    assert env.manual_inputs == original_inputs
     assert session.evidence["final_positions_um"] == {
         axis: env.tiger.get_axis_position_um(axis) for axis in "XYZ"
     }

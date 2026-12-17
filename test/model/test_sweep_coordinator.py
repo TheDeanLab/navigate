@@ -379,6 +379,38 @@ def test_camera_poll_failure_still_drains_previously_owned_writer_jobs(tmp_path)
     assert not checkpoint["complete"]
 
 
+def test_writes_completed_during_camera_poll_are_retired_before_next_copy(tmp_path):
+    """A slow device poll must not leave completed writes occupying the pool."""
+
+    class PollingBackend(SyntheticSweepBackend):
+        def create_session(self, spec, ring_capacity):
+            session = super().create_session(spec, ring_capacity)
+            collect = session.collect_status
+
+            def delayed_poll(max_frames):
+                session.clock.advance_to(session.clock.now_ns + 2 * spec.period_ns)
+                return collect(max_frames)
+
+            session.collect_status = delayed_poll
+            return session
+
+    plan = make_slab()
+    options = CoordinatorOptions(
+        ring_capacity=16,
+        pool_capacity=2,
+        writer_capacity=2,
+        max_batch_frames=2,
+        writer_latency_ns=50_000_000,
+    )
+    result = SweepCoordinator(PollingBackend(), options).run_slab(
+        plan, tmp_path / "completed-acks", "completed-acks"
+    )
+    assert result.complete, result.attempts[0].error
+    assert (
+        result.attempts[0].reconciliation.written_frames == plan.sweeps[0].frame_count
+    )
+
+
 @pytest.mark.parametrize("readiness", [False, "ready", 1])
 def test_only_explicit_readiness_allows_scan_start(tmp_path, readiness):
     class NotReadyBackend(SyntheticSweepBackend):

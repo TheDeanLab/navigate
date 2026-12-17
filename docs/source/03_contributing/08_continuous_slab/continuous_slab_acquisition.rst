@@ -76,15 +76,19 @@ must go only to the oscilloscope for this profile.
    A configuration that uses real camera/stage devices but ``daq.hardware.type:
    Synthetic`` cannot run this profile. Do not start in Virtual Devices mode.
    Close separate bench scripts and other device-control applications first.
-   With the stage stopped, use the ASI controller console to record ``J X?``,
-   ``J Y?`` and ``J Z?``, then set ``J X=0``, ``J Y=0`` and ``J Z=0`` and verify
-   zero readbacks. Close the console before opening Navigate. Preflight,
-   positioning and camera arming reject enabled manual inputs. Do not save these
-   temporary assignments to flash. See `ASI JOYSTICK documentation
-   <https://docs.asiimaging.com/commands/joystick>`_.
-   Restore the recorded input assignments only after acquisition is stopped and
-   the manual controls are known to be safe. Software ownership cannot exclude
-   motion from a joystick, another controller interface or external inputs.
+   Leave manual controls neutral. Preview reads the Tiger manual-input
+   assignments without changing them; these assignments do not indicate whether
+   a joystick is physically connected. Before each independent sweep or native
+   raster pass, **navigate** records the assignments for the selected fast, slow
+   and height motors, sets them to zero, and verifies the readbacks before moving
+   or arming the camera. It restores the exact original assignments after device
+   cleanup and any successful position return. Inputs already disabled remain
+   disabled. These temporary changes are never saved to controller flash. See
+   `ASI JOYSTICK documentation <https://docs.asiimaging.com/commands/joystick>`_.
+   Failed restoration retains device ownership for :guilabel:`Recover` and
+   attempts to disable all selected inputs again until restoration can be
+   verified. Software ownership cannot exclude changes from another controller
+   interface or external inputs.
 2. Open Window -> Continuous Slab. Load the installed commissioning calibration,
    including the current slow/height coordinates. Do not use the synthetic
    demonstration calibration: its image dimensions and axis scale differ.
@@ -312,6 +316,37 @@ scope-only encoder rows/heights path.
 
 Plan traversals and shared passes
 ---------------------------------
+
+On Scheduling, :guilabel:`Additional velocity settling (ms)` controls extra
+travel at scan speed before imaging for physical ASI scans, in both independent
+row and native raster modes. The interface starts at 100 ms unless the experiment
+has a saved value. At 105 micrometers/second, 100 ms adds 10.5 micrometers of
+settling travel before imaging. Confirm the value on the instrument; the default
+does not guarantee that camera triggers will be accepted.
+Enter zero to use only the acceleration ramp. Synthetic scans do not apply it.
+
+Changing this value invalidates the preview. Preview again to check the expanded
+travel envelope before acquiring. The value is retained with the experiment and
+recorded in physical acquisition metadata. It does not change the imaging bounds
+or frame count. The instrument profile's extra travel margin reserves clearance;
+it does not command this settling travel.
+
+In a December 17, 2026 physical test with a heavier sample mount, 100 ms was
+insufficient at 75 Hz. Of 845 encoder events and camera triggers, the camera
+accepted 842 images and reported 838 exposure-feedback pulses. Hardware edge
+timestamps and camera frame timestamps localized three rejected triggers and
+four merged exposure pulses to the first second. The shortest trigger interval
+was 7.777 ms; the measured any-row exposure-feedback high duration was 9.295 ms.
+This identifies a startup timing transient, not its mechanical cause.
+
+With 1,500 ms additional settling and corrected writer-acknowledgment handling,
+the same independent-row setup completed both heights: each had 845 matching
+encoder, trigger, exposure, camera and saved-image counts. Minimum trigger
+intervals were 11.986 and 11.891 ms. All main-program travel limits remained
+enforced; cleanup and Neuroglancer/BigStitcher exports completed. This was a
+production Model/service test with scope-only illumination, not a GUI or
+illuminated specimen-quality qualification. The tested experiment retained
+1,500 ms; other instruments still require their own timing validation.
 
 The Scheduling tab offers three independent choices:
 

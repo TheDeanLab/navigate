@@ -11,12 +11,14 @@ from typing import Any
 def iter_gui_settings(
     settings: Any, path: tuple[str, ...] = ()
 ) -> list[tuple[tuple[str, ...], Any]]:
-    """Return non-theme GUI configuration leaves and their paths."""
+    """Return the settings handled by the general GUI settings editor."""
     if isinstance(settings, Mapping) or hasattr(settings, "items"):
         rows: list[tuple[tuple[str, ...], Any]] = []
         for key, value in settings.items():
             key = str(key)
-            if not path and key == "theme":
+            # Calibration preferences include axis/channel strings and are
+            # validated by the popup against the active microscope and zoom.
+            if not path and key in ("theme", "pixel_size_calibration"):
                 continue
             rows.extend(iter_gui_settings(value, (*path, key)))
         return rows
@@ -26,7 +28,7 @@ def iter_gui_settings(
 
 
 def flatten_gui_settings(settings: Any) -> list[tuple[str, str]]:
-    """Return non-theme GUI settings as dotted path/value pairs."""
+    """Return editable GUI settings as dotted path/value pairs."""
     return [(".".join(path), str(value)) for path, value in iter_gui_settings(settings)]
 
 

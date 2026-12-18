@@ -5,7 +5,10 @@ import copy
 import pytest
 import yaml
 
-from navigate.tools.pixel_size_calibration import save_pixel_size_calibration
+from navigate.tools.pixel_size_calibration import (
+    calibration_history_path,
+    save_pixel_size_calibration,
+)
 
 
 @pytest.fixture
@@ -30,9 +33,8 @@ def test_updates_only_target_and_records_provenance(calibration_file):
     saved = yaml.safe_load(path.read_text())
     expected = copy.deepcopy(config)
     expected["microscopes"]["scope"]["zoom"]["pixel_size"]["1x"] = 0.42
-    expected["microscopes"]["scope"]["zoom"]["pixel_size_calibration"] = {
-        "1x": provenance
-    }
+    history = path.with_name("custom.yaml.pixel_size_calibration.yml")
+    assert yaml.safe_load(history.read_text()) == [provenance]
     assert saved == expected
     assert provenance["units"] == "um_per_unbinned_pixel"
 
@@ -87,11 +89,10 @@ def test_inherited_target_gets_own_zoom_without_changing_parent(
         target_key, target_name = "Grandchild (Child)", "Grandchild"
     measurement["settings"]["microscope"] = target_name
     path.write_text(yaml.safe_dump(config))
-    provenance = save_pixel_size_calibration(path, measurement)
+    save_pixel_size_calibration(path, measurement)
     saved = yaml.safe_load(path.read_text())
     target_zoom = copy.deepcopy(parent["zoom"])
     target_zoom["pixel_size"]["1x"] = 0.42
-    target_zoom["pixel_size_calibration"] = {"1x": provenance}
     expected = copy.deepcopy(config)
     expected["microscopes"][target_key]["zoom"] = target_zoom
     assert saved == expected
@@ -135,11 +136,10 @@ def test_parent_calibration_preserves_effective_descendant_zoom(
         }
     )
     path.write_text(yaml.safe_dump(config))
-    provenance = save_pixel_size_calibration(path, measurement)
+    save_pixel_size_calibration(path, measurement)
     expected = copy.deepcopy(config)
     calibrated_zoom = copy.deepcopy(original_zoom)
     calibrated_zoom["pixel_size"]["1x"] = 0.42
-    calibrated_zoom["pixel_size_calibration"] = {"1x": provenance}
     expected["microscopes"][target_key]["zoom"] = calibrated_zoom
     for child in ("child (scope)", "grandchild (child)"):
         expected["microscopes"][child]["zoom"] = original_zoom
@@ -201,7 +201,6 @@ def test_missing_zoom_can_save_startup_synthetic_position(calibration_file, zoom
     saved_zoom = saved["microscopes"]["scope"]["zoom"]
     expected = _synthetic_device_templates()["zoom"]
     expected["pixel_size"]["1x"] = 0.42
-    saved_zoom.pop("pixel_size_calibration")
     assert saved_zoom == expected
 
 
@@ -226,17 +225,7 @@ def test_preserves_bundled_configuration_comments_and_unmodified_text(calibratio
     measurement["settings"].update(microscope="Mesoscale", zoom="1x")
     save_pixel_size_calibration(path, measurement)
     saved = path.read_text()
-    before, after = original.split("        1x: 6.38", 1)
-    assert saved.startswith(before + "        1x: 0.42")
-    # Exactly one scalar is replaced and one new provenance mapping is inserted.
-    old_lines = original.replace("        1x: 6.38", "        1x: 0.42", 1).splitlines()
-    saved_lines = iter(saved.splitlines())
-    for line in old_lines:
-        assert any(candidate == line for candidate in saved_lines), line
-    original_comments = [line for line in original.splitlines() if "#" in line]
-    assert len(original_comments) >= 33
-    assert [line for line in saved.splitlines() if "#" in line] == original_comments
-    assert after.split("    shutter:", 1)[1] in saved
+    assert saved == original.replace("        1x: 6.38", "        1x: 0.42", 1)
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r\n"])
@@ -390,3 +379,93 @@ def test_typed_zoom_key_updates_existing_entry_without_duplicate(calibration_fil
     assert yaml.safe_load(saved)["microscopes"]["scope"]["zoom"]["pixel_size"] == {
         1: 0.42
     }
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_legacy_record_moves_to_history_while_preserving_other_text(
+    calibration_file, newline
+):
+    path, _, measurement = calibration_file
+    path = path.with_name("configuration.yaml")
+    source = """microscopes:
+  scope:
+    zoom:
+      pixel_size: {1x: 1.0, 2x: 0.5} # preserve scale comment
+      pixel_size_calibration:
+        1x:
+          measured_at: '2026-12-18T12:05:59.840388+00:00'
+          settings: {microscope: scope, zoom: 1x}
+          result:
+            samples:
+              - position: 25
+                valid: true
+      # Keep this note
+      position: {1x: 0, 2x: 1}
+other: 42
+""".replace("\n", newline)
+    path.write_bytes(source.encode())
+    old = yaml.safe_load(source)["microscopes"]["scope"]["zoom"][
+        "pixel_size_calibration"
+    ]["1x"]
+    first = save_pixel_size_calibration(path, measurement)
+    measurement["settings"] = {"microscope": "scope", "zoom": "2x"}
+    second = save_pixel_size_calibration(path, measurement)
+    history = path.with_name("pixel_size_calibration.yml")
+    assert yaml.safe_load(history.read_text()) == [old, first, second]
+    expected = (
+        source.split("      pixel_size_calibration:")[0]
+        + source[source.index("      # Keep") :]
+    ).replace("1x: 1.0, 2x: 0.5", "1x: 0.42, 2x: 0.42")
+    assert path.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_history_rolls_back_when_scale_cannot_be_saved(
+    calibration_file, monkeypatch, existing
+):
+    import os
+
+    path, _, measurement = calibration_file
+    history = calibration_history_path(path)
+    original = path.read_bytes()
+    old_history = b"- measured_at: previous\n"
+    if existing:
+        history.write_bytes(old_history)
+    replace = os.replace
+
+    def fail_scale(source, target):
+        if target == path:
+            raise PermissionError("cannot update microscope configuration")
+        replace(source, target)
+
+    monkeypatch.setattr(os, "replace", fail_scale)
+    with pytest.raises(PermissionError):
+        save_pixel_size_calibration(path, measurement)
+    assert path.read_bytes() == original
+    assert history.exists() is existing
+    if existing:
+        assert history.read_bytes() == old_history
+
+
+def test_invalid_history_does_not_overwrite_scale_or_records(calibration_file):
+    path, _, measurement = calibration_file
+    history = calibration_history_path(path)
+    history.write_text("unexpected: value\n")
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="history"):
+        save_pixel_size_calibration(path, measurement)
+    assert path.read_bytes() == original
+    assert history.read_text() == "unexpected: value\n"
+
+
+def test_migration_does_not_copy_records_to_inheriting_children(calibration_file):
+    path, config, measurement = calibration_file
+    old = {"settings": {"microscope": "scope", "zoom": "1x"}, "result": {"samples": []}}
+    config["microscopes"]["scope"]["zoom"]["pixel_size_calibration"] = {"1x": old}
+    config["microscopes"]["child (scope)"] = {"other": 3}
+    path.write_text(yaml.safe_dump(config))
+    current = save_pixel_size_calibration(path, measurement)
+    saved = yaml.safe_load(path.read_text())
+    assert "pixel_size_calibration" not in path.read_text()
+    assert saved["microscopes"]["child (scope)"]["zoom"]["pixel_size"]["1x"] == 1
+    assert yaml.safe_load(calibration_history_path(path).read_text()) == [old, current]

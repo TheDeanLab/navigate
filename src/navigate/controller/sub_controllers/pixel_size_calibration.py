@@ -13,7 +13,10 @@ from uuid import uuid4
 from navigate.config.config import update_config_dict
 from navigate.model.analysis.pixel_size import scan_positions
 from navigate.tools.common_functions import copy_proxy_object
-from navigate.tools.pixel_size_calibration import save_pixel_size_calibration
+from navigate.tools.pixel_size_calibration import (
+    calibration_history_path,
+    save_pixel_size_calibration,
+)
 
 
 class PixelSizeCalibrationController:
@@ -533,7 +536,7 @@ class PixelSizeCalibrationController:
         self._refresh_buttons()
         self.view.status.set("Saving accepted calibration…")
 
-        def finish(provenance: dict | None, error: str) -> None:
+        def finish(error: str) -> None:
             self.busy = self.saving = False
             self._hold_controls(False)
             if error:
@@ -550,9 +553,7 @@ class PixelSizeCalibrationController:
                 config = copy_proxy_object(microscope["zoom"])
                 value = measurement["result"]["pixel_size_um"]
                 config["pixel_size"][zoom] = value
-                history = dict(config.get("pixel_size_calibration", {}))
-                history[zoom] = provenance
-                config["pixel_size_calibration"] = history
+                config.pop("pixel_size_calibration", None)
                 update_config_dict(self.parent.manager, microscope, "zoom", config)
                 camera = self.parent.configuration["experiment"]["CameraParameters"][
                     name
@@ -563,7 +564,8 @@ class PixelSizeCalibrationController:
                 self._refresh_context()
                 self.measurement = None
                 self.view.status.set(
-                    f"Saved and applied {value:.6g} µm / unbinned pixel for {name}, zoom {zoom}."
+                    f"Saved and applied {value:.6g} µm / unbinned pixel for {name}, zoom {zoom}.\n"
+                    f"Measurement history: {calibration_history_path(path)}"
                 )
             self._refresh_buttons()
             if self._exit_pending:
@@ -573,17 +575,17 @@ class PixelSizeCalibrationController:
                 self.close()
 
         def worker() -> None:
-            provenance, error = None, ""
+            error = ""
             try:
-                provenance = save_pixel_size_calibration(path, measurement)
+                save_pixel_size_calibration(path, measurement)
             except Exception as exception:
                 error = str(exception)
-            self.parent._run_on_main_thread(finish, provenance, error)
+            self.parent._run_on_main_thread(finish, error)
 
         try:
             self.parent.threads_pool.createThread("model", worker)
         except Exception as error:
-            finish(None, str(error))
+            finish(str(error))
 
     def reject(self) -> None:
         """Discard the provisional result without changing configuration."""

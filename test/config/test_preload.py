@@ -829,6 +829,23 @@ def test_preload_removes_invalid_unknown_gui_setting(loaded_configuration):
     )
 
 
+def test_preload_preserves_calibration_preferences(loaded_configuration):
+    manager, configuration = loaded_configuration
+    preferences = {"axis": "y", "channel": "CH2", "step": "3", "reverse": False}
+    update_config_dict(
+        manager,
+        configuration["gui"],
+        "pixel_size_calibration",
+        {"scope": {"20x": preferences}},
+    )
+
+    preload_configuration(manager, configuration)
+
+    saved = configuration["gui"]["pixel_size_calibration"]["scope"]["20x"]
+    assert dict(saved) == preferences
+    assert saved["reverse"] is False
+
+
 def test_preload_preserves_gui_theme_values(loaded_configuration):
     manager, configuration = loaded_configuration
     configuration["gui"]["theme"]["palette"]["accent"] = "not-a-number"

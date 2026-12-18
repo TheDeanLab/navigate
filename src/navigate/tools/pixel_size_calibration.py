@@ -169,7 +169,7 @@ def _replace_yaml_values(source: str, original: dict, updated: dict) -> str:
             and isinstance(node, yaml.MappingNode)
             and isinstance(before, dict)
             and isinstance(after, dict)
-            and before.keys() <= after.keys()
+            and (before.keys() <= after.keys() or (after and not node.flow_style))
         ):
             entries = {
                 (
@@ -179,6 +179,19 @@ def _replace_yaml_values(source: str, original: dict, updated: dict) -> str:
                 ): value
                 for key, value in node.value
             }
+            # Migrate the former embedded diagnostics without reformatting
+            # adjacent zoom settings or consuming following comments.
+            for key in before.keys() - after.keys():
+                if key not in entries:
+                    raise ValueError("Cannot remove an inherited YAML key safely.")
+                child = entries[key]
+                key_node = next(k for k, v in node.value if v is child)
+                start = key_node.start_mark.index
+                end = content_end(child)
+                if source[end : end + 1] in ("\r", "\n"):
+                    start -= key_node.start_mark.column
+                    end += 2 if source.startswith("\r\n", end) else 1
+                edits.append((start, end, ""))
             additions = {}
             for key, value in after.items():
                 if key in before and before[key] == value:
@@ -252,6 +265,67 @@ def _replace_yaml_values(source: str, original: dict, updated: dict) -> str:
     return source
 
 
+def calibration_history_path(configuration_path: str | os.PathLike) -> Path:
+    """Return the calibration history file beside the selected configuration."""
+    path = Path(configuration_path)
+    prefix = "" if path.name == "configuration.yaml" else path.name + "."
+    return path.with_name(prefix + "pixel_size_calibration.yml")
+
+
+def _replace_file(destination: Path, original: bytes | None, data: bytes) -> None:
+    """Atomically replace one file after checking for edits made during the save."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=destination.parent,
+            prefix=f".{destination.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if original is not None:
+            os.chmod(temporary, stat.S_IMODE(destination.stat().st_mode))
+        if (destination.read_bytes() if destination.exists() else None) != original:
+            raise RuntimeError(
+                f"Configuration changed while saving {destination.name}. Review it and retry."
+            )
+        os.replace(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _save_with_history(
+    destination: Path, original: bytes, updated: bytes, records: list[dict]
+) -> None:
+    """Save diagnostics first and restore them if committing the scale fails."""
+    path = calibration_history_path(destination)
+    previous = path.read_bytes() if path.exists() else None
+    history = yaml.safe_load(previous) if previous is not None else []
+    if not isinstance(history, list) or not all(
+        isinstance(row, dict) for row in history
+    ):
+        raise ValueError(f"Invalid calibration history in {path}.")
+    data = yaml.safe_dump(
+        history + records, allow_unicode=True, sort_keys=False
+    ).encode("utf-8")
+    _replace_file(path, previous, data)
+    try:
+        _replace_file(destination, original, updated)
+    except Exception:
+        # Never undo a concurrent writer's changes. The microscope configuration
+        # remains authoritative even if rollback is interrupted.
+        if path.read_bytes() == data:
+            if previous is None:
+                path.unlink()
+            else:
+                _replace_file(path, data, previous)
+        raise
+
+
 def save_pixel_size_calibration(path: str | os.PathLike, measurement: dict) -> dict:
     """Merge an accepted measurement into the configuration loaded at startup.
 
@@ -265,13 +339,13 @@ def save_pixel_size_calibration(path: str | os.PathLike, measurement: dict) -> d
     Returns
     -------
     dict
-        Saved provenance. Exceptions leave the previous file intact.
+        Provenance written to the separate calibration history.
 
     Notes
     -----
-    Read the file again to preserve unrelated saved settings. A temporary file
-    in the same directory is flushed before atomic replacement. The caller
-    updates live configuration only after this operation succeeds.
+    The configuration holds the current scale. Its sibling YAML history holds
+    the detailed results. Each file is replaced atomically, with the scale
+    committed last. The caller only then updates the live configuration.
     """
     result = measurement["result"]
     value = float(result["pixel_size_um"])
@@ -305,7 +379,14 @@ def save_pixel_size_calibration(path: str | os.PathLike, measurement: dict) -> d
         "result": result,
     }
     zoom["pixel_size"][settings["zoom"]] = value
-    zoom.setdefault("pixel_size_calibration", {})[settings["zoom"]] = provenance
+    legacy = zoom.pop("pixel_size_calibration", {})
+    if not isinstance(legacy, dict) or not all(
+        isinstance(row, dict) for row in legacy.values()
+    ):
+        raise ValueError("Invalid embedded pixel size calibration history.")
+    # An inherited record belongs to the original microscope and remains there.
+    records = list(legacy.values()) if "zoom" in microscopes[target_key] else []
+    records.append(provenance)
     # A child can inherit its entire zoom device, and YAML aliases can share
     # either the zoom or microscope mapping. Detach the target at both levels.
     target = deepcopy(microscopes[target_key])
@@ -315,31 +396,10 @@ def save_pixel_size_calibration(path: str | os.PathLike, measurement: dict) -> d
     # including children that previously inherited this target's zoom device.
     for child_key, original_zoom in descendants.items():
         child = deepcopy(microscopes[child_key])
+        # Keep inherited scales without duplicating the parent's scan records.
+        original_zoom.pop("pixel_size_calibration", None)
         child["zoom"] = original_zoom
         updated["microscopes"][child_key] = child
     saved_source = _replace_yaml_values(source, config, updated)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            dir=destination.parent,
-            prefix=f".{destination.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(saved_source)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(temporary, stat.S_IMODE(destination.stat().st_mode))
-        if destination.read_bytes() != original:
-            raise RuntimeError(
-                "Configuration changed while saving; accept again after reviewing it."
-            )
-        os.replace(temporary, destination)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    _save_with_history(destination, original, saved_source.encode("utf-8"), records)
     return provenance

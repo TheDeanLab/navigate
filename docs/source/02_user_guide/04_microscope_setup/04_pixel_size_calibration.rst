@@ -23,12 +23,24 @@ can bias the measurement even if a fit looks straight. This method assumes the
 stage's distance calibration is accurate and that unbinned pixels have the
 same optical scale in both image directions.
 
+Checking binning on an ORCA-Quest 2
+-----------------------------------
+
+Use :guilabel:`Normal` sensor mode to compare 1×1 and 2×2 binning.
+The Quest 2 Light-Sheet mode requires 1×1. With a full 4096 × 2304 sensor
+region, the 2×2 image is 2048 × 1152. Keep the same specimen region, axis
+and scan distance for both measurements. The popup converts the measured
+shifts to unbinned pixels, so the reported pixel sizes should agree within
+measurement uncertainty. You do not need to double the saved scale.
+
 Measure
 -------
 
 1. Select the microscope, zoom and desired camera ROI and binning before opening
    the popup. Its header identifies the current pixel size and configuration file.
 2. Choose the :guilabel:`In-plane axis` and :guilabel:`Selected channel`.
+   The popup remembers settings for each microscope and zoom on normal exit.
+   Check the restored axis and start coordinate before running a scan.
 3. Enter an absolute :guilabel:`Start coordinate (µm)`, or press
    :guilabel:`Use current position` after choosing the axis. Other stage axes
    stay at their current specimen coordinates; normal channel preparation can
@@ -84,9 +96,15 @@ or drift before accepting.
 
 Press :guilabel:`Accept and save` to replace the current microscope/zoom's
 ``zoom.pixel_size`` entry in the configuration file shown in the header.
-The file also records the scan settings, camera and channel settings, initial
+**navigate** appends the scan settings, camera and channel settings, initial
 stage coordinates, binning, timestamp, fit diagnostics and individual measurements
-under ``zoom.pixel_size_calibration``. Missing pixel-size entries that were
+to :file:`pixel_size_calibration.yml` beside :file:`configuration.yaml`.
+For a custom filename such as :file:`scope.yaml`, the history file is
+:file:`scope.yaml.pixel_size_calibration.yml`. The next accepted measurement
+moves records previously embedded in that microscope's zoom settings into the
+history file. The microscope configuration remains the source of the active scale.
+
+Missing pixel-size entries that were
 defaulted at startup can be calibrated and saved. Existing comments and
 unrelated configuration text are preserved. After the write
 succeeds, the new value is immediately used by the running software and its
@@ -120,7 +138,7 @@ specimen and are expected to fail correlation checks.
 
 
 Reviewing and exporting diagnostics
-----------------------------------
+-----------------------------------
 
 The displacement and residual panels show retained measurements and fitted outliers.
 The sampling-coverage panel shows every position, including failed registrations

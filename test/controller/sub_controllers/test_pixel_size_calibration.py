@@ -257,6 +257,7 @@ def test_accept_persists_before_applying_live_value_and_fov(popup):
     assert not controller.busy
     zoom = parent.configuration["configuration"]["microscopes"]["scope"]["zoom"]
     assert zoom["pixel_size"]["1x"] == 0.42
+    assert "pixel_size_calibration" not in zoom
     assert (
         yaml.safe_load(parent.configuration_path.read_text())["microscopes"]["scope"][
             "zoom"

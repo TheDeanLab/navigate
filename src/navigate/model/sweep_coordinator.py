@@ -530,8 +530,13 @@ class SweepCoordinator:
             nonlocal observation, received_frames
             assert session is not None and writer is not None
             collect_writes()
-            batch_limit = min(
-                options.max_batch_frames, options.pool_capacity, options.writer_capacity
+            batch_limit = max(
+                1,
+                min(
+                    options.max_batch_frames,
+                    pool.capacity - pool.outstanding,
+                    options.writer_capacity - writer.pending,
+                ),
             )
             status = session.collect_status(batch_limit)
             if not isinstance(status, SweepObservation):
@@ -544,6 +549,9 @@ class SweepCoordinator:
             receipts = ledger.receive(status.batch)
             received_frames += len(receipts)
             for receipt in receipts:
+                # Device polling and image copies can outlast a disk write.
+                # Retire those acknowledgments before reserving another lease.
+                collect_writes()
                 ordinal = receipt.camera_sequence
                 record = ledger.record(
                     receipt,

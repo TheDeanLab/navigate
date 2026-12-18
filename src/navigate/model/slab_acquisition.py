@@ -27,6 +27,7 @@ from navigate.model.sweep_contract import CoordinatorOptions, SweepBackend
 from navigate.model.sweep_coordinator import SweepCoordinator
 from navigate.model.synthetic_sweep import SyntheticSweepBackend, SyntheticSweepConfig
 from navigate.tools.slab_calibration import AxisRoles, SlabCalibration
+from navigate.tools.slab_diagnostics import plan_diagnostics
 from navigate.tools.slab_geometry import (
     Bounds3D,
     SlabPlan,
@@ -43,6 +44,39 @@ def _snapshot(value: Any) -> Any:
 
 def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _bind_stage_limits(value: dict[str, Any], current: dict[str, Any]) -> None:
+    """Snapshot current instrument bounds into a physical planning calibration.
+
+    Absolute limits are configured in Advanced Stage parameters. Calibration
+    files retain geometry and historical bounds for standalone reconstruction
+    and synthetic planning; physical previews use the current stage settings.
+    The normal manual-motion limits toggle does not disable slab preflight.
+    """
+    stage = current.get("bindings", {}).get("stage")
+    if stage is None:
+        return  # Standalone backend factories may supply their own calibration.
+    calibration = _read_calibration(value)
+    roles = value.get("axis_roles") or asdict(calibration.roles)
+    fixed_height = "fixed_height_um" in current["profile"]["stage"]
+    required = {
+        axis
+        for role, axis in roles.items()
+        if axis is not None and not (role == "height" and fixed_height)
+    }
+    axes = []
+    for axis in calibration.axes:
+        if axis.name in required:
+            try:
+                bounds = (stage[axis.name + "_min"], stage[axis.name + "_max"])
+            except KeyError as error:
+                raise ValueError(
+                    f"Configure absolute limits for {axis.name} in Advanced Stage parameters"
+                ) from error
+            axis = replace(axis, limits_um=bounds)
+        axes.append(axis)
+    value["calibration"] = replace(calibration, axes=tuple(axes)).to_dict()
 
 
 def _read_calibration(value: Mapping[str, Any]) -> SlabCalibration:
@@ -77,11 +111,23 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         raise TypeError("Native row wiring confirmation must be boolean")
     if type(value.get("resume", False)) is not bool:
         raise ValueError("Resume must be boolean")
+    if type(value.get("save_neuroglancer", True)) is not bool:
+        raise ValueError("Save Neuroglancer visualization must be boolean")
+    if type(value.get("create_bigstitcher_project", False)) is not bool:
+        raise ValueError("Create BigStitcher project must be boolean")
     if not isinstance(value.get("request_id"), str) or not value["request_id"]:
         raise ValueError("Preview requires a request identifier")
     if not isinstance(value.get("output_directory", ""), str):
         raise TypeError("Output directory must be a path")
     exposure = value.get("exposure_time_ms", 1.0)
+    settling = value.get("settling_time_ms", 0.0)
+    if (
+        isinstance(settling, bool)
+        or not isinstance(settling, (int, float))
+        or not isfinite(settling)
+        or settling < 0
+    ):
+        raise ValueError("Additional settling time must be finite and nonnegative")
     if (
         isinstance(exposure, bool)
         or not isinstance(exposure, (int, float))
@@ -103,6 +149,13 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
                 )
             calibration = replace(calibration, encoder_step_um=None)
         calibration = replace(calibration, roles=selected)
+    optical_geometry = value.get("optical_geometry")
+    if optical_geometry is not None:
+        from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
+
+        optical = OpticalGeometryDocument.from_dict(optical_geometry)
+        calibration = optical.compile(calibration)
+        optical_geometry = optical.to_dict()
     mode = value.get("height_mode", "auto")
     if mode == "auto":
         request_data["height_positions_um"] = ()
@@ -133,10 +186,22 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         "scan_execution": execution,
         "native_sync_confirmed": value.get("native_sync_confirmed", False),
         "exposure_time_ms": float(exposure),
+        "settling_time_ms": float(settling),
         "preview_id": value["request_id"],
         "request_id": value["request_id"],
         "acquisition_id": value.get("acquisition_id") or str(uuid4()),
+        "optical_geometry": optical_geometry,
+        "save_neuroglancer": value.get("save_neuroglancer", True),
+        "create_bigstitcher_project": value.get("create_bigstitcher_project", False),
     }
+    if "optical_microscope" in value:
+        if not isinstance(value["optical_microscope"], str):
+            raise ValueError("Optical microscope owner must be a name")
+        normalized["optical_microscope"] = value["optical_microscope"]
+    if "optical_geometry_source" in value:
+        if value["optical_geometry_source"] not in ("calibration", "explicit"):
+            raise ValueError("Optical geometry source must be calibration or explicit")
+        normalized["optical_geometry_source"] = value["optical_geometry_source"]
     if normalized["resume"]:
         if not output:
             raise ValueError("Choose the existing slab directory to resume")
@@ -178,6 +243,7 @@ def _summary(plan: SlabPlan) -> dict[str, Any]:
             "imaging_seconds": plan.imaging_seconds,
             "role_bounds": asdict(plan.role_bounds),
             "sampling": asdict(plan.sampling),
+            "geometry_diagnostics": plan_diagnostics(plan),
             "height_positions_um": plan.height_positions_um,
             "slow_positions_um": plan.slow_positions_um,
             "sweeps_truncated": len(plan.sweeps) > 200,
@@ -342,6 +408,71 @@ class SlabAcquisitionService:
                 calibration_path=value.get("calibration_path", ""),
             )
 
+    def capture_reference(
+        self,
+        settings: Mapping[str, Any],
+        read_positions: Callable[[], Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Capture fresh motor references without moving or changing optical geometry.
+
+        Parameters
+        ----------
+        settings : Mapping[str, Any]
+            Frozen calibration, selected axis roles, microscope and request ID.
+        read_positions : Callable
+            Fresh device reader returning absolute ``<axis>_pos`` coordinates.
+
+        Returns
+        -------
+        dict[str, Any]
+            Detached calibration response with a new specimen identity.
+        """
+        with self._lock:
+            if self.busy:
+                raise RuntimeError(
+                    "Stop the slab before capturing a specimen reference"
+                )
+            self._plan = None
+            self._settings = None
+            value = _snapshot(dict(settings))
+            if not isinstance(value.get("request_id"), str) or not value["request_id"]:
+                raise ValueError("Reference capture requires a request identifier")
+            calibration = _read_calibration(value)
+            roles = AxisRoles(**value["axis_roles"])
+            required = {axis for axis in asdict(roles).values() if axis is not None}
+            if not required.issubset(axis.name for axis in calibration.axes):
+                raise ValueError("Selected axes must belong to the loaded calibration")
+            positions = read_positions()
+            references = {}
+            for name in required:
+                position = positions.get(name + "_pos")
+                if (
+                    isinstance(position, bool)
+                    or not isinstance(position, (int, float))
+                    or not isfinite(position)
+                ):
+                    raise ValueError(f"No finite fresh position for stage axis {name}")
+                references[name] = float(position)
+            calibration = replace(
+                calibration,
+                calibration_id="specimen-" + uuid4().hex,
+                axes=tuple(
+                    (
+                        replace(axis, reference_um=references[axis.name])
+                        if axis.name in references
+                        else axis
+                    )
+                    for axis in calibration.axes
+                ),
+            )
+            self._settings = {"request_id": value["request_id"]}
+            return self._payload(
+                "reference",
+                "calibration",
+                calibration=calibration.to_dict(),
+                microscope=value.get("microscope"),
+            )
+
     def _retain_preflight_failure(
         self,
         error: Exception,
@@ -402,6 +533,7 @@ class SlabAcquisitionService:
                 current = self._instrument_configuration()
                 owner = current["microscope"]
                 instrument = SlabInstrument.from_dict(current["profile"])
+                _bind_stage_limits(requested, current)
                 # Resolve normal-distance requests and encoder-grid rounding
                 # before selecting a qualified mechanical operating point.
                 _, requested_plan = _normalize(requested)
@@ -416,6 +548,19 @@ class SlabAcquisitionService:
             normalized, plan = _normalize(requested)
             normalized["scope_only"] = requested.get("scope_only") is True
             if instrument is not None:
+                if normalized.get("optical_geometry") is not None:
+                    selected_views = {s.view.view_id for s in plan.sweeps}
+                    serial = instrument.to_dict()["camera"]["serial_number"]
+                    for view in normalized["optical_geometry"]["views"]:
+                        if (
+                            view["view_id"] in selected_views
+                            and view["camera_identity"]
+                            and view["camera_identity"] != serial
+                        ):
+                            raise ValueError(
+                                f"Optical camera identity for {view['view_id']} "
+                                "does not match the configured slab camera"
+                            )
                 normalized.update(
                     instrument=instrument.to_dict(),
                     instrument_microscope=owner,
@@ -521,7 +666,8 @@ class SlabAcquisitionService:
                 and backend.instrument.fingerprint != frozen_identity
             ):
                 raise ValueError("Connected instrument identity changed; preview again")
-            duration = max(
+            settling_seconds = settings.get("settling_time_ms", 0.0) / 1000
+            duration = 2 * settling_seconds + max(
                 abs(s.departure_um - s.approach_um) / s.speed_um_s for s in plan.sweeps
             )
             if getattr(backend, "native_raster", False):
@@ -531,6 +677,7 @@ class SlabAcquisitionService:
                     * sum(
                         abs(plan.sweeps[i].departure_um - plan.sweeps[i].approach_um)
                         / plan.sweeps[i].speed_um_s
+                        + 2 * settling_seconds
                         for i in g
                     )
                     + abs(plan.sweeps[g[-1]].slow_um - plan.sweeps[g[0]].slow_um) / 100
@@ -538,8 +685,11 @@ class SlabAcquisitionService:
                 )
             options = CoordinatorOptions(
                 ring_capacity=32,
-                pool_capacity=8,
-                writer_capacity=8,
+                # Qualified at 75 Hz with full-resolution Quest 2 frames.
+                # Native rows share this pool; allocation does not grow with
+                # strip length. The combined camera/pool budget stays enforced.
+                pool_capacity=16,
+                writer_capacity=16,
                 max_buffer_bytes=1024 * 1024 * 1024,
                 sweep_timeout_ns=max(60_000_000_000, ceil((duration + 30) * 1e9)),
                 drain_timeout_ns=30_000_000_000,
@@ -669,15 +819,36 @@ class SlabAcquisitionService:
         error = None
         complete_sweeps = 0
         recovery_required = False
+        neuroglancer_directory = None
+        bigstitcher_directory = None
+        bigstitcher_error = None
+        bigstitcher_status = (
+            "skipped"
+            if settings.get("create_bigstitcher_project", False)
+            else "disabled"
+        )
+        visualization_error = None
+        visualization_status = (
+            "skipped" if settings.get("save_neuroglancer", True) else "disabled"
+        )
         # Ephemeral GUI tokens and output location are not acquisition settings.
         requested = {
             "backend": settings["backend"],
             "exposure_time_ms": settings["exposure_time_ms"],
             "uniform_exposure_across_channels": True,
         }
+        # The plan already freezes the geometry needed to reproduce feedback.
+        # Derived reports and optional viewer/project choices must not enter
+        # acquisition identity: legacy cancelled scans must remain resumable,
+        # including when a user changes only post-acquisition output choices.
+        if settings.get("optical_geometry") is not None:
+            requested["optical_geometry"] = _snapshot(settings["optical_geometry"])
         if settings.get("scan_execution") == "native":
             requested["scan_execution"] = "native"
         if settings["backend"] == "physical":
+            # Absent/zero retains the identity of earlier zero-settling runs.
+            if settings.get("settling_time_ms", 0):
+                requested["settling_time_ms"] = settings["settling_time_ms"]
             requested.update(
                 {
                     key: settings[key]
@@ -784,6 +955,51 @@ class SlabAcquisitionService:
             recovery_required = recovery_required or any(
                 not session.restored for session in backend.sessions
             )
+            if (
+                status == "complete"
+                and not recovery_required
+                and settings.get("save_neuroglancer", True)
+            ):
+                try:
+                    from navigate.model.slab_neuroglancer import export_neuroglancer
+
+                    neuroglancer_directory = str(
+                        export_neuroglancer(
+                            settings["output_directory"],
+                            optical_geometry=settings.get("optical_geometry"),
+                        )
+                    )
+                    visualization_status = "complete"
+                except Exception as visualization_exception:
+                    # Image acquisition and its committed manifest remain valid
+                    # if an optional, reproducible visualization export fails.
+                    visualization_error = str(visualization_exception)
+                    visualization_status = "failed"
+                    logging.getLogger(__name__).exception(
+                        "Slab completed but Neuroglancer export failed"
+                    )
+            if (
+                status == "complete"
+                and not recovery_required
+                and settings.get("create_bigstitcher_project", False)
+            ):
+                try:
+                    from navigate.model.slab_bdv_project import (
+                        export_bigstitcher_project,
+                    )
+
+                    bigstitcher_directory = str(
+                        export_bigstitcher_project(settings["output_directory"])
+                    )
+                    bigstitcher_status = "complete"
+                except Exception as project_exception:
+                    # Project publication is optional metadata, never a hardware
+                    # cleanup failure or grounds to discard a successful scan.
+                    bigstitcher_error = str(project_exception)
+                    bigstitcher_status = "failed"
+                    logging.getLogger(__name__).exception(
+                        "Slab completed but BigStitcher project publication failed"
+                    )
             with self._lock:
                 self._active = False
                 self._recovery_required = recovery_required
@@ -800,6 +1016,12 @@ class SlabAcquisitionService:
                     simulation=simulation,
                     cleanup_safe=not recovery_required,
                     recovery_required=recovery_required,
+                    neuroglancer_directory=neuroglancer_directory,
+                    visualization_error=visualization_error,
+                    visualization_status=visualization_status,
+                    bigstitcher_directory=bigstitcher_directory,
+                    bigstitcher_status=bigstitcher_status,
+                    bigstitcher_error=bigstitcher_error,
                     message=(
                         "Recovery required before further acquisition"
                         if recovery_required

@@ -26,7 +26,7 @@ from test.model.test_synthetic_slab_acquisition import make_slab
 
 
 @pytest.fixture
-def setup(monkeypatch):
+def setup(monkeypatch, request):
     source = make_slab()
     calibration = replace(
         source.calibration,
@@ -65,9 +65,12 @@ def setup(monkeypatch):
     corrections = {
         (command, axis): 0.0 for command in ("BACKLASH", "OS") for axis in "XYZ"
     }
+    manual_inputs = {axis: 0 for axis in "XYZ"}
 
     def acknowledge(command):
-        if command.startswith("S "):
+        if command.startswith("J "):
+            manual_inputs[command[2]] = int(command.split("=")[1])
+        elif command.startswith("S "):
             speeds[command[2]] = float(command.split("=")[1])
         elif command.startswith(("BACKLASH ", "OS ")):
             name, assignment = command.split()
@@ -84,7 +87,7 @@ def setup(monkeypatch):
             axis = assignment[0]
             return f":A {axis}={corrections[name, axis]}"
         if command.startswith("J "):
-            return f":A {command[2]}=0"
+            return f":A {command[2]}={manual_inputs[command[2]]}"
         if command.startswith("RS "):
             return ":A N"
         if command.startswith("INFO "):
@@ -157,6 +160,7 @@ def setup(monkeypatch):
     backend = PhysicalEncoderBackend(
         instrument=profile,
         operating_point=profile["timing"]["operating_points"][0],
+        settling_time_ms=getattr(request, "param", 0.0),
         camera=camera,
         stage=stage,
         daq=daq,
@@ -186,6 +190,7 @@ def setup(monkeypatch):
         positions=positions,
         exchange=exchange,
         properties=properties,
+        manual_inputs=manual_inputs,
     )
 
 
@@ -233,6 +238,30 @@ def test_preflight_does_not_change_hardware_or_claim_devices(setup):
     setup.dcam.set_property_value.assert_not_called()
     setup.backend.daq.create_encoder_sweep.assert_not_called()
     assert setup.backend.describe(setup.plan.sweeps[0]).exposure_feedback_required
+
+
+@pytest.mark.parametrize("setup", [100.0], indirect=True)
+def test_additional_settling_reaches_scan_and_evidence(setup) -> None:
+    setup.session.prepare()
+    program = setup.tiger.prepare_scan.call_args.args[1]
+    assert program.settling_ms == 100.0
+    assert program.expected_encoder_pulses == 10
+    assert setup.backend.confirmed_context()["settling_time_ms"] == 100.0
+    cleanup(setup.session)
+
+
+def test_settling_travel_is_checked_before_motion(setup) -> None:
+    adapter = setup.backend.motion_adapter
+    sweep = setup.plan.sweeps[0]
+    margin = sweep.speed_um_s / 1000 * adapter.motion["acceleration_ms"]
+    margin += adapter.motion["extra_margin_um"]
+    setup.backend.stage.z_min = sweep.fast_start_um - margin - 0.5
+    adapter._validate_targets(setup.plan, sweep)
+    adapter.set_settling_time(100)
+    with pytest.raises(ValueError, match="envelope exceeds"):
+        adapter.preflight(setup.plan, native=False)
+    setup.tiger.prepare_scan.assert_not_called()
+    setup.tiger.move_axis.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -980,6 +1009,46 @@ def test_height_window_cannot_be_reset_by_second_preflight(setup):
         setup.backend.preflight(setup.plan)
 
 
+@pytest.mark.parametrize("current", [-0.5, -0.1, 1500.1, 1500.5])
+def test_height_readback_tolerance_passes_both_preflight_span_checks(setup, current):
+    adapter = setup.backend.motion_adapter
+    adapter.height_window_um = None
+    adapter.axis_windows_um = {}
+    adapter.motion["max_height_span_um"] = 1501
+    adapter.motion["axis_max_span_um"] = {"Z": 1501}
+    setup.positions["Z"] = current
+    plan = multi_plan(setup)
+    plan = replace(
+        plan,
+        sweeps=tuple(replace(s, height_um=s.height_index * 1500) for s in plan.sweeps),
+    )
+    setup.backend.preflight(plan)
+    assert adapter.height_window_um == (-0.5, 1500.5)
+    assert adapter.axis_windows_um["Z"] == (-0.5, 1500.5)
+    # Rechecking never grows the frozen window or permits unplanned movement.
+    setup.backend.preflight(plan)
+    setup.positions["Z"] = 1500.6
+    with pytest.raises(ValueError, match="span including current readback 1500.6"):
+        setup.backend.preflight(plan)
+    assert adapter.height_window_um == (-0.5, 1500.5)
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_stricter_physical_height_policy_still_rejects_preflight(setup):
+    adapter = setup.backend.motion_adapter
+    adapter.height_window_um = None
+    adapter.axis_windows_um = {}
+    adapter.motion["max_height_span_um"] = 1501
+    adapter.motion["axis_max_span_um"] = {"Z": 30}
+    plan = multi_plan(setup)
+    with pytest.raises(
+        ValueError,
+        match="Physical Z travel.*planned span 30.*configured travel allowance 29",
+    ):
+        setup.backend.preflight(plan)
+    setup.tiger.move_axis.assert_not_called()
+
+
 def test_unknown_axis_mapping_rejects_rows(setup):
     setup.backend.sessions.clear()
     setup.backend.stage.axes_mapping["x"] = "Z"
@@ -1036,24 +1105,153 @@ def test_nonfinite_row_readback_never_arms_hardware(setup, monkeypatch, phase):
 
 
 @pytest.mark.parametrize("axis", list("XYZ"))
-@pytest.mark.parametrize("phase", ["preflight", "prepare", "arm_camera"])
+@pytest.mark.parametrize("phase", ["prepare", "arm_camera"])
 def test_manual_inputs_must_remain_disabled(setup, axis, phase):
-    if phase == "preflight":
-        setup.backend.sessions.clear()
-    elif phase == "arm_camera":
+    if phase == "arm_camera":
         setup.session.prepare()
     original = setup.tiger._scan_exchange.side_effect
     setup.tiger._scan_exchange.side_effect = lambda command, **kw: (
         f":A {axis}=2" if command == f"J {axis}?" else original(command, **kw)
     )
     with pytest.raises(RuntimeError, match="joystick"):
-        if phase == "preflight":
-            setup.backend.preflight(setup.plan)
-        else:
-            getattr(setup.session, phase)()
+        getattr(setup.session, phase)()
     setup.dcam.start_acquisition.assert_not_called()
     if phase != "arm_camera":
         setup.tiger.move_axis.assert_not_called()
+
+
+def test_manual_input_preflight_reads_assignments_without_changing_them(setup):
+    setup.manual_inputs.update(X=2, Y=3, Z=22)
+    setup.backend.sessions.clear()
+    setup.backend.preflight(setup.plan)
+    assert setup.manual_inputs == {"X": 2, "Y": 3, "Z": 22}
+    setup.tiger._scan_ack.assert_not_called()
+    setup.tiger.move_axis.assert_not_called()
+
+
+@pytest.mark.parametrize("value", ["nan", "invalid", "2.5"])
+def test_unrestorable_manual_input_snapshot_never_changes_any_assignments(setup, value):
+    setup.manual_inputs.update(X=2, Y=3, Z=22)
+    exchange = setup.tiger._scan_exchange.side_effect
+    setup.tiger._scan_exchange.side_effect = lambda command, **kwargs: (
+        f":A Z={value}" if command == "J Z?" else exchange(command, **kwargs)
+    )
+    with pytest.raises(RuntimeError):
+        setup.session.prepare()
+    assert setup.manual_inputs == {"X": 2, "Y": 3, "Z": 22}
+    setup.tiger._scan_ack.assert_not_called()
+    setup.tiger.move_axis.assert_not_called()
+    setup.dcam.start_acquisition.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "original", [{"X": 2, "Y": 3, "Z": 22}, {"X": 0, "Y": 3, "Z": 0}]
+)
+@pytest.mark.parametrize("success", [False, True])
+def test_manual_inputs_restore_exact_assignments_only_after_cleanup_and_return(
+    setup, original, success
+):
+    setup.manual_inputs.update(original)
+    session = setup.session
+    session.prepare()
+    assert setup.manual_inputs == dict.fromkeys("XYZ", 0)
+    session.arm_camera()
+    session.inhibit_outputs()
+    session.stop_stage()
+    session.stop_camera()
+    session.restore_camera()
+    session.restore_daq()
+    session.restore_stage()
+    assert setup.manual_inputs == dict.fromkeys("XYZ", 0)
+    if success:
+        setup.positions["X"] = 5
+        session._natural = session.motion._natural = True
+        move = setup.tiger.move_axis.side_effect
+
+        def return_move(axis, value):
+            assert setup.manual_inputs == dict.fromkeys("XYZ", 0)
+            move(axis, value)
+
+        setup.tiger.move_axis.side_effect = return_move
+    session.finalize_position(success=success)
+    assert setup.manual_inputs == dict.fromkeys("XYZ", 0)
+    session.restore_polling()
+    assert setup.manual_inputs == original
+    assert session.evidence["manual_inputs"] == {
+        "saved_assignments": original,
+        "disabled_verified": True,
+        "restored_assignments": original,
+    }
+    writes = setup.tiger._scan_ack.call_count
+    session.restore_polling()
+    assert setup.tiger._scan_ack.call_count == writes
+    assert not any(
+        "SS" in call.args[0] for call in setup.tiger._scan_ack.call_args_list
+    )
+
+
+def test_partial_manual_input_disable_failure_retains_snapshot_for_cleanup(setup):
+    original = {"X": 2, "Y": 3, "Z": 22}
+    setup.manual_inputs.update(original)
+    acknowledge = setup.tiger._scan_ack.side_effect
+
+    def lost_ack(command):
+        acknowledge(command)
+        if command == "J Y=0":
+            raise RuntimeError("acknowledgement lost after write")
+
+    setup.tiger._scan_ack.side_effect = lost_ack
+    with pytest.raises(RuntimeError, match="acknowledgement lost"):
+        setup.session.prepare()
+    assert setup.session.motion._manual_inputs_saved == original
+    setup.tiger.move_axis.assert_not_called()
+    setup.dcam.start_acquisition.assert_not_called()
+    setup.tiger._scan_ack.side_effect = acknowledge
+    assert setup.backend.recover()
+    assert setup.manual_inputs == original
+
+
+@pytest.mark.parametrize("failure", ["write", "readback"])
+def test_manual_input_restore_failure_disables_inputs_and_retains_owner_for_recovery(
+    setup, failure
+):
+    original = {"X": 2, "Y": 3, "Z": 22}
+    setup.manual_inputs.update(original)
+    setup.session.prepare()
+    acknowledge = setup.tiger._scan_ack.side_effect
+
+    def reject_restore(command):
+        if command == "J Y=3":
+            if failure == "write":
+                raise RuntimeError("restore rejected")
+            return  # ACK received but controller did not apply the assignment.
+        acknowledge(command)
+
+    setup.tiger._scan_ack.side_effect = reject_restore
+    with pytest.raises(RuntimeError, match="joystick restoration"):
+        cleanup(setup.session)
+    assert setup.manual_inputs == dict.fromkeys("XYZ", 0)
+    assert setup.session.motion._manual_inputs_saved == original
+    assert setup.tiger._physical_sweep_owner is setup.session.motion
+    assert not setup.session.restored
+    setup.tiger._scan_ack.side_effect = acknowledge
+    assert setup.backend.recover()
+    assert setup.manual_inputs == original
+    assert not setup.session.motion._manual_inputs_saved
+
+
+def test_manual_inputs_stay_disabled_when_camera_cleanup_is_unconfirmed(setup):
+    setup.manual_inputs.update(X=2, Y=3, Z=22)
+    setup.session.prepare()
+    setup.session.arm_camera()
+    setup.session.inhibit_outputs()
+    setup.session.stop_stage()
+    with pytest.raises(RuntimeError):
+        setup.session.restore_stage()
+    with pytest.raises(RuntimeError):
+        setup.session.restore_polling()
+    assert setup.manual_inputs == dict.fromkeys("XYZ", 0)
+    assert setup.tiger._physical_sweep_owner is setup.session.motion
 
 
 def test_changed_height_blocks_even_the_first_row_move(setup):

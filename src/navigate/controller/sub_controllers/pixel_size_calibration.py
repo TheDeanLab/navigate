@@ -199,6 +199,8 @@ class PixelSizeCalibrationController:
                     "_camera_settings_pending",
                     "_laser_settings_pending",
                     "_stage_position_moves_pending",
+                    "_stage_servo_pending",
+                    "_stage_home_active",
                 )
             ):
                 raise ValueError("Wait for pending stage or device settings to finish.")

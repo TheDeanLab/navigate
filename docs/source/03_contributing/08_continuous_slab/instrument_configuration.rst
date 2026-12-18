@@ -137,8 +137,20 @@ physical qualification retains a maximum height span of 2 mm, including
 positioning and returns. The example
 also binds a 2 mm maximum span to physical Tiger Z through
 ``motion.axis_max_span_um``. That limit follows the motor if its scan role changes.
-The ASI adapter intersects calibrated and configured travel bounds, retains changed
-settings through failures and preserves the bounded return behavior: Cancel
+Absolute axis minimum and maximum positions are defined once in Advanced Stage
+parameters. Each physical preview copies the current stage bounds into its
+planning calibration, replacing historical bounds from the imported file.
+Changing stage bounds invalidates an existing preview; preview again before
+starting. Saved plans retain the bounds used for that acquisition so exports
+and reconstruction remain reproducible. Synthetic planning continues to use
+its calibration file's bounds. A calibration reference is a geometric origin,
+not a target, and may remain outside a newly positioned travel window.
+
+The manual Stage Limits Enabled checkbox does not bypass physical slab
+preflight or the separate per-run excursion policy. Saving Advanced Stage
+parameters preserves the selected enabled/disabled state for ordinary moves.
+The ASI adapter retains changed settings through failures and preserves the
+bounded return behavior: Cancel
 during a successful return finishes that guarded return before another sweep.
 No controller flash write is performed by profile loading or acquisition.
 
@@ -189,10 +201,11 @@ Software coverage includes profile validation, device rename/identity changes,
 NI resource conflicts, frozen previews, configuration editor round trips and
 an alternative stage/camera implementation with no ASI or DCAM attributes.
 Existing motion, stop, recovery, native row accounting and writer tests remain
-separate from physical acceptance. The initial implementation retains the native
-receiver qualification envelope of 2–8 rows and at most 600 total frames per
-batch. Configured budgets can narrow these bounds; expanding them requires
-additional implementation and qualification.
+separate from physical acceptance. Native execution partitions compatible rows
+into batches of 2–8 within ``motion.max_frames``. The historical 600-frame
+commissioning ceiling is no longer hard-coded. Larger budgets still require
+physical acceptance at the selected rate and storage destination. See
+:doc:`native_raster_qualification` for buffering and long-strip limits.
 
 
 Physical qualification, 2026-12-03

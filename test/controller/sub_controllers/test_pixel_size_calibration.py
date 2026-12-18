@@ -360,6 +360,20 @@ def test_bad_inputs_and_pending_settings_never_reserve_hardware(popup):
     assert not controller.busy and not jobs
 
 
+@pytest.mark.parametrize("pending", ["_stage_servo_pending", "_stage_home_active"])
+def test_calibration_waits_for_servo_settings_and_homing(popup, pending):
+    controller, parent, view, jobs, _ = popup
+    setattr(parent, pending, 1)
+    Controller.execute(parent, "pixel_size_calibration")
+    assert not controller.busy and not jobs
+    assert "pending stage or device settings" in view.status.get()
+    parent.update_experiment_setting.assert_not_called()
+
+    setattr(parent, pending, 0)
+    Controller.execute(parent, "pixel_size_calibration")
+    assert controller.busy and jobs
+
+
 def test_autofocus_style_channel_labels_and_bounds_validation(popup):
     controller, parent, view, jobs, _ = popup
     assert view.variables["channel"].get() == "CH1"

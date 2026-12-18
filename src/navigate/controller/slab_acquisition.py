@@ -23,6 +23,7 @@ class SlabCommandBridge:
     COMMANDS = frozenset(
         (
             "slab_calibration",
+            "slab_reference",
             "slab_preview",
             "slab_acquire",
             "slab_cancel",
@@ -53,7 +54,12 @@ class SlabCommandBridge:
         )
 
     def _dispatch(self, command: str, args: list[Any]) -> None:
-        if command in ("slab_calibration", "slab_preview", "slab_acquire"):
+        if command in (
+            "slab_calibration",
+            "slab_reference",
+            "slab_preview",
+            "slab_acquire",
+        ):
             if len(args) != 1 or not isinstance(args[0], dict):
                 raise ValueError("Slab setup must be a frozen mapping")
             token = args[0].get("request_id")
@@ -61,17 +67,22 @@ class SlabCommandBridge:
                 raise ValueError("Slab setup requires a request ID")
             if self.busy:
                 raise RuntimeError("A slab acquisition already owns the model")
-            if command == "slab_acquire":
+            if command in ("slab_acquire", "slab_reference"):
                 if self.parent.acquire_bar_controller.is_acquiring:
                     raise RuntimeError(
-                        "Stop the current acquisition before starting a slab"
+                        "Stop the current acquisition before preparing a slab"
                     )
                 if any(
                     getattr(self.parent, name, 0)
-                    for name in ("_camera_settings_pending", "_laser_settings_pending")
+                    for name in (
+                        "_camera_settings_pending",
+                        "_laser_settings_pending",
+                        "_stage_servo_pending",
+                        "_stage_home_active",
+                    )
                 ):
                     raise RuntimeError(
-                        "Wait for pending device settings before starting a slab"
+                        "Wait for pending device settings before preparing a slab"
                     )
             if token != self.request_id:
                 self._sequence = -1
@@ -176,7 +187,11 @@ class SlabCommandBridge:
                 "status": "cancelled",
                 "message": "The model confirmed that no slab acquisition is active.",
             }
-        if self.busy and payload.get("operation") in ("preview", "calibration"):
+        if self.busy and payload.get("operation") in (
+            "preview",
+            "calibration",
+            "reference",
+        ):
             return
         self._sequence = sequence
         status = payload.get("status")

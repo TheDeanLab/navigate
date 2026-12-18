@@ -76,15 +76,19 @@ must go only to the oscilloscope for this profile.
    A configuration that uses real camera/stage devices but ``daq.hardware.type:
    Synthetic`` cannot run this profile. Do not start in Virtual Devices mode.
    Close separate bench scripts and other device-control applications first.
-   With the stage stopped, use the ASI controller console to record ``J X?``,
-   ``J Y?`` and ``J Z?``, then set ``J X=0``, ``J Y=0`` and ``J Z=0`` and verify
-   zero readbacks. Close the console before opening Navigate. Preflight,
-   positioning and camera arming reject enabled manual inputs. Do not save these
-   temporary assignments to flash. See `ASI JOYSTICK documentation
-   <https://docs.asiimaging.com/commands/joystick>`_.
-   Restore the recorded input assignments only after acquisition is stopped and
-   the manual controls are known to be safe. Software ownership cannot exclude
-   motion from a joystick, another controller interface or external inputs.
+   Leave manual controls neutral. Preview reads the Tiger manual-input
+   assignments without changing them; these assignments do not indicate whether
+   a joystick is physically connected. Before each independent sweep or native
+   raster pass, **navigate** records the assignments for the selected fast, slow
+   and height motors, sets them to zero, and verifies the readbacks before moving
+   or arming the camera. It restores the exact original assignments after device
+   cleanup and any successful position return. Inputs already disabled remain
+   disabled. These temporary changes are never saved to controller flash. See
+   `ASI JOYSTICK documentation <https://docs.asiimaging.com/commands/joystick>`_.
+   Failed restoration retains device ownership for :guilabel:`Recover` and
+   attempts to disable all selected inputs again until restoration can be
+   verified. Software ownership cannot exclude changes from another controller
+   interface or external inputs.
 2. Open Window -> Continuous Slab. Load the installed commissioning calibration,
    including the current slow/height coordinates. Do not use the synthetic
    demonstration calibration: its image dimensions and axis scale differ.
@@ -92,7 +96,8 @@ must go only to the oscilloscope for this profile.
    micrometers, 10 Hz and 10 ms exposure. Leave focus commands blank. Set
    specimen bounds and slow overlap to cover multiple rows. Choose automatic
    heights, an absolute height list, or a start/end/step range. Each fast sweep
-   must contain 2 to 600 frames. Forward, reverse and Alternate rows traversal
+   must contain at least two frames and stay within the instrument's configured
+   frame budget. Forward, reverse and Alternate rows traversal
    use the same checked per-sweep acquisition path.
    The installed roles are Navigate ``z`` -> Tiger X (fast), ``y`` -> Tiger Y
    (rows), and ``z2`` -> Tiger Z (heights). Height entries are absolute
@@ -123,15 +128,18 @@ scope-only acquisition checks; optical overlap and focus remain unqualified.
 Physical row and height transitions
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Preflight checks **every sweep** against calibrated and configured travel limits
-before motion. Tiger X and Y can use their configured travel ranges. Only
+Preflight checks **every sweep** against the current Advanced Stage travel limits
+before motion. Physical previews snapshot these bounds into the plan; historical
+bounds in an imported calibration do not override them. Tiger X and Y can use their configured travel ranges. Only
 physical Tiger Z has the additional 2 mm excursion cap: the current Z position
 and every planned height must fit within a 1,999 micrometer span, leaving a
 0.5 micrometer readback guard at each end. This is an excursion limit, not a
 cumulative-distance allowance. The frozen window is checked again before each
 height transition and during its measured motion. A new run uses its current
-position and requested heights; preserve appropriate absolute Z limits in the
-commissioning calibration as well.
+position and requested heights. Define absolute Z limits in Advanced Stage
+parameters; there is no second absolute window to maintain in the calibration.
+The separate excursion cap remains enforced even when manual stage limits are
+disabled.
 
 With :guilabel:`Independent rows`, each sweep finishes, drains, closes its
 writer, validates counts, and completes cleanup before another row or height
@@ -210,9 +218,9 @@ settings:
          hardware:
            type: NI
            name: daq
-         trigger_source: /PXI1Slot4/PFI0
-         master_trigger_out_line: PXI1Slot4/port0/line2
-         camera_trigger_out_line: /PXI1Slot4/ctr0
+         trigger_source: /PXI1Slot4/PFI4
+         master_trigger_out_line: PXI1Slot4/port1/line3
+         camera_trigger_out_line: PXI1Slot4/port0/line0
          laser_port_switcher: ""
          laser_switch_state: false
          sample_rate: 100000
@@ -226,8 +234,12 @@ These DAQ fields allow the real NI device wrapper to initialize. The physical
 slab backend uses its fixed, preflight-checked routes: camera TTL on
 ``PXI1Slot4/port0/line0``, scope TTL on ``port0/line1`` and the three
 ``PXI1Slot3`` counters described in the commissioning plan. The configuration's
-``camera_trigger_out_line`` is a legacy-wrapper field, not a replacement for
-that encoder-trigger route.
+``camera_trigger_out_line`` selects the normal acquisition output; slab still
+uses its own preflight-checked program. The example selects the same camera
+line for both modes. For normal acquisition, jumper SCB-68A Connector 0 terminal
+6 (P1.3) to 40 (PFI4), leaving the encoder on PFI0 (terminal 4). The camera stays
+on terminal 2 with digital ground on 36. Stop normal acquisition before opening
+a physical slab session; both modes require exclusive ownership of the NI tasks.
 
 In this separate profile, leave unused laser, shutter, galvo, remote-focus and
 filter-wheel devices Synthetic. Laser power and on/off interfaces must also be
@@ -304,6 +316,37 @@ scope-only encoder rows/heights path.
 
 Plan traversals and shared passes
 ---------------------------------
+
+On Scheduling, :guilabel:`Additional velocity settling (ms)` controls extra
+travel at scan speed before imaging for physical ASI scans, in both independent
+row and native raster modes. The interface starts at 100 ms unless the experiment
+has a saved value. At 105 micrometers/second, 100 ms adds 10.5 micrometers of
+settling travel before imaging. Confirm the value on the instrument; the default
+does not guarantee that camera triggers will be accepted.
+Enter zero to use only the acceleration ramp. Synthetic scans do not apply it.
+
+Changing this value invalidates the preview. Preview again to check the expanded
+travel envelope before acquiring. The value is retained with the experiment and
+recorded in physical acquisition metadata. It does not change the imaging bounds
+or frame count. The instrument profile's extra travel margin reserves clearance;
+it does not command this settling travel.
+
+In a December 17, 2026 physical test with a heavier sample mount, 100 ms was
+insufficient at 75 Hz. Of 845 encoder events and camera triggers, the camera
+accepted 842 images and reported 838 exposure-feedback pulses. Hardware edge
+timestamps and camera frame timestamps localized three rejected triggers and
+four merged exposure pulses to the first second. The shortest trigger interval
+was 7.777 ms; the measured any-row exposure-feedback high duration was 9.295 ms.
+This identifies a startup timing transient, not its mechanical cause.
+
+With 1,500 ms additional settling and corrected writer-acknowledgment handling,
+the same independent-row setup completed both heights: each had 845 matching
+encoder, trigger, exposure, camera and saved-image counts. Minimum trigger
+intervals were 11.986 and 11.891 ms. All main-program travel limits remained
+enforced; cleanup and Neuroglancer/BigStitcher exports completed. This was a
+production Model/service test with scope-only illumination, not a GUI or
+illuminated specimen-quality qualification. The tested experiment retained
+1,500 ms; other instruments still require their own timing validation.
 
 The Scheduling tab offers three independent choices:
 

@@ -34,8 +34,10 @@ class NativeLineBoundaries:
     def __init__(self, rows: int, frames_per_row: int) -> None:
         if type(rows) is not int or not 2 <= rows <= 8:
             raise ValueError("Native raster supports two to eight rows per batch")
-        if type(frames_per_row) is not int or not 2 <= frames_per_row <= 600:
+        if type(frames_per_row) is not int or frames_per_row < 2:
             raise ValueError("Invalid native row length")
+        if rows * frames_per_row >= 2**32:
+            raise ValueError("Native batch exceeds its 32-bit event counter budget")
         self.rows, self.frames_per_row = rows, frames_per_row
         self.events: list[dict[str, Any]] = []
         self.samples: list[dict[str, Any]] = []

@@ -9,6 +9,7 @@ not proof of finite scan, stop, position-readback or row-boundary capabilities.
 
 from __future__ import annotations
 from abc import ABC, abstractmethod
+from math import isfinite
 from typing import Any, Callable, Mapping
 from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.sweep_contract import SweepSpec
@@ -67,6 +68,29 @@ class SlabStageAdapter(ABC):
     supports_encoder_frame_events = False
     #: bool: A fixed geometric height need not correspond to a physical motor.
     supports_fixed_height = False
+    #: bool: Adapter programs additional constant-velocity settling before imaging.
+    supports_velocity_settling = False
+    #: float: Additional pre-imaging settling time in milliseconds.
+    settling_time_ms = 0.0
+
+    def set_settling_time(self, milliseconds: float) -> None:
+        """Set the frozen motion request without hardware I/O.
+
+        Parameters
+        ----------
+        milliseconds : float
+            Finite nonnegative extra velocity-settling time before imaging.
+        """
+        if (
+            isinstance(milliseconds, bool)
+            or not isinstance(milliseconds, (int, float))
+            or not isfinite(milliseconds)
+            or milliseconds < 0
+        ):
+            raise ValueError("Additional settling time must be finite and nonnegative")
+        if milliseconds and not self.supports_velocity_settling:
+            raise ValueError("This stage adapter does not support additional settling")
+        self.settling_time_ms = float(milliseconds)
 
     @classmethod
     def resolve_stage(cls, stages: Mapping[str, Any], config: dict[str, Any]) -> Any:

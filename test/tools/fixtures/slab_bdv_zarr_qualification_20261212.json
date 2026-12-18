@@ -1,0 +1,142 @@
+{
+  "schema": "navigate.slab.bdv-zarr-qualification",
+  "date": "2026-12-12",
+  "environment": {
+    "java": "OpenJDK 21.0.13",
+    "multiview_reconstruction": "9.0.11",
+    "bigstitcher": "3.0.8",
+    "n5_zarr": "2.0.1",
+    "n5_universe": "3.0.2"
+  },
+  "methods": {
+    "synthetic_geometry": "nominal +135 degrees, both directions, 3 rows x 3 heights x 2 channels",
+    "synthetic_retained_crop_zyx": [
+      1,
+      1,
+      1
+    ],
+    "synthetic_indices": "channels 0 and 1, positions 0 through 8, timepoint 0",
+    "relocation": "entire synthetic acquisition copied to an unrelated temporary directory whose name contains spaces",
+    "pixel_reference": "independent byte-offset reads of original uncompressed frame chunks, 16 points per setup per load",
+    "transform_reference": "actual Java ViewRegistration composed model compared to saved physical affine; no resampling",
+    "real_source": "20261211",
+    "real_selection": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "real_completion_policy": "explicit skip incomplete"
+  },
+  "results": [
+    {
+      "case": "synthetic_plus135_forward",
+      "status": "passed",
+      "checks": [
+        {
+          "setups": 18,
+          "sampled_pixels": 288,
+          "max_affine_element_error_um": 0.0
+        },
+        {
+          "setups": 18,
+          "sampled_pixels": 288,
+          "max_affine_element_error_um": 0.0
+        },
+        {
+          "setups": 18,
+          "sampled_pixels": 288,
+          "max_affine_element_error_um": 0.0
+        },
+        {
+          "setups": 18,
+          "sampled_pixels": 288,
+          "max_affine_element_error_um": 0.0
+        }
+      ],
+      "load_order": [
+        "original",
+        "fiji_saved_normalized",
+        "relocated_original",
+        "relocated_fiji_saved_normalized"
+      ],
+      "original_xml_unchanged": true
+    },
+    {
+      "case": "synthetic_plus135_reverse",
+      "status": "passed",
+      "checks": [
+        {
+          "setups": 18,
+          "sampled_pixels": 288,
+          "max_affine_element_error_um": 0.0
+        },
+        {
+          "setups": 18,
+          "sampled_pixels": 288,
+          "max_affine_element_error_um": 0.0
+        },
+        {
+          "setups": 18,
+          "sampled_pixels": 288,
+          "max_affine_element_error_um": 0.0
+        },
+        {
+          "setups": 18,
+          "sampled_pixels": 288,
+          "max_affine_element_error_um": 0.0
+        }
+      ],
+      "load_order": [
+        "original",
+        "fiji_saved_normalized",
+        "relocated_original",
+        "relocated_fiji_saved_normalized"
+      ],
+      "original_xml_unchanged": true
+    },
+    {
+      "case": "acquired_plus135_four_strips",
+      "status": "passed",
+      "checks": [
+        {
+          "setups": 4,
+          "sampled_pixels": 64,
+          "max_affine_element_error_um": 0.0
+        },
+        {
+          "setups": 4,
+          "sampled_pixels": 64,
+          "max_affine_element_error_um": 0.0
+        }
+      ],
+      "load_order": [
+        "original",
+        "fiji_saved_normalized"
+      ],
+      "original_xml_unchanged": true
+    }
+  ],
+  "metadata_benchmark": {
+    "elapsed_seconds_warm_cache": 1.5641557409981033,
+    "project_metadata_bytes": 45746,
+    "project_files": 16,
+    "pixel_bytes_written": 0,
+    "source_pixel_bytes_reencoded": 0,
+    "setup_count": 4
+  },
+  "source_integrity": {
+    "original_files_unchanged_size_mtime_inode": 28954,
+    "original_small_files_sha256_unchanged": 19344,
+    "new_files": 19,
+    "new_metadata_bytes": 64524,
+    "raw_pixel_hash_scope": "All original file size/mtime/inode plus small-file hashes; no claim of full 170 GiB pixel hashing",
+    "lease_absent": true
+  },
+  "limitations": [
+    "No new microscope acquisition was performed.",
+    "No registration/fusion success or full 170 GiB checksum audit is claimed.",
+    "Single-resolution source; no pyramids or image data were generated.",
+    "Installed multiview-reconstruction 9.0.11 saved XML needs the compatibility normalizer before reopening; generated XML already uses compatible version 3.0."
+  ]
+}

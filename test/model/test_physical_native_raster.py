@@ -235,12 +235,35 @@ def test_eight_native_rows_share_bounded_buffers_during_disk_stall(
 
 
 @pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("frames", [4, 1000])
 def test_native_rows_save_global_camera_pixels_to_exact_local_coordinates(
-    tmp_path, monkeypatch, direction
+    tmp_path, monkeypatch, direction, frames
 ):
+    from navigate.tools.slab_geometry import Bounds3D, plan_slab
+
     plan = make_slab(multi=True, direction=direction)
+    plan = plan_slab(
+        replace(
+            plan.calibration,
+            axes=tuple(
+                replace(axis, limits_um=(-2000, 2000)) for axis in plan.calibration.axes
+            ),
+        ),
+        replace(plan.request, bounds=Bounds3D((0, -5, -3), (frames - 1, 5, 3))),
+    )
     backend = emulated_backend(monkeypatch)
-    options = CoordinatorOptions(ring_capacity=8, pool_capacity=4, writer_capacity=4)
+    # This verifies thousands of real threaded disk writes through deliberately
+    # small buffers, not acquisition timing. Coverage and Windows filesystem
+    # latency can exceed the production default's 60 s deadline. Keep the test
+    # bounded while leaving deadline behavior to the virtual-clock tests in
+    # test_multiview_sweep and test_sweep_coordinator.
+    options = CoordinatorOptions(
+        ring_capacity=8,
+        pool_capacity=4,
+        writer_capacity=4,
+        sweep_timeout_ns=300_000_000_000,
+        drain_timeout_ns=30_000_000_000,
+    )
     result = SweepCoordinator(
         backend, options, writer_factory=threaded_sweep_writer, allow_physical=True
     ).run_slab(
@@ -259,6 +282,7 @@ def test_native_rows_save_global_camera_pixels_to_exact_local_coordinates(
         records, checkpoint = read_attempt(attempt)
         assert checkpoint["complete"]
         sweep = plan.sweeps[index]
+        assert len(records) == frames == sweep.frame_count
         for ordinal, (record, pixels) in enumerate(records):
             assert np.all(pixels == (index % 2) * sweep.frame_count + ordinal)
             assert record["frame_ordinal"] == ordinal
@@ -273,6 +297,48 @@ def test_native_rows_save_global_camera_pixels_to_exact_local_coordinates(
         assert group["mode"] == "native_raster"
         assert group["trigger_offsets_ns"] is None
         assert group["native_global_sequence_offsets"] == [0, sweep.frame_count]
+    for session in backend.sessions:
+        assert session.trace.count("start_scan") == 1
+        copies = [
+            v[1] for v in session.trace if isinstance(v, tuple) and v[0] == "copy"
+        ]
+        assert copies == list(range(session.frame_count))
+        assert session.trace[-2:] == [("return", True), "restore_polling"]
+        assert not session._raw_receipts
+
+
+def test_split_native_batches_preserve_saved_row_identity(tmp_path, monkeypatch):
+    from navigate.tools.slab_geometry import Bounds3D, plan_slab
+
+    source = make_slab()
+    plan = plan_slab(
+        source.calibration,
+        replace(source.request, bounds=Bounds3D((0, -39, -1), (3, 39, 1))),
+    )
+    groups = native_execution_groups(plan)
+    assert [len(group) for group in groups] == [7, 6]
+    backend = emulated_backend(monkeypatch)
+    result = SweepCoordinator(
+        backend,
+        CoordinatorOptions(ring_capacity=8, pool_capacity=4, writer_capacity=4),
+        writer_factory=threaded_sweep_writer,
+        allow_physical=True,
+    ).run_slab(
+        plan,
+        tmp_path / "split",
+        "native-split",
+        confirmed_context={"native_raster_groups": [list(g) for g in groups]},
+    )
+    assert result.complete and len(backend.sessions) == 2
+    assert len(result.attempts) == 13
+    for group in groups:
+        for local_row, index in enumerate(group):
+            records, checkpoint = read_attempt(result.attempts[index])
+            assert checkpoint["complete"] and len(records) == 4
+            for ordinal, (record, pixels) in enumerate(records):
+                assert record["row_index"] == index
+                assert record["destination"]["position"] == index
+                assert np.all(pixels == local_row * 4 + ordinal)
     for session in backend.sessions:
         assert session.trace.count("start_scan") == 1
         copies = [
@@ -419,6 +485,10 @@ def test_native_service_previews_batches_and_runs_the_threaded_disk_writer(
     manifest = load_slab_manifest(tmp_path / "slab")
     assert manifest.requested_context["scan_execution"] == "native"
     assert all(item.execution_complete for item in manifest.attempts)
+    assert service._coordinator.options.ring_capacity == 32
+    assert service._coordinator.options.pool_capacity == 16
+    assert service._coordinator.options.writer_capacity == 16
+    assert service._coordinator.options.max_buffer_bytes == 1024**3
 
 
 @pytest.mark.parametrize(
@@ -444,7 +514,10 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     )
 
     env = physical_setup
+    original_inputs = {"X": 2, "Y": 3, "Z": 22}
+    env.manual_inputs.update(original_inputs)
     env.backend.motion_adapter.motion["row_speed_um_s"] = row_speed
+    env.backend.motion_adapter.set_settling_time(100)
     settling = [0.03631]
     acknowledge = env.tiger._scan_ack.side_effect
     exchange = env.tiger._scan_exchange.side_effect
@@ -511,7 +584,9 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     env.backend.native_raster = True
     session = PhysicalNativeRasterSession(env.backend, specs, 8)
     session.prepare()
+    assert env.manual_inputs == dict.fromkeys("XYZ", 0)
     assert seen[0].fast.travel_limits_mm == (-5, 5)
+    assert seen[0].fast.settling_ms == 100
     assert seen[0].slow_positions_mm == pytest.approx(
         tuple(
             (
@@ -556,7 +631,9 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     session.restore_daq()
     session.restore_stage()
     session.finalize_position(success=False)
+    assert env.manual_inputs == dict.fromkeys("XYZ", 0)
     session.restore_polling()
+    assert env.manual_inputs == original_inputs
     assert session.evidence["final_positions_um"] == {
         axis: env.tiger.get_axis_position_um(axis) for axis in "XYZ"
     }

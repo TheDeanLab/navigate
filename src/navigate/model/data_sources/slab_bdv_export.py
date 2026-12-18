@@ -22,7 +22,7 @@ import json
 import math
 import os
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
@@ -50,8 +50,9 @@ class BdvVolume:
     setup : BdvSetup
         Exported shape and complete calibration, including any crop offset.
     dtype : str
-        Exact source dtype: uint8, uint16 or float32. Conversion or quantization
-        is not performed by this writer.
+        Exact source dtype: uint8, uint16 or float32. Level-zero pixels are
+        preserved. Optional mipmaps retain this dtype and round integer means
+        to nearest even.
     read_block : callable
         Given three half-open unit-step slices in local exported ZYX indices,
         return ``(pixels, valid)`` with matching shapes. ``valid`` is boolean.
@@ -140,6 +141,191 @@ def _blocks(
                 yield parts[0], parts[1], parts[2]
 
 
+def _factors(values: Sequence[int]) -> tuple[int, int, int]:
+    """Validate one XYZ integer downsampling factor."""
+    values = tuple(values)
+    if len(values) != 3 or any(type(value) is not int or value < 1 for value in values):
+        raise ValueError("Resolution factors must contain three positive XYZ integers")
+    return values[0], values[1], values[2]
+
+
+def _level_shape(
+    shape: tuple[int, int, int], factors_zyx: tuple[int, int, int]
+) -> tuple[int, int, int]:
+    return tuple(
+        (size + factor - 1) // factor for size, factor in zip(shape, factors_zyx)
+    )
+
+
+def _average_region(
+    read: BlockReader,
+    shape: tuple[int, int, int],
+    dtype: str,
+    region: Region,
+    factors_zyx: tuple[int, int, int],
+    source_chunk: tuple[int, int, int],
+    max_buffer_bytes: int,
+    check_cancelled: Callable[[], None],
+) -> tuple[npt.NDArray[Any], npt.NDArray[np.bool_]]:
+    """Average finite valid samples directly from bounded level-zero blocks.
+
+    All-invalid cells are zero with false validity. Integer output rounds to the
+    nearest even integer. A truncated edge box averages only its existing valid
+    samples; its location retains the standard BDV regular mipmap grid.
+    """
+    output_shape = tuple(part.stop - part.start for part in region)
+    source_count = math.prod(source_chunk)
+    output_count = math.prod(output_shape)
+    itemsize = np.dtype(dtype).itemsize
+    # Includes reductions, accumulators, normalization, returned arrays and a
+    # conservative allowance for four simultaneous storage chunk caches
+    # (base image/mask and output image/mask). Reader-owned
+    # decompression caches are additional, as for the base-level export.
+    required = source_count * (itemsize * 5 + 40) + output_count * (itemsize + 32)
+    if required > max_buffer_bytes:
+        raise ValueError("Downsampling block exceeds the memory budget")
+    sums = np.zeros(output_shape, dtype=np.float64)
+    counts = np.zeros(output_shape, dtype=np.uint64)
+    lower = tuple(part.start * factor for part, factor in zip(region, factors_zyx))
+    upper = tuple(
+        min(part.stop * factor, size)
+        for part, factor, size in zip(region, factors_zyx, shape)
+    )
+    span = tuple(stop - start for start, stop in zip(lower, upper))
+    for local in _blocks(span, source_chunk):
+        check_cancelled()
+        source_region = tuple(
+            slice(part.start + start, part.stop + start)
+            for part, start in zip(local, lower)
+        )
+        pixels, valid = read(source_region)
+        expected = tuple(part.stop - part.start for part in source_region)
+        if (
+            not isinstance(pixels, np.ndarray)
+            or pixels.shape != expected
+            or pixels.dtype.name != dtype
+            or not isinstance(valid, np.ndarray)
+            or valid.shape != expected
+            or valid.dtype != np.dtype(bool)
+        ):
+            raise ValueError(
+                "Downsampling source block differs from declared shape or dtype"
+            )
+        finite_valid = valid & np.isfinite(pixels)
+        block_sums = np.where(finite_valid, pixels, 0).astype(np.float64)
+        block_counts = finite_valid.astype(np.uint64)
+        del pixels, valid, finite_valid
+        destinations = []
+        for axis, (part, factor, output) in enumerate(
+            zip(source_region, factors_zyx, region)
+        ):
+            starts = np.concatenate(
+                (
+                    [0],
+                    np.arange(
+                        factor - part.start % factor, part.stop - part.start, factor
+                    ),
+                )
+            ).astype(np.intp)
+            block_sums = np.add.reduceat(block_sums, starts, axis=axis)
+            block_counts = np.add.reduceat(block_counts, starts, axis=axis)
+            first = part.start // factor - output.start
+            destinations.append(slice(first, first + len(starts)))
+        destination = tuple(destinations)
+        sums[destination] += block_sums
+        counts[destination] += block_counts
+        del block_sums, block_counts
+    valid = counts > 0
+    np.divide(sums, counts, out=sums, where=valid)
+    if np.dtype(dtype).kind in "ui":
+        np.rint(sums, out=sums)
+    return sums.astype(dtype), valid
+
+
+def downsample_bdv_volume(
+    volume: BdvVolume,
+    factors_xyz: Sequence[int],
+    *,
+    source_chunk_shape_zyx: tuple[int, int, int] = (16, 64, 64),
+    max_buffer_bytes: int = 64 * 1024 * 1024,
+    cancelled: Callable[[], bool] | None = None,
+) -> BdvVolume:
+    """Build a bounded registration proxy with the standard mipmap placement.
+
+    Parameters
+    ----------
+    volume : BdvVolume
+        Original affine-placed source. Its pixels and metadata are not changed.
+    factors_xyz : sequence of int
+        Positive integer reduction factors in BDV column, row, plane order.
+    source_chunk_shape_zyx : tuple of int
+        Upper bound on each input read, independent of reduction factor.
+    max_buffer_bytes : int
+        Bound for temporary processing arrays, excluding reader-owned caches.
+    cancelled : callable, optional
+        Worker cancellation check between bounded source reads.
+
+    Returns
+    -------
+    BdvVolume
+        Same-dtype valid-sample block means; integer results use nearest-even
+        rounding. Its affine maps proxy centers to original block centers.
+    """
+    factors_xyz = _factors(factors_xyz)
+    source_chunk = _factors(source_chunk_shape_zyx)
+    if type(max_buffer_bytes) is not int or max_buffer_bytes < 1:
+        raise ValueError("Buffer budget must be a positive integer")
+    if cancelled is not None and not callable(cancelled):
+        raise TypeError("Cancellation must be callable")
+    if factors_xyz == (1, 1, 1):
+        return volume
+    factors = factors_xyz[::-1]
+    shape = _level_shape(volume.setup.shape_zyx, factors)
+    sampling = np.eye(4)
+    sampling[:3, :3] = np.diag(factors)
+    sampling[:3, 3] = (np.asarray(factors) - 1) / 2
+    matrix = np.asarray(volume.setup.affine_xyz_from_zyx) @ sampling
+    provenance = json.loads(volume.setup.provenance_json)
+    provenance["registration_proxy"] = {
+        "factors_xyz": list(factors_xyz),
+        "method": "finite-valid block mean; integer nearest-even rounding",
+        "source_shape_zyx": list(volume.setup.shape_zyx),
+        "source_affine_xyz_from_zyx": volume.setup.affine_xyz_from_zyx,
+    }
+    setup = replace(
+        volume.setup,
+        shape_zyx=shape,
+        affine_xyz_from_zyx=tuple(tuple(float(n) for n in row) for row in matrix),
+        provenance_json=json.dumps(provenance, allow_nan=False),
+    )
+
+    def check() -> None:
+        if cancelled is not None and cancelled():
+            raise BdvExportCancelled("Registration proxy export cancelled")
+
+    def read(region: Region) -> tuple[npt.NDArray[Any], npt.NDArray[np.bool_]]:
+        if len(region) != 3 or any(
+            part.step not in (None, 1)
+            or not isinstance(part.start, int)
+            or not isinstance(part.stop, int)
+            or not 0 <= part.start < part.stop <= size
+            for part, size in zip(region, shape)
+        ):
+            raise ValueError("Registration proxy requires bounded unit-step slices")
+        return _average_region(
+            volume.read_block,
+            volume.setup.shape_zyx,
+            volume.dtype,
+            region,
+            factors,
+            source_chunk,
+            max_buffer_bytes,
+            check,
+        )
+
+    return BdvVolume(setup, volume.dtype, read)
+
+
 @contextmanager
 def _storage_target(path: Path, storage_format: str, cache_bytes: int) -> Iterator[Any]:
     """Own one new on-disk container, closing it before publication."""
@@ -159,33 +345,73 @@ def _create_arrays(
     volume: BdvVolume,
     chunk: tuple[int, int, int],
     storage_format: str,
+    resolutions: tuple[tuple[int, int, int], ...],
 ) -> tuple[Any, Any]:
     """Create BDV storage in ZYX; N5Store serializes N5 dimensions as XYZ."""
     setup = volume.setup
     if storage_format == "hdf5":
         group = target.create_group(f"s{setup.setup_id:02d}")
         group.attrs["dataType"] = volume.dtype
-        group.create_dataset("resolutions", data=np.ones((1, 3), dtype=np.float64))
         group.create_dataset(
-            "subdivisions", data=np.array([chunk[::-1]], dtype=np.int32)
+            "resolutions", data=np.asarray(resolutions, dtype=np.float64)
         )
-        path = f"t00000/s{setup.setup_id:02d}/0/cells"
-        options = {"compression": "gzip", "compression_opts": 1}
+        group.create_dataset(
+            "subdivisions",
+            data=np.array(
+                [
+                    tuple(
+                        min(a, b)
+                        for a, b in zip(
+                            chunk, _level_shape(setup.shape_zyx, factor[::-1])
+                        )
+                    )[::-1]
+                    for factor in resolutions
+                ],
+                dtype=np.int32,
+            ),
+        )
     else:
         group = target.create_group(f"setup{setup.setup_id}")
         group.attrs.update(
-            {"dataType": volume.dtype, "downsamplingFactors": [[1, 1, 1]]}
+            {
+                "dataType": volume.dtype,
+                "downsamplingFactors": [list(f) for f in resolutions],
+            }
         )
-        path = f"setup{setup.setup_id}/timepoint0/s0"
+    return _create_level_arrays(target, volume, chunk, storage_format, 0, (1, 1, 1))
+
+
+def _create_level_arrays(
+    target: Any,
+    volume: BdvVolume,
+    chunk: tuple[int, int, int],
+    storage_format: str,
+    level: int,
+    factors_xyz: tuple[int, int, int],
+) -> tuple[Any, Any]:
+    """Create one image level and its auxiliary validity array."""
+    setup = volume.setup
+    shape = _level_shape(setup.shape_zyx, factors_xyz[::-1])
+    chunk = tuple(min(a, b) for a, b in zip(chunk, shape))
+    if storage_format == "hdf5":
+        path = f"t00000/s{setup.setup_id:02d}/{level}/cells"
+        options = {"compression": "gzip", "compression_opts": 1}
+    else:
+        path = f"setup{setup.setup_id}/timepoint0/s{level}"
         options = {"compressor": GZip(level=1)}
     cells = target.create_dataset(
-        path, shape=setup.shape_zyx, chunks=chunk, dtype=volume.dtype, **options
+        path, shape=shape, chunks=chunk, dtype=volume.dtype, **options
     )
     if storage_format == "n5":
-        cells.attrs["downsamplingFactors"] = [1, 1, 1]
+        cells.attrs["downsamplingFactors"] = list(factors_xyz)
+    validity_path = (
+        f"navigate/validity/s{setup.setup_id:02d}"
+        if level == 0
+        else f"navigate/validity_levels/s{setup.setup_id:02d}/{level}"
+    )
     validity = target.create_dataset(
-        f"navigate/validity/s{setup.setup_id:02d}",
-        shape=setup.shape_zyx,
+        validity_path,
+        shape=shape,
         chunks=chunk,
         dtype=np.uint8,
         **options,
@@ -219,6 +445,7 @@ def export_slab_bdv(
     storage_format: str = "hdf5",
     source_context: Mapping[str, Any] | None = None,
     chunk_shape_zyx: tuple[int, int, int] = (16, 64, 64),
+    resolution_factors_xyz: Sequence[tuple[int, int, int]] = ((1, 1, 1),),
     max_buffer_bytes: int = 64 * 1024 * 1024,
     cancelled: Callable[[], bool] | None = None,
     progress: Callable[[dict[str, Any]], None] | None = None,
@@ -242,8 +469,14 @@ def export_slab_bdv(
         failed/incomplete attempts when exporting an explicitly allowed subset.
     chunk_shape_zyx : tuple of int, optional
         Maximum source-read and HDF5 chunk dimensions. Edge chunks are clipped.
+    resolution_factors_xyz : sequence of tuple of int, optional
+        Absolute XYZ integer mipmap reductions, beginning with (1, 1, 1).
+        Successive levels must be componentwise nondecreasing and distinct.
+        Lower resolutions use finite valid-sample means directly from level zero;
+        integer pixels are rounded to nearest even. Source pixels are unchanged.
     max_buffer_bytes : int, optional
-        Bound for two pixel chunks, two boolean chunks and two HDF5 chunk caches.
+        Bound for image processing arrays and the active HDF5 chunk caches.
+        Optional mipmaps include float64 accumulators and integer sample counts.
         HDF5 metadata and source-reader caches are additional overhead.
     cancelled : callable, optional
         Checked before each read and before publication. Native file I/O cannot
@@ -259,6 +492,18 @@ def export_slab_bdv(
     """
     if storage_format not in ("hdf5", "n5"):
         raise ValueError("Unknown BDV storage format")
+    resolutions = tuple(_factors(factors) for factors in resolution_factors_xyz)
+    if not resolutions or resolutions[0] != (1, 1, 1) or len(resolutions) > 32:
+        raise ValueError(
+            "Resolution levels must start at (1, 1, 1) and contain at most 32 levels"
+        )
+    if any(
+        current == previous or any(a < b for a, b in zip(current, previous))
+        for previous, current in zip(resolutions, resolutions[1:])
+    ):
+        raise ValueError(
+            "Resolution levels must be distinct and componentwise increasing"
+        )
     data_name = "data.h5" if storage_format == "hdf5" else "data.n5"
     volumes = tuple(volumes)
     if not volumes or any(not isinstance(volume, BdvVolume) for volume in volumes):
@@ -311,6 +556,11 @@ def export_slab_bdv(
     )
     if any(size > max_buffer_bytes for size in chunk_bytes):
         raise ValueError("Requested BDV chunk exceeds the memory budget")
+    if len(resolutions) > 1 and any(
+        math.prod(chunk) * (6 * np.dtype(volume.dtype).itemsize + 72) > max_buffer_bytes
+        for chunk, volume in zip(chunks, volumes)
+    ):
+        raise ValueError("Requested BDV pyramid chunk exceeds the memory budget")
     metadata = {
         "schema": "navigate.slab_bdv_export",
         "schema_version": 1,
@@ -321,7 +571,11 @@ def export_slab_bdv(
         "array_order": "ZYX",
         "world_axes": ["x", "y", "z"],
         "world_unit": "um",
-        "format_profile": f"bdv.{storage_format} typed single-resolution",
+        "format_profile": f"bdv.{storage_format} typed "
+        + ("single-resolution" if len(resolutions) == 1 else "multiresolution"),
+        "resolution_factors_xyz": [list(f) for f in resolutions],
+        "mipmap_method": "finite-valid level-zero block mean; integer nearest-even rounding",
+        "mipmap_center_convention": "base_index = factor * level_index + (factor - 1) / 2",
         "compression": {"type": "gzip", "level": 1},
         f"{storage_format}_file": data_name,
         "xml_file": "dataset.xml",
@@ -373,8 +627,9 @@ def export_slab_bdv(
     try:
         _atomic_bytes(state_path, _json_bytes(metadata))
         check_cancelled()
-        # Each of the two open chunked datasets has its own raw-data cache.
-        # The smallest pixel chunk bounds both caches for every source dtype.
+        # Each open chunked dataset has its own raw-data cache: two at base
+        # level and four while writing one mipmap. The smallest pixel chunk
+        # bounds every cache for all source dtypes.
         cache_bytes = max(
             1,
             min(
@@ -388,7 +643,9 @@ def export_slab_bdv(
             for volume, chunk in zip(volumes, chunks):
                 setup = volume.setup
                 check_cancelled()
-                cells, validity = _create_arrays(target, volume, chunk, storage_format)
+                cells, validity = _create_arrays(
+                    target, volume, chunk, storage_format, resolutions
+                )
                 for region in _blocks(setup.shape_zyx, chunk):
                     check_cancelled()
                     pixels, valid = volume.read_block(region)
@@ -415,6 +672,41 @@ def export_slab_bdv(
                     del pixels, valid
                     written += 1
                     report()
+                for level, factors in enumerate(resolutions[1:], start=1):
+                    check_cancelled()
+                    reduced, reduced_validity = _create_level_arrays(
+                        target, volume, chunk, storage_format, level, factors
+                    )
+                    level_shape = _level_shape(setup.shape_zyx, factors[::-1])
+                    level_chunk = tuple(min(a, b) for a, b in zip(chunk, level_shape))
+
+                    def read_base(
+                        region: Region,
+                    ) -> tuple[npt.NDArray[Any], npt.NDArray[np.bool_]]:
+                        return np.asarray(cells[region]), np.asarray(
+                            validity[region], dtype=bool
+                        )
+
+                    for region in _blocks(level_shape, level_chunk):
+                        pixels, valid = _average_region(
+                            read_base,
+                            setup.shape_zyx,
+                            volume.dtype,
+                            region,
+                            factors[::-1],
+                            chunk,
+                            max_buffer_bytes,
+                            check_cancelled,
+                        )
+                        check_cancelled()
+                        reduced[region] = pixels
+                        reduced_validity[region] = valid
+                        del pixels, valid
+                        written += 1
+                        report()
+                    if storage_format == "hdf5":
+                        reduced.id.close()
+                        reduced_validity.id.close()
                 if storage_format == "hdf5":
                     target.flush()
                 completed.append(setup.setup_id)

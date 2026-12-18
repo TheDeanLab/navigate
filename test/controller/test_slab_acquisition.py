@@ -59,6 +59,44 @@ def run_job(jobs, ui_calls):
         callback(*args)
 
 
+def test_reference_capture_routes_on_model_worker_without_acquisition_lock(bridge):
+    value, parent, jobs, ui_calls = bridge
+    setup = {"request_id": "reference", "calibration": {"axes": []}}
+    value.dispatch("slab_reference", setup)
+    setup["calibration"]["axes"].append("edited")
+    assert not value.busy
+    parent.model.run_command.assert_not_called()
+    parent.model.run_command.return_value = dict(
+        request_id="reference",
+        sequence=1,
+        operation="reference",
+        status="calibration",
+        calibration={"axes": []},
+    )
+    run_job(jobs, ui_calls)
+    parent.model.run_command.assert_called_once_with(
+        "slab_reference", {"request_id": "reference", "calibration": {"axes": []}}
+    )
+    parent.continuous_slab_controller.handle_status.assert_called_once()
+    parent.set_mode_of_sub.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "pending", ["is_acquiring", "_camera_settings_pending", "_laser_settings_pending"]
+)
+def test_reference_capture_rejects_active_acquisition_or_pending_device_changes(
+    bridge, pending
+):
+    value, parent, jobs, _ = bridge
+    if pending == "is_acquiring":
+        parent.acquire_bar_controller.is_acquiring = True
+    else:
+        setattr(parent, pending, 1)
+    with pytest.raises(RuntimeError):
+        value.dispatch("slab_reference", {"request_id": "reference"})
+    assert not jobs
+
+
 def status(sequence=1, state="running", **changes):
     return {
         "request_id": "request",
@@ -110,6 +148,7 @@ def test_image_feedback_failure_cannot_interrupt_status_or_release(bridge):
         "update_setting",
         "camera_advanced_settings",
         "laser_advanced_settings",
+        "stage_servo_settings",
         "load_feature",
     ],
 )
@@ -134,13 +173,17 @@ def test_stop_commands_route_only_to_slab_cancel(bridge, command):
     assert value.busy and not value.recovery_required
 
 
-def test_legacy_acquisition_or_pending_settings_rejects_new_slab(bridge):
+@pytest.mark.parametrize(
+    "pending",
+    ["_camera_settings_pending", "_laser_settings_pending", "_stage_servo_pending"],
+)
+def test_legacy_acquisition_or_pending_settings_rejects_new_slab(bridge, pending):
     value, parent, jobs, _ = bridge
     parent.acquire_bar_controller.is_acquiring = True
     with pytest.raises(RuntimeError, match="current acquisition"):
         value.dispatch("slab_acquire", {"request_id": "request"})
     parent.acquire_bar_controller.is_acquiring = False
-    parent._camera_settings_pending = 1
+    setattr(parent, pending, 1)
     with pytest.raises(RuntimeError, match="pending device"):
         value.dispatch("slab_acquire", {"request_id": "request"})
     assert not value.busy and jobs == []

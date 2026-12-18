@@ -424,7 +424,9 @@ class ASIScanMixin:
             )
             actual = dict(self._scan_values(caps, "SCANR", "XYZ"))
             self._check_values(
-                actual, {"X": float(start), "Y": float(end), "Z": float(divider)}
+                actual,
+                {"X": float(start), "Y": float(end), "Z": float(divider)},
+                command="SCANR",
             )
 
     def scanv(
@@ -463,7 +465,11 @@ class ASIScanMixin:
         with self.scan_transaction():
             caps = self._legacy_scan_target(axis)
             self._scan_ack(f"{caps.card_address or ''}SCANV {fields}")
-            self._check_values(dict(self._scan_values(caps, "SCANV", "XYZF")), values)
+            self._check_values(
+                dict(self._scan_values(caps, "SCANV", "XYZF")),
+                values,
+                command="SCANV",
+            )
 
     def start_scan(self, axis: str, is_single_axis_scan: bool | None = True) -> None:
         """Select the actual fast axis and start using family-specific syntax.
@@ -531,10 +537,28 @@ class ASIScanMixin:
         return state
 
     @staticmethod
-    def _check_values(actual: dict[str, float], expected: dict[str, float]) -> None:
+    def _check_values(
+        actual: dict[str, float],
+        expected: dict[str, float],
+        *,
+        command: str | None = None,
+    ) -> None:
+        """Verify settings while allowing scan endpoint reporting roundoff.
+
+        SCANR/SCANV X and Y are millimeters. Allow half of the observed
+        five-decimal-place readback increment (0.005 micrometers), plus a
+        floating-point boundary allowance. Use an absolute bound so moving
+        farther from zero cannot hide larger errors. This is a reporting
+        tolerance, not a stage positioning tolerance or a change to the plan.
+        Other fields retain their existing checks.
+        """
         for key, value in expected.items():
+            endpoint = command in ("SCANR", "SCANV") and key in ("X", "Y")
             if key not in actual or not math.isclose(
-                actual[key], value, rel_tol=1e-8, abs_tol=1e-9
+                actual[key],
+                value,
+                rel_tol=0.0 if endpoint else 1e-8,
+                abs_tol=5e-6 + 1e-12 if endpoint else 1e-9,
             ):
                 raise ScanError(
                     f"ASI readback mismatch for {key}: expected {value}, "
@@ -772,6 +796,7 @@ class PreparedScan:
                 )
             ),
             values,
+            command=command,
         )
 
     def _configure(self) -> None:
@@ -845,6 +870,7 @@ class PreparedScan:
                         )
                     ),
                     expected,
+                    command=command,
                 )
             self._verify_encoder_pulse_count()
             # Mark before the write: a lost acknowledgement must never cause a

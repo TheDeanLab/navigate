@@ -474,6 +474,24 @@ class Model:
             self._stage_position_monitor.start()
 
     @suspend_stage_polling
+    def stage_servo_settings(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Route idle servo operations on existing stage connections.
+
+        Parameters
+        ----------
+        request : dict
+            Selection, operation and fresh settings revision from the popup.
+
+        Returns
+        -------
+        dict
+            Confirmed settings or an actionable error; never starts motion.
+        """
+        from navigate.model.stage_servo_settings import stage_servo_settings
+
+        return stage_servo_settings(self, request)
+
+    @suspend_stage_polling
     def laser_advanced_settings(self, request: dict) -> dict:
         """Read or change laser settings while acquisition is idle.
 
@@ -1227,6 +1245,7 @@ class Model:
                     **native_options,
                     instrument=settings["instrument"],
                     operating_point=settings["operating_point"],
+                    settling_time_ms=settings.get("settling_time_ms", 0.0),
                     camera=microscope.camera,
                     stage=stage,
                     daq=microscope.daq,
@@ -1245,7 +1264,12 @@ class Model:
                 preview_queue=getattr(self, "slab_preview_queue", None),
             )
             self._slab_service = service
-        if command in ("slab_preview", "slab_acquire", "slab_calibration"):
+        if command in (
+            "slab_preview",
+            "slab_acquire",
+            "slab_calibration",
+            "slab_reference",
+        ):
             if service.busy:
                 raise RuntimeError("A slab is active or requires recovery")
             scopes = (
@@ -1267,6 +1291,12 @@ class Model:
                 )
             ):
                 raise RuntimeError("Stop acquisition and finish device changes first")
+        if command == "slab_reference":
+            if settings.get("microscope") != self.active_microscope_name:
+                raise ValueError("Microscope changed. Reopen Continuous Slab first")
+            return service.capture_reference(
+                settings, lambda: self.get_stage_position(require_fresh=True)
+            )
         if command == "slab_calibration":
             return service.import_calibration(settings)
         if command == "slab_preview":
@@ -1320,6 +1350,7 @@ class Model:
             "slab_recover",
             "slab_status",
             "slab_calibration",
+            "slab_reference",
         ):
             settings = args[0] if args else None
             try:
@@ -1745,7 +1776,9 @@ class Model:
         """
         Model._require_slab_idle(self)
         microscope = self.microscopes[microscope_name]
-        microscope.update_stage_limits()
+        microscope.update_stage_limits(
+            self.configuration["experiment"]["StageParameters"]["limits"]
+        )
 
     @suspend_stage_polling
     def stop_stage(self, *, cancel_resolution_change: bool = True) -> None:
@@ -3081,11 +3114,17 @@ class Model:
 
     def terminate(self) -> None:
         """Terminate the model."""
+        from navigate.model.devices.stage.servo import StageServoSettings
+
         slab = getattr(self, "_slab_service", None)
         if slab is not None:
             slab.cancel()
             if not slab.join(timeout=5.0):
                 raise RuntimeError("Slab cleanup is unresolved; devices remain owned")
+        for scope in (*self.microscopes.values(), *self.virtual_microscopes.values()):
+            for stage in {id(s): s for s in scope.stages.values()}.values():
+                if isinstance(stage, StageServoSettings):
+                    stage.finish_hardware_home()
         monitor = getattr(self, "_stage_position_monitor", None)
         if monitor is not None:
             monitor.close()

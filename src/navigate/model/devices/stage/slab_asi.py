@@ -20,11 +20,68 @@ from navigate.model.sweep_contract import SweepSpec
 from navigate.tools.slab_geometry import SlabPlan, SweepPlan
 
 
+def _height_travel_window(
+    targets: list[float], current: float, configured_span: float, label: str
+) -> tuple[float, float]:
+    """Validate planned travel and include the current readback within tolerance.
+
+    The configured span reserves 0.5 µm at each end for positioning. Planned
+    targets must fit the remaining allowance exactly. Only the current readback
+    may extend that span by 0.5 µm. Retain padding around targets and readback
+    when space permits; clip only surplus readback padding at the span limit
+    so the frozen window never exceeds the configured span.
+
+    Parameters
+    ----------
+    targets : list[float]
+        Planned absolute height targets in micrometers.
+    current : float
+        Current absolute height readback in micrometers.
+    configured_span : float
+        Maximum frozen window width, including positioning margins.
+    label : str
+        Height role or physical-axis name for validation errors.
+
+    Returns
+    -------
+    tuple[float, float]
+        Inclusive lower and upper limits of the frozen travel window.
+    """
+    tolerance = 0.5
+    allowance = configured_span - 2 * tolerance
+    if not targets or not all(math.isfinite(v) for v in [current, *targets]):
+        raise ValueError(
+            f"{label} travel requires finite targets and current readback; "
+            f"current readback {current:g} µm, configured travel allowance "
+            f"{allowance:g} µm (window {configured_span:g} µm)"
+        )
+    lower, upper = min(targets), max(targets)
+    planned_span = upper - lower
+    actual_span = max(upper, current) - min(lower, current)
+    if planned_span > allowance or actual_span > allowance + tolerance:
+        raise ValueError(
+            f"{label} travel exceeds the configured allowance: planned span "
+            f"{planned_span:.9g} µm, span including current readback {actual_span:.9g} µm; "
+            f"configured travel allowance {allowance:g} µm "
+            f"(window {configured_span:g} µm, readback tolerance ±{tolerance:g} µm). "
+            f"Targets {lower:.9g} to {upper:.9g} µm; current readback {current:.9g} µm."
+        )
+    window_lower = min(lower, current) - tolerance
+    window_upper = max(upper, current) + tolerance
+    if window_upper - window_lower > configured_span:
+        if current < lower:
+            window_lower = window_upper - configured_span
+        else:
+            window_upper = window_lower + configured_span
+    return window_lower, window_upper
+
+
 class ASISlabStageAdapter(SlabStageAdapter):
     """Use the existing ASI connection; preserve controller-wide ownership."""
 
     supports_native_raster = True
     supports_encoder_frame_events = True
+    supports_velocity_settling = True
     _ownership_lock = threading.RLock()
 
     def __init__(
@@ -79,6 +136,17 @@ class ASISlabStageAdapter(SlabStageAdapter):
             plan.calibration.encoder_step_um or 0, quantum, rel_tol=1e-9
         ):
             raise ValueError("Instrument encoder scale disagrees with calibration")
+        if native:
+            for sweep in plan.sweeps:
+                if sweep.frame_count > 65_534:
+                    # The ENC_INT_2 staging guard enforces the same firmware
+                    # bound. Check it before any preparation can move axes;
+                    # geometry-only planning may still describe longer strips.
+                    raise ValueError(
+                        f"ASI native row {sweep.row_index} requires "
+                        f"{sweep.frame_count} frames; the ENC_INT_2 firmware "
+                        "limit is 65534 frames per row"
+                    )
         caps = self.tiger.discover_scan_capabilities(
             self.fast, encoder_output=self.encoder_output, encoder_axis=self.fast
         )
@@ -97,18 +165,17 @@ class ASISlabStageAdapter(SlabStageAdapter):
                     "ASI native rows require compatible motor axes on one card"
                 )
         self._all_axes_idle()
-        self._manual_inputs_disabled()
+        # Preview is read-only. Preparation will snapshot and disable inputs
+        # after claiming the controller, before positioning or camera arming.
+        self._manual_input_assignments()
         self._corrections()
         for sweep in plan.sweeps:
             self._validate_targets(plan, sweep)
         height = self.tiger.get_axis_position_um(self.height)
         heights = [height, *(s.height_um for s in plan.sweeps)]
-        if (
-            not all(math.isfinite(v) for v in heights)
-            or max(heights) - min(heights) > self.motion["max_height_span_um"] - 1
-        ):
-            raise ValueError("Height travel exceeds the configured span (2 mm maximum)")
-        window = (min(heights) - 0.5, max(heights) + 0.5)
+        window = _height_travel_window(
+            heights[1:], height, self.motion["max_height_span_um"], "Height"
+        )
         if self.height_window_um is not None and not all(
             self.height_window_um[0] <= h <= self.height_window_um[1] for h in heights
         ):
@@ -132,7 +199,9 @@ class ASISlabStageAdapter(SlabStageAdapter):
                         sweep.signed_step_um,
                     )
                     margin = (
-                        sweep.speed_um_s / 1000 * self.motion["acceleration_ms"]
+                        sweep.speed_um_s
+                        / 1000
+                        * (self.motion["acceleration_ms"] + self.settling_time_ms)
                         + self.motion["extra_margin_um"]
                     )
                     values.extend(
@@ -146,19 +215,25 @@ class ASISlabStageAdapter(SlabStageAdapter):
                     values.extend((sweep.slow_um - margin, sweep.slow_um + margin))
                 elif axis == self.height:
                     values.append(sweep.height_um)
-            if (
+            if axis == self.height:
+                window = _height_travel_window(
+                    values[1:], values[0], span, f"Physical {axis}"
+                )
+            elif (
                 not all(math.isfinite(v) for v in values)
                 or max(values) - min(values) > span - 1
             ):
                 raise ValueError(
                     f"Physical {axis} travel exceeds its configured maximum span"
                 )
+            else:
+                window = (min(values) - 0.5, max(values) + 0.5)
             old = self.axis_windows_um.get(axis)
             if old is not None and not all(old[0] <= v <= old[1] for v in values):
                 raise ValueError(
                     f"Physical {axis} moved outside the frozen travel window"
                 )
-            self.axis_windows_um[axis] = old or (min(values) - 0.5, max(values) + 0.5)
+            self.axis_windows_um[axis] = old or window
 
     def check_position(self, axis: str, position: float) -> None:
         """Enforce declared physical-axis windows during moves and readbacks."""
@@ -204,13 +279,23 @@ class ASISlabStageAdapter(SlabStageAdapter):
             if self.tiger._scan_exchange(f"RS {axis}?") != ":A N":
                 raise RuntimeError(f"Tiger {axis} is busy or unreadable")
 
+    def _manual_input_assignments(self) -> dict[str, int]:
+        """Read restorable manual-input assignments, not joystick presence."""
+        assignments = {}
+        with self.tiger.scan_transaction():
+            for axis in self.axes:
+                value = number_assignment(self.tiger._scan_exchange(f"J {axis}?"), axis)
+                if not math.isfinite(value) or not value.is_integer():
+                    raise RuntimeError(f"Invalid Tiger {axis} joystick assignment")
+                assignments[axis] = int(value)
+        return assignments
+
     def _manual_inputs_disabled(self) -> None:
-        """Require manual motion sources to be disabled for exclusive scans."""
-        for axis in self.axes:
-            value = number_assignment(self.tiger._scan_exchange(f"J {axis}?"), axis)
+        """Verify manual motion sources remain disabled for exclusive scans."""
+        for axis, value in self._manual_input_assignments().items():
             if value != 0:
                 raise RuntimeError(
-                    f"Disable Tiger {axis} joystick input before physical slab acquisition"
+                    f"Tiger {axis} joystick input is not disabled for physical slab acquisition"
                 )
 
     def _limits(self, plan: SlabPlan, role: str) -> tuple[float, float]:
@@ -236,7 +321,9 @@ class ASISlabStageAdapter(SlabStageAdapter):
         )
         lo, hi = self._limits(plan, roles.fast)
         margin = (
-            sweep.speed_um_s / 1000 * self.motion["acceleration_ms"]
+            sweep.speed_um_s
+            / 1000
+            * (self.motion["acceleration_ms"] + self.settling_time_ms)
             + self.motion["extra_margin_um"]
         )
         if not all(math.isfinite(v) for v in (sweep.fast_start_um, end)) or (
@@ -266,6 +353,7 @@ class ASISlabMotion(SlabMotionSession):
         self._natural = self._returned = False
         self._position_speed_saved = None
         self._transition_saved = {}
+        self._manual_inputs_saved: dict[str, int] = {}
         self._check_cancel = lambda: None
         self.allow_return = False
 
@@ -343,7 +431,7 @@ class ASISlabMotion(SlabMotionSession):
             self.tiger._physical_sweep_owner = self
             self._claimed = True
         b._all_axes_idle()
-        b._manual_inputs_disabled()
+        self._disable_manual_inputs()
         b._corrections()
         self._verify_stationary()
         self.origin_um = self.tiger.get_axis_position_um(self.fast)
@@ -411,12 +499,14 @@ class ASISlabMotion(SlabMotionSession):
                 abs(sweep.signed_step_um) / b.plan.calibration.encoder_step_um
             ),
             acceleration_ms=self.motion["acceleration_ms"],
-            settling_ms=0,
+            settling_ms=b.settling_time_ms,
             extra_margin_mm=self.motion["extra_margin_um"] / 1000,
             expected_encoder_pulses=sweep.frame_count,
         )
         margin_um = (
-            sweep.speed_um_s / 1000 * self.motion["acceleration_ms"]
+            sweep.speed_um_s
+            / 1000
+            * (self.motion["acceleration_ms"] + b.settling_time_ms)
             + self.motion["extra_margin_um"]
         )
         low, high = sorted((sweep.fast_start_um, end))
@@ -457,6 +547,61 @@ class ASISlabMotion(SlabMotionSession):
             if now >= deadline:
                 raise TimeoutError("Stationary motor position unconfirmed")
             time.sleep(0.01)
+
+    def _disable_manual_inputs(self) -> None:
+        """Snapshot all selected inputs before any temporary assignment write."""
+        with self.tiger.scan_transaction():
+            self._manual_inputs_saved = self.backend._manual_input_assignments()
+            self.evidence["manual_inputs"] = {
+                "saved_assignments": dict(self._manual_inputs_saved),
+            }
+            for axis, value in self._manual_inputs_saved.items():
+                if value != 0:
+                    self.tiger._scan_ack(f"J {axis}=0")
+            self.backend._manual_inputs_disabled()
+            self.evidence["manual_inputs"]["disabled_verified"] = True
+
+    def _restore_manual_inputs(self) -> None:
+        """Restore exact assignments at release; retain the snapshot on failure."""
+        if not self._manual_inputs_saved:
+            return
+        if not self._stage_stopped:
+            raise RuntimeError("Confirm motor stop before restoring joystick inputs")
+        if getattr(self.tiger, "_physical_sweep_owner", None) is not self:
+            raise RuntimeError("Joystick restoration requires the original stage owner")
+        with self.tiger.scan_transaction():
+            try:
+                current = self.backend._manual_input_assignments()
+                for axis, value in self._manual_inputs_saved.items():
+                    if current[axis] != value:
+                        self.tiger._scan_ack(f"J {axis}={value}")
+                restored = self.backend._manual_input_assignments()
+                if restored != self._manual_inputs_saved:
+                    raise RuntimeError("Tiger joystick restoration readback mismatch")
+            except Exception as error:
+                # A partial restoration must not invite manual motion while
+                # cleanup remains unresolved. Keep every original assignment
+                # for recovery, including writes whose acknowledgements failed.
+                failures = []
+                for axis in self._manual_inputs_saved:
+                    try:
+                        self.tiger._scan_ack(f"J {axis}=0")
+                    except Exception as disable_error:
+                        failures.append(f"{axis}: {disable_error}")
+                try:
+                    self.backend._manual_inputs_disabled()
+                except Exception as verify_error:
+                    failures.append(str(verify_error))
+                detail = (
+                    "; disabling inputs also failed: " + "; ".join(failures)
+                    if failures
+                    else ""
+                )
+                raise RuntimeError(
+                    f"Tiger joystick restoration failed: {error}{detail}"
+                ) from error
+            self.evidence["manual_inputs"]["restored_assignments"] = restored
+            self._manual_inputs_saved.clear()
 
     def stop(self, *, natural: bool) -> None:
         self._natural = natural
@@ -691,7 +836,7 @@ class ASISlabMotion(SlabMotionSession):
             fast=replace(
                 program.fast,
                 acceleration_ms=self.motion["acceleration_ms"],
-                settling_ms=0,
+                settling_ms=self.backend.settling_time_ms,
                 extra_margin_mm=self.motion["extra_margin_um"] / 1000,
                 travel_limits_mm=tuple(
                     v / 1000
@@ -845,6 +990,7 @@ class ASISlabMotion(SlabMotionSession):
                 axis: self.tiger.get_axis_position_um(axis)
                 for axis in self.backend.axes
             }
-        with self.backend._ownership_lock:
+        with self.backend._ownership_lock, self.tiger.scan_transaction():
+            self._restore_manual_inputs()
             if getattr(self.tiger, "_physical_sweep_owner", None) is self:
                 del self.tiger._physical_sweep_owner

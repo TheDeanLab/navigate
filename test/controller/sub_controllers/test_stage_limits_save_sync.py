@@ -1,0 +1,92 @@
+"""Exercise the Advanced Stage save path without a display or real devices."""
+
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+import tkinter as tk
+
+import pytest
+
+from navigate.controller.controller import Controller
+from navigate.controller.sub_controllers.stages_advanced import (
+    AdvancedStageParametersController,
+)
+from navigate.model.devices.stage.synthetic import SyntheticStage
+from navigate.model.microscope import Microscope
+from navigate.model.model import Model
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_checkbox_driver_and_saved_bounds_agree_after_save(
+    tmp_path: Path, enabled: bool
+) -> None:
+    """Run real popup/router/save methods with queued RPCs and a synthetic stage."""
+    configuration = {
+        "configuration": {
+            "microscopes": {
+                "test": {
+                    "stage": {
+                        "hardware": {"axes": ["z"], "axes_mapping": ["Z"]},
+                        "z_min": -20,
+                        "z_max": -10,
+                    }
+                }
+            }
+        },
+        "experiment": {"StageParameters": {"limits": True}},
+    }
+    stage = SyntheticStage("test", None, configuration)
+    microscope = Microscope.__new__(Microscope)
+    microscope.configuration = configuration
+    microscope.microscope_name = "test"
+    microscope.stages_list = [(stage, ["z"])]
+    model = SimpleNamespace(
+        configuration=configuration, microscopes={"test": microscope}
+    )
+    queue = []
+
+    def submit(*, target, args=(), **kwargs):
+        queue.append(lambda: target(*args))
+
+    def flush():
+        while queue:
+            queue.pop(0)()
+
+    parent = SimpleNamespace(
+        configuration=configuration,
+        configuration_path=str(tmp_path / "configuration.yaml"),
+        manager=SimpleNamespace(dict=dict, list=list),
+        configuration_controller=SimpleNamespace(
+            microscope_name="test", update_configuration=Mock()
+        ),
+        stage_controller=SimpleNamespace(stage_limits=True, initialize=Mock()),
+        channels_tab_controller=SimpleNamespace(update_stack_position_limits=Mock()),
+        _refresh_autofocus_bounds=Mock(),
+        threads_pool=SimpleNamespace(createThread=submit),
+        model=SimpleNamespace(
+            run_command=lambda command, flag: microscope.update_stage_limits(flag)
+        ),
+        menu_controller=SimpleNamespace(disable_stage_limits=Mock()),
+        update_stage_limits=lambda name: Model.update_stage_limits(model, name),
+    )
+    parent.execute = lambda command, *args: Controller.execute(parent, command, *args)
+    popup = AdvancedStageParametersController.__new__(AdvancedStageParametersController)
+    popup.parent_controller = parent
+    popup.current_microscope = "test"
+    popup.stage_dict = {**stage.stage_configuration, "z_min": -5, "z_max": 5}
+    popup.view = SimpleNamespace(
+        enable_stage_limits_var=tk.BooleanVar(master=tk.Tcl(), value=enabled)
+    )
+
+    popup.toggle_limits()
+    flush()
+    popup.save_stage_parameters()
+    flush()
+
+    assert popup.view.enable_stage_limits_var.get() is enabled
+    assert parent.stage_controller.stage_limits is enabled
+    assert stage.stage_limits is enabled
+    assert configuration["experiment"]["StageParameters"]["limits"] is enabled
+    assert (stage.z_min, stage.z_max) == (-5, 5)
+    assert stage.get_abs_position("z", 6) == (-1e50 if enabled else 6)
+    assert Path(parent.configuration_path).exists()

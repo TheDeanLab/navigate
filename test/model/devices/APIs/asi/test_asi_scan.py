@@ -28,6 +28,7 @@ class ScanSerial:
         self.ms2000 = ms2000
         self.unlabeled_scan = False
         self.mask_disabled_slow_positions = False
+        self.scan_endpoint_decimal_places = None
         self.module = module
         self.version = "v3.45" if not ms2000 else "Version: USB-9.52"
         self.commands = []
@@ -186,7 +187,15 @@ class ScanSerial:
                     ).encode("ascii")
                 ]
             result = ":A " + " ".join(
-                f"{token[0]}={values[token[0]]:g}" for token in arguments.split()
+                f"{token[0]}="
+                + (
+                    f"{values[token[0]]:.{self.scan_endpoint_decimal_places}f}"
+                    if operation in ("SCANR", "SCANV")
+                    and token[0] in ("X", "Y")
+                    and self.scan_endpoint_decimal_places is not None
+                    else f"{values[token[0]]:g}"
+                )
+                for token in arguments.split()
             )
             return [(result + "\r\n").encode("ascii")]
         self.mutations.append(command)
@@ -629,6 +638,80 @@ def test_preparation_readback_mismatch_is_restored_before_returning_failure(tige
     assert tiger.serial.settings == before
     assert not tiger._scan_sessions
     assert "2SCAN X=83" not in tiger.serial.commands
+
+
+@pytest.mark.parametrize("start", [-17.297868984687316, 17.297868984687316, 0.0000049])
+def test_rounded_endpoints_prepare_start_and_restore(tiger, start: float) -> None:
+    """Exercise actual wire rounding, including the reported negative endpoint."""
+    tiger.serial.scan_endpoint_decimal_places = 5
+    before = deepcopy(tiger.serial.settings)
+    handle = tiger.prepare_scan(
+        capabilities(tiger),
+        program(start_mm=start, stop_mm=start + 0.5, travel_limits_mm=(-30, 30)),
+    )
+    handle.start()
+    assert "2SCAN X=83" in tiger.serial.commands
+    handle.stop()
+    handle.restore()
+    assert tiger.serial.settings == before
+    assert not tiger._scan_sessions
+
+
+@pytest.mark.parametrize("command", ["SCANR", "SCANV"])
+@pytest.mark.parametrize("key", ["X", "Y"])
+def test_scan_endpoint_rounding_has_fixed_absolute_limit(tiger, command, key) -> None:
+    for expected in (-1000.0, -17.297865, 0.0, 17.297865, 1000.0):
+        for sign in (-1, 1):
+            tiger._check_values(
+                {key: expected + sign * 0.000005}, {key: expected}, command=command
+            )
+            with pytest.raises(ScanError, match="readback mismatch"):
+                tiger._check_values(
+                    {key: expected + sign * 0.000006},
+                    {key: expected},
+                    command=command,
+                )
+
+
+@pytest.mark.parametrize(
+    "command,key",
+    [
+        ("SCANR", "Z"),
+        ("SCANV", "Z"),
+        ("SCANV", "F"),
+        ("SCANV", "T"),
+        ("SCAN", "Y"),
+        ("TTL", "X"),
+        ("SPEED", "X"),
+        ("ACCEL", "X"),
+    ],
+)
+def test_endpoint_tolerance_does_not_relax_other_settings(tiger, command, key) -> None:
+    with pytest.raises(ScanError, match="readback mismatch"):
+        tiger._check_values({key: 1.000001}, {key: 1.0}, command=command)
+
+
+@pytest.mark.parametrize("actual", [{}, {"X": float("nan")}, {"X": float("inf")}])
+def test_endpoint_tolerance_rejects_missing_or_nonfinite_values(tiger, actual) -> None:
+    with pytest.raises(ScanError, match="readback mismatch"):
+        tiger._check_values(actual, {"X": 1.0}, command="SCANR")
+
+
+def test_rounded_endpoint_check_still_blocks_changed_range_before_start(tiger) -> None:
+    tiger.serial.scan_endpoint_decimal_places = 5
+    handle = tiger.prepare_scan(capabilities(tiger), program())
+    tiger.serial.settings["2", "SCANR"]["X"] += 0.00001
+    with pytest.raises(ScanError, match="readback mismatch"):
+        handle.start()
+    assert "2SCAN X=83" not in tiger.serial.commands
+    handle.restore()
+
+
+def test_legacy_scan_ranges_accept_rounded_endpoint_replies(tiger) -> None:
+    tiger.serial.scan_endpoint_decimal_places = 5
+    start = -17.297868984687316
+    tiger.scanr(start, start + 0.5, enc_divide=0.001, axis="Z")
+    tiger.scanv(start, start + 0.5, number_of_lines=2, axis="Z")
 
 
 def test_restore_attempts_remaining_settings_and_retains_failed_owner_for_retry(tiger):

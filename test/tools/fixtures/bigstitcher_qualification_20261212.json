@@ -1,0 +1,322 @@
+{
+  "date": "2026-12-12",
+  "kind": "offline synthetic image registration, not physical acquisition",
+  "fixture": "test/tools/fixtures/make_bigstitcher_phantom.py",
+  "algorithm": "Installed Fiji BigStitcher 3.0.8 and multiview-reconstruction 9.0.11",
+  "parameters": {
+    "downsample_xyz": [
+      1,
+      1,
+      1
+    ],
+    "minimum_correlation": 0.3,
+    "maximum_pair_shift_um": 20,
+    "fusion_voxel_um": 2,
+    "threads": 4
+  },
+  "runs": [
+    {
+      "name": "forward",
+      "components": [
+        [
+          0,
+          1,
+          2,
+          3
+        ]
+      ],
+      "anchor_ids": [
+        0
+      ],
+      "maximum_translation_error_um": 0.521241301106112,
+      "correction_errors_um": {
+        "0": 0.0,
+        "1": 0.2693851213107021,
+        "2": 0.3714414034313859,
+        "3": 0.521241301106112
+      },
+      "max_pair_fit_residual_um": 0.743783535083729,
+      "pairs": [
+        {
+          "setups": [
+            0,
+            1
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.6588279744948485,
+          "after_ncc": 0.98702367951531
+        },
+        {
+          "setups": [
+            0,
+            2
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.18420838670338177,
+          "after_ncc": 0.9778996191647087
+        },
+        {
+          "setups": [
+            0,
+            3
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": -0.002400894862578218,
+          "after_ncc": 0.9593108030233335
+        },
+        {
+          "setups": [
+            1,
+            2
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.6643716056931347,
+          "after_ncc": 0.9892036724321693
+        },
+        {
+          "setups": [
+            1,
+            3
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.18975700812892485,
+          "after_ncc": 0.9902284753171808
+        },
+        {
+          "setups": [
+            2,
+            3
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.6591489771333582,
+          "after_ncc": 0.9692370536013003
+        }
+      ],
+      "fusion_support": {
+        "sample_count": 4096,
+        "geometric_source_count_histogram": {
+          "0": 2516,
+          "1": 785,
+          "2": 645,
+          "4": 150
+        },
+        "unsupported_nonzero_samples": 0,
+        "finite_samples": 4096,
+        "interior_convex_combination_tested": 1361,
+        "interior_convex_combination_violations": 0,
+        "convex_violation_examples": [],
+        "description": "Geometric support count is not a saved blend-weight map; convex check excludes one-pixel borders and allows 0.05 intensity units for floating-point interpolation roundoff."
+      },
+      "original_xml_unchanged": true
+    },
+    {
+      "name": "mixed_forward_reverse",
+      "components": [
+        [
+          0,
+          1,
+          2,
+          3
+        ]
+      ],
+      "anchor_ids": [
+        0
+      ],
+      "maximum_translation_error_um": 0.9109022706347618,
+      "correction_errors_um": {
+        "0": 0.0,
+        "1": 0.48348633543352026,
+        "2": 0.293064721090586,
+        "3": 0.9109022706347618
+      },
+      "max_pair_fit_residual_um": 0.5540431281676823,
+      "pairs": [
+        {
+          "setups": [
+            0,
+            1
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.6584106634585419,
+          "after_ncc": 0.9696185472431261
+        },
+        {
+          "setups": [
+            0,
+            2
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.19067870073265122,
+          "after_ncc": 0.9844999332888988
+        },
+        {
+          "setups": [
+            0,
+            3
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.020359801248889507,
+          "after_ncc": 0.9259341981618958
+        },
+        {
+          "setups": [
+            1,
+            2
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.6642689439901011,
+          "after_ncc": 0.9764758235013187
+        },
+        {
+          "setups": [
+            1,
+            3
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.19559608326760744,
+          "after_ncc": 0.9865007005257185
+        },
+        {
+          "setups": [
+            2,
+            3
+          ],
+          "shared_world_samples": 4096,
+          "sampling": "fixed world XYZ grid; trilinear source interpolation; one-voxel border excluded",
+          "before_ncc": 0.6584925290012056,
+          "after_ncc": 0.9371612301456304
+        }
+      ],
+      "fusion_support": {
+        "sample_count": 4096,
+        "geometric_source_count_histogram": {
+          "0": 2526,
+          "1": 775,
+          "2": 645,
+          "4": 150
+        },
+        "unsupported_nonzero_samples": 0,
+        "finite_samples": 4096,
+        "interior_convex_combination_tested": 1361,
+        "interior_convex_combination_violations": 0,
+        "convex_violation_examples": [],
+        "description": "Geometric support count is not a saved blend-weight map; convex check excludes one-pixel borders and allows 0.05 intensity units for floating-point interpolation roundoff."
+      },
+      "original_xml_unchanged": true
+    }
+  ],
+  "disconnected_control": {
+    "maximum_pair_shift_um": 1.0,
+    "components": [
+      [
+        0,
+        1
+      ],
+      [
+        2
+      ],
+      [
+        3
+      ]
+    ],
+    "anchors": [
+      0,
+      2,
+      3
+    ],
+    "corrections_um": {
+      "0": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "1": [
+        -0.5549523049277525,
+        0.3667256592204424,
+        -0.27602420798053373
+      ],
+      "2": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "3": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "status": "complete_with_unregistered_components",
+    "source_unchanged": true
+  },
+  "multiscale_fusion_control": {
+    "resolution_factors_xyz": [
+      [
+        1,
+        1,
+        1
+      ],
+      [
+        2,
+        2,
+        2
+      ],
+      [
+        4,
+        4,
+        4
+      ]
+    ],
+    "fusion_voxel_um": 4,
+    "support_audit": {
+      "sample_count": 4722,
+      "sample_strategy": "Regular 16^3 grid plus up to128 fixed-world overlap samples per tile pair, rounded to fusion voxel centers",
+      "selected_source_downsample_xyz": {
+        "0": [
+          2.0,
+          2.0,
+          2.0
+        ],
+        "1": [
+          2.0,
+          2.0,
+          2.0
+        ],
+        "2": [
+          2.0,
+          2.0,
+          2.0
+        ],
+        "3": [
+          2.0,
+          2.0,
+          2.0
+        ]
+      },
+      "geometric_source_count_histogram": {
+        "0": 2695,
+        "1": 698,
+        "2": 850,
+        "4": 479
+      },
+      "unsupported_nonzero_samples": 0,
+      "finite_samples": 4722,
+      "interior_convex_combination_tested": 1910,
+      "interior_convex_combination_violations": 0,
+      "convex_violation_examples": [],
+      "description": "Geometric support count is not a saved blend-weight map; convex check excludes one-pixel borders and allows 0.05 intensity units for floating-point interpolation roundoff."
+    },
+    "source_unchanged": true
+  }
+}

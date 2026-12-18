@@ -6,8 +6,9 @@ Continuous Slab: reconstruction and export
 **navigate** can reconstruct completed Continuous Slab sweeps after acquisition,
 or export their original values with calibrated BigDataViewer (BDV) placement.
 Each exported volume retains its view, channel, slow-axis row, physical height,
-sweep, and attempt identity. Overlapping volumes remain separate: this workflow
-does not estimate registration, blend overlaps, or fuse views into one image.
+sweep, and attempt identity. The exporter keeps overlapping volumes separate.
+The optional :ref:`slab_bdv_bigstitcher_workflow` adds offline image registration,
+diagnostic fusion, and a return path to the original pixels in Neuroglancer.
 
 This is an offline developer workflow. Run it in the **navigate** Python
 environment, outside the acquisition worker and the Tk interface thread. The
@@ -30,9 +31,11 @@ Choose an output
   Use ``--format n5`` with either mode. N5 and HDF5 exports use lossless gzip
   compression; the raw acquisition remains unchanged.
 
-All outputs have one resolution level. Pyramids and automatic image fusion are
-not implemented. BDV supports native ``uint8``, ``uint16`` and ``float32`` in its
-typed HDF5 profile; unsupported source dtypes are rejected. Reconstructed linear
+Outputs default to one resolution level. BDV HDF5 and N5 can include pyramids
+using ``--resolutions-xyz``; OME-Zarr remains single-resolution. The exporter
+itself does not fuse images. BDV supports native ``uint8``, ``uint16`` and
+``float32`` in its typed HDF5 profile; unsupported source dtypes are rejected.
+Reconstructed linear
 interpolation produces ``float32``. Nearest-neighbor interpolation preserves
 the input dtype, subject to the chosen output format's supported types.
 
@@ -229,9 +232,10 @@ when using a browser viewer. See the official
 `N5 <https://neuroglancer-docs.web.app/datasource/n5/>`_ format documentation.
 
 Neither viewer automatically applies Navigate's separate validity arrays.
-Keep those masks and the export provenance for quantitative analysis. These
-exports contain one resolution level; large full-resolution volumes may be
-slow to browse until a separately validated pyramid is generated.
+Keep those masks and the export provenance for quantitative analysis. Large
+full-resolution volumes may be slow to browse at a single level. See
+:ref:`slab_bdv_bigstitcher_workflow` for multiscale N5 export, explicit optical
+reinterpretation, selected sweeps, and bounded registration proxies.
 
 Preserve raw values in a calibrated BDV dataset, using a profile whose exact
 timing model is affine:
@@ -306,7 +310,8 @@ a limit on process resident memory: Python objects, metadata, library
 bookkeeping, and operating system page caches add overhead. Chunk subdivision
 limits source reads and interpolation allocations; a budget too small for one valid work unit fails
 explicitly. ``--max-output-gib`` limits total estimated uncompressed image and
-mask bytes, not filesystem metadata overhead or guaranteed available disk space.
+mask bytes across the requested resolution levels, not filesystem metadata
+overhead or guaranteed available disk space.
 
 The default per-volume limit is one billion reconstructed voxels. Set
 ``--max-volume-voxels`` explicitly when larger sweeps are intended; for example,

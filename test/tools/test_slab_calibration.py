@@ -199,7 +199,6 @@ def test_serialized_calibration_must_be_a_mapping():
         {"limits_um": (10, -10)},
         {"limits_um": (0, float("inf"))},
         {"limits_um": (0,)},
-        {"reference_um": 11},
         {"reference_um": float("nan")},
         {"controller": None},
         {"hardware_axis": 1},
@@ -324,3 +323,10 @@ def test_unused_alias_does_not_conflict_with_selected_roles(calibration):
     alias = replace(calibration.axes[0], name="unused-alias")
     result = replace(calibration, axes=calibration.axes + (alias,))
     assert result.axis("unused-alias").hardware_axis == "Z"
+
+
+def test_calibration_origin_can_be_outside_current_travel_window() -> None:
+    """Relocating a travel window does not redefine the specimen coordinate frame."""
+    axis = AxisCalibration("z", (0, 0, 1), (100, 200), reference_um=0)
+    assert axis.reference_um == 0
+    assert axis.limits_um == (100, 200)

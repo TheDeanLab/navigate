@@ -494,6 +494,50 @@ class Controller:
             self.data_buffer = data
             self.img_height, self.img_width = data[0].shape
 
+    def dispatch_stage_servo_settings(self, request: dict, callback: Callable) -> None:
+        """Serialize servo I/O on the model worker and deliver results on Tk.
+
+        Parameters
+        ----------
+        request : dict
+            Explicit operation and reviewed settings revision.
+        callback : callable
+            Main-thread completion handler, including errors.
+        """
+        request = dict(request)
+        busy = self.acquire_bar_controller.is_acquiring or bool(
+            getattr(getattr(self, "slab_command_bridge", None), "busy", False)
+        )
+        self._stage_servo_pending = getattr(self, "_stage_servo_pending", 0) + 1
+
+        def finish(result: dict) -> None:
+            self._stage_servo_pending -= 1
+            if "homing" in result:
+                self._stage_home_active = result["homing"]["active"]
+            callback(result)
+
+        def worker() -> None:
+            try:
+                if busy and request.get("operation") not in {
+                    "discover",
+                    "home_status",
+                    "home_stop",
+                    "home_recover",
+                }:
+                    raise RuntimeError(
+                        "Stop acquisition before accessing servo settings"
+                    )
+                result = self.model.stage_servo_settings(request)
+            except Exception as error:
+                result = dict(request, error=str(error))
+            self._run_on_main_thread(finish, result, wait=False)
+
+        try:
+            self.threads_pool.createThread("model", worker)
+        except Exception:
+            self._stage_servo_pending -= 1
+            raise
+
     def dispatch_laser_advanced_settings(
         self, request: dict, callback: Callable
     ) -> None:
@@ -1353,6 +1397,50 @@ class Controller:
         if hasattr(self, "advanced_laser_setting_controller"):
             self.advanced_laser_setting_controller.set_acquisition_state(mode != "stop")
 
+    def _close_slab_viewer_before_exit(self) -> bool:
+        """Finish owned viewer shutdown off Tk before continuing application exit.
+
+        Returns
+        -------
+        bool
+            True when exit must wait for a queued viewer shutdown.
+        """
+        if getattr(self, "_slab_viewer_closing", False):
+            return True
+        process = getattr(self, "_slab_viewer_process", None)
+        launching = getattr(self, "_slab_viewer_launching", False)
+        if not launching and (process is None or process.poll() is not None):
+            self._slab_viewer_process = None
+            return False
+        self._slab_viewer_closing = True
+
+        def finish(error: str | None) -> None:
+            self._slab_viewer_closing = False
+            if error:
+                messagebox.showwarning(
+                    "Viewer shutdown",
+                    "Could not confirm Neuroglancer stopped: " + error,
+                )
+            else:
+                self.execute("exit")
+
+        def worker() -> None:
+            error = None
+            try:
+                from navigate.tools.slab_viewer_process import stop_viewer_process
+
+                # Same resource as startup: this also catches an in-flight launch.
+                owned = getattr(self, "_slab_viewer_process", None)
+                if owned is not None and owned.poll() is None:
+                    stop_viewer_process(owned)
+                self._slab_viewer_process = None
+            except Exception as exc:
+                error = str(exc)
+            self._run_on_main_thread(finish, error)
+
+        self.threads_pool.createThread("slab_files", worker)
+        return True
+
     def execute(self, command: str, *args: Any) -> Any:
         """Handle controller commands from sub-controllers and UI callbacks.
 
@@ -1373,6 +1461,10 @@ class Controller:
             as ``"get_stage_position"``, return structured data.
         """
 
+        # Settings requests always need a completion, even if acquisition blocks I/O.
+        if command == "stage_servo_settings":
+            self.dispatch_stage_servo_settings(*args)
+            return
         calibration = getattr(self, "pixel_size_calibration_controller", None)
         if calibration is not None and calibration.block_command(command):
             return
@@ -1392,6 +1484,21 @@ class Controller:
             self.menu_controller.popup_continuous_slab()
             return
 
+        if command in (
+            "acquire",
+            "acquire_and_save",
+            "autofocus",
+            "tony_wilson",
+        ) and (
+            getattr(self, "_stage_servo_pending", 0)
+            or getattr(self, "_stage_home_active", False)
+        ):
+            if command in ("acquire", "acquire_and_save"):
+                self.acquire_bar_controller.stop_acquire()
+            messagebox.showinfo(
+                "Stage servo settings", "Wait for the servo settings request to finish."
+            )
+            return
         if command == "camera_advanced_settings":
             self.dispatch_camera_advanced_settings(*args)
             return
@@ -1807,6 +1914,8 @@ class Controller:
 
             Saves the current settings to .navigate/config/*.yml files.
             """
+            if self._close_slab_viewer_before_exit():
+                return
             self.sloppy_stop()
             self.update_experiment_setting()
             # restore camera triggers in the experiment file

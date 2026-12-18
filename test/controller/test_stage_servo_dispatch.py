@@ -104,6 +104,21 @@ def test_active_slab_still_completes_a_rejected_settings_request(controller):
     controller.model.stage_servo_settings.assert_not_called()
 
 
+def test_active_calibration_completes_rejected_servo_request(controller):
+    controller.pixel_size_calibration_controller = SimpleNamespace(
+        busy=True, block_command=Mock(return_value=True)
+    )
+    controller.acquire_bar_controller.is_acquiring = True
+    controller._run_on_main_thread.side_effect = lambda fn, *args, **kwargs: fn(*args)
+    callback = Mock()
+    controller.execute("stage_servo_settings", {"operation": "read"}, callback)
+    controller.threads_pool.createThread.call_args.args[1]()
+    assert controller._stage_servo_pending == 0
+    callback.assert_called_once()
+    assert "Stop acquisition" in callback.call_args.args[0]["error"]
+    controller.model.stage_servo_settings.assert_not_called()
+
+
 def test_active_acquisition_allows_metadata_only_discovery(controller):
     controller.acquire_bar_controller.is_acquiring = True
     controller._run_on_main_thread.side_effect = lambda fn, *args, **kwargs: fn(*args)

@@ -235,3 +235,98 @@ def test_roi_normalization_does_not_write_already_neutral_property(
     roi_camera.restore_advanced_settings(previous)
     assert sdk.values == old
     assert (prop, value) not in sdk.writes
+
+
+@pytest.fixture
+def quest_geometry(binned_quest):
+    """Emulate DCAM sensor subarrays and binned image dimensions independently."""
+    from navigate.model.devices.APIs.hamamatsu.frame_layout import DCAMFrameLayout
+
+    sdk = binned_quest.camera_controller
+    binned_quest.camera_parameters.update(x_pixels=4096, y_pixels=2304)
+    sdk.step_image_width = sdk.step_image_height = 4
+    sdk.roi_calls = []
+
+    def layout():
+        width = int(sdk.values["subarray_hsize"] / sdk.values["binning"])
+        height = int(sdk.values["subarray_vsize"] / sdk.values["binning"])
+        return DCAMFrameLayout(width, height, 2, 2 * width, 2 * width * height)
+
+    def set_roi(left, top, right, bottom):
+        sdk.roi_calls.append((left, top, right, bottom))
+        sdk.values.update(
+            subarray_hpos=left,
+            subarray_vpos=top,
+            subarray_hsize=right - left,
+            subarray_vsize=bottom - top,
+        )
+        return layout().width, layout().height
+
+    sdk.set_ROI = set_roi
+    sdk.get_frame_layout = layout
+    microscope = Microscope.__new__(Microscope)
+    microscope.microscope_name = "scope"
+    microscope.camera = binned_quest
+    microscope.configuration = {
+        "experiment": {
+            "CameraParameters": {
+                "scope": {
+                    "x_pixels": 4096.0,
+                    "y_pixels": 2304.0,
+                    "center_x": 2048.0,
+                    "center_y": 1152.0,
+                    "binning": "2x2",
+                }
+            }
+        }
+    }
+    microscope.set_camera_trigger_mode = lambda: None
+    microscope.set_camera_sensor_mode = lambda: binned_quest.set_sensor_mode("Normal")
+    return microscope
+
+
+def test_quest_repeated_binned_setup_and_return_to_native(quest_geometry):
+    microscope = quest_geometry
+    sdk = microscope.camera.camera_controller
+    params = microscope.configuration["experiment"]["CameraParameters"]["scope"]
+    sdk.values["binning"] = 1
+    for mode, size in (
+        ("2x2", (2048, 1152)),
+        ("2x2", (2048, 1152)),
+        ("1x1", (4096, 2304)),
+    ):
+        params["binning"] = mode
+        microscope.configure_camera()
+        layout = sdk.get_frame_layout()
+        assert (layout.width, layout.height) == size
+    assert sdk.roi_calls == [(0, 0, 4096, 2304)] * 3
+
+
+@pytest.mark.parametrize("fault", ["reject", "clamp", "offset", "layout"])
+def test_quest_rejects_unconfirmed_geometry(quest_geometry, fault):
+    camera = quest_geometry.camera
+    sdk = camera.camera_controller
+    sdk.values["binning"] = 1
+    if fault == "reject":
+        sdk.reject = ("binning", 2)
+    elif fault == "clamp":
+        sdk.set_property_value = lambda name, value: True
+    elif fault == "offset":
+        read = sdk.get_property_value
+        sdk.get_property_value = lambda name: (
+            0 if name == "subarray_hpos" else read(name)
+        )
+    else:
+        from navigate.model.devices.APIs.hamamatsu.frame_layout import DCAMFrameLayout
+
+        sdk.get_frame_layout = lambda: DCAMFrameLayout(512, 512, 2, 1024, 524288)
+    assert not camera.set_ROI_and_binning(2048, 1024, 2048, 1152, "2x2")
+
+
+def test_quest_offset_roi_uses_sensor_coordinates_when_already_binned(quest_geometry):
+    camera = quest_geometry.camera
+    sdk = camera.camera_controller
+    sdk.reject = ("binning", 2)
+    assert camera.set_ROI_and_binning(2048, 1024, 2048, 1152, "2x2")
+    assert sdk.roi_calls == [(1024, 640, 3072, 1664)]
+    assert ("binning", 2) not in sdk.writes

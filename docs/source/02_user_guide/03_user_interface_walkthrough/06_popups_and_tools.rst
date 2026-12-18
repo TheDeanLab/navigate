@@ -120,6 +120,16 @@ in :ref:`ui_microscope_configuration`.
 This window selects the primary microscope and helps inspect multi-microscope
 hardware assignments.
 
+Optical Magnification Calibration
+=================================
+
+Open :menuselection:`Camera --> Optical Magnification Calibration`
+to measure micrometers per unbinned pixel for the current microscope and zoom.
+Choose an in-plane stage axis, scan a textured specimen, review the displacement
+fit and residuals, then accept or reject the result. Acceptance saves to the
+active configuration file and updates the current field of view.
+See :ref:`optical_pixel_size_calibration` for the procedure and accuracy checks.
+
 Advanced Stage Parameters
 =========================
 

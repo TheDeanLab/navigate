@@ -443,7 +443,13 @@ class MenuController(GUIController):
         windows_menu = {
             self.view.menubar.menu_window: {
                 "Online Documentation": ["standard", self.popup_help, None, None, None],
-                "Setting": ["standard", self.popup_gui_settings, None, None, None],
+                "Graphical User Interface Settings": [
+                    "standard",
+                    self.popup_gui_settings,
+                    None,
+                    None,
+                    None,
+                ],
                 "Continuous Slab…": [
                     "standard",
                     self.popup_continuous_slab,
@@ -661,6 +667,7 @@ class MenuController(GUIController):
                 ],
             }
         }
+        configuration_dict[self.view.menubar.menu_camera] = {}
         # camera setting menus
         for microscope_name in self.parent_controller.configuration["configuration"][
             "microscopes"
@@ -676,7 +683,7 @@ class MenuController(GUIController):
                 "disabled",
             ]
 
-        configuration_dict[self.view.menubar.menu_resolution][
+        configuration_dict[self.view.menubar.menu_camera][
             "Advanced Camera Settings"
         ] = [
             "standard",
@@ -686,7 +693,7 @@ class MenuController(GUIController):
             None,
         ]
 
-        configuration_dict[self.view.menubar.menu_resolution][
+        configuration_dict[self.view.menubar.menu_camera][
             "Camera Offset and Variance Maps"
         ] = [
             "standard",
@@ -695,6 +702,10 @@ class MenuController(GUIController):
             None,
             None,
         ]
+
+        configuration_dict[self.view.menubar.menu_camera][
+            "Optical Magnification Calibration"
+        ] = ["standard", self.popup_pixel_size_calibration, None, None, None]
 
         configuration_dict[self.view.menubar.menu_resolution][
             "Advanced Laser Settings"
@@ -1127,6 +1138,26 @@ class MenuController(GUIController):
         popup = GuiSettingsPopup(self.view)
         self.parent_controller.gui_settings_popup_controller = (
             GuiSettingsPopupController(popup, self.parent_controller)
+        )
+
+    def popup_pixel_size_calibration(self) -> None:
+        """Open or raise calibration for the current microscope and zoom."""
+        existing = getattr(
+            self.parent_controller, "pixel_size_calibration_controller", None
+        )
+        if existing is not None:
+            existing.showup()
+            return
+        from navigate.controller.sub_controllers.pixel_size_calibration import (
+            PixelSizeCalibrationController,
+        )
+        from navigate.view.popups.pixel_size_calibration_popup import (
+            PixelSizeCalibrationPopup,
+        )
+
+        popup = PixelSizeCalibrationPopup(self.view)
+        self.parent_controller.pixel_size_calibration_controller = (
+            PixelSizeCalibrationController(popup, self.parent_controller)
         )
 
     def popup_continuous_slab(self) -> None:

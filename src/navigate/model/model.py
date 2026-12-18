@@ -1331,6 +1331,18 @@ class Model:
             return None.
         """
         logging.info(f"Received command: {command}, {args}, {kwargs}")
+        if getattr(self, "_pixel_size_calibrating", False) and command not in (
+            "stop",
+            "pixel_size_calibration_cancel",
+            "terminate",
+        ):
+            raise RuntimeError(
+                "Finish optical calibration before changing acquisition settings."
+            )
+        if command == "pixel_size_calibration_cancel":
+            self.stop_acquisition = True
+            self.stop_stage()
+            return self.run_command("stop")
         if command in (
             "slab_preview",
             "slab_acquire",
@@ -1359,11 +1371,25 @@ class Model:
         if command == "terminate":
             self.terminate()
             return
+        if command == "pixel_size_calibration_validate":
+            from navigate.model.features.pixel_size_calibration import (
+                validate_pixel_size_calibration,
+            )
+
+            validate_pixel_size_calibration(self, args[0])
+            return True
         if not self.data_buffer:
             logging.debug("Shared Memory Not Set Up.")
             return
 
-        if command == "acquire":
+        if command == "pixel_size_calibration":
+            from navigate.model.features.pixel_size_calibration import (
+                start_pixel_size_calibration,
+            )
+
+            start_pixel_size_calibration(self, args[0])
+
+        elif command == "acquire":
             """Begin an acquisition."""
             if (
                 self.configuration is not None
@@ -1841,6 +1867,17 @@ class Model:
         Sets the current channel to 0, clears the signal and data containers,
         disconnects buffer in live mode and closes the shutters."""
         Model._require_slab_idle(self)
+        if getattr(self, "_pixel_size_calibrating", False):
+            self.stop_acquisition = True
+            signal_thread = getattr(self, "signal_thread", None)
+            if (
+                signal_thread is not None
+                and signal_thread is not threading.current_thread()
+                and signal_thread.is_alive()
+            ):
+                # A camera failure can arrive while a stage/DAQ call is still
+                # running. Keep ownership until that worker has stopped.
+                signal_thread.join()
         self.is_acquiring = False
         self._relative_stack_plan = None
         self._stack_progress_token = None
@@ -1855,27 +1892,50 @@ class Model:
                     ("warning", f"Unable to close acquisition output: {error}")
                 )
 
-        self.active_microscope.end_acquisition()
-        for microscope_name in self.virtual_microscopes:
-            self.virtual_microscopes[microscope_name].end_acquisition()
-            if hasattr(self.virtual_microscopes[microscope_name], "image_writer"):
-                close_writer(self.virtual_microscopes[microscope_name].image_writer)
+        try:
+            try:
+                self.active_microscope.end_acquisition()
+                for microscope_name in self.virtual_microscopes:
+                    self.virtual_microscopes[microscope_name].end_acquisition()
+                    if hasattr(
+                        self.virtual_microscopes[microscope_name], "image_writer"
+                    ):
+                        close_writer(
+                            self.virtual_microscopes[microscope_name].image_writer
+                        )
 
-        plugin_obj = self.plugin_acquisition_modes.get(self.imaging_mode, None)
-        if plugin_obj and hasattr(plugin_obj, "end_acquisition_model"):
-            getattr(plugin_obj, "end_acquisition_model")(self)
+                plugin_obj = self.plugin_acquisition_modes.get(self.imaging_mode, None)
+                if plugin_obj and hasattr(plugin_obj, "end_acquisition_model"):
+                    getattr(plugin_obj, "end_acquisition_model")(self)
+            except Exception as error:
+                if getattr(self, "_pixel_size_calibrating", False):
+                    self._pixel_size_calibration_error = (
+                        f"Unable to finish calibration cleanup: {error}"
+                    )
+                raise
+            finally:
+                # Feature cleanup reports the calibration outcome and releases
+                # its signal/data handshake even if hardware teardown fails.
+                if hasattr(self, "signal_container"):
+                    self.signal_container.cleanup()
+                    delattr(self, "signal_container")
+                if hasattr(self, "data_container"):
+                    self.data_container.cleanup()
+                    delattr(self, "data_container")
+                if self.image_writer is not None:
+                    close_writer(self.image_writer)
+        except Exception as error:
+            if getattr(self, "_pixel_size_calibrating", False):
+                self.event_queue.put(
+                    ("warning", f"Unable to finish calibration cleanup: {error}")
+                )
+            raise
+        finally:
+            self._pixel_size_calibrating = False
+            self._pixel_size_calibration_frame_ready = None
 
-        if hasattr(self, "signal_container"):
-            self.signal_container.cleanup()
-            delattr(self, "signal_container")
-        if hasattr(self, "data_container"):
-            self.data_container.cleanup()
-            delattr(self, "data_container")
-        if self.image_writer is not None:
-            close_writer(self.image_writer)
-
-        #: obj: Add on feature.
-        self.addon_feature = None
+            #: obj: Add on feature.
+            self.addon_feature = None
 
     def run_data_process(
         self, num_of_frames: Optional[int] = 0, data_func: Optional[callable] = None
@@ -1922,6 +1982,12 @@ class Model:
                 self.pause_data_event.clear()
                 self.pause_data_event.wait()
                 wait_num = self.camera_wait_iterations
+            frame_ready = getattr(self, "_pixel_size_calibration_frame_ready", None)
+            if frame_ready is not None and not frame_ready.wait(0.05):
+                # Calibration deliberately waits for stage motion and settling
+                # between frames. Count camera retries only after that wait.
+                wait_num = self.camera_wait_iterations
+                continue
             start_time = time.perf_counter_ns()
             frame_ids = self.active_microscope.camera.get_new_frame()
 
@@ -2256,6 +2322,11 @@ class Model:
         # Run the acquisition
         start_time = time.perf_counter_ns()
         try:
+            frame_ready = getattr(self, "_pixel_size_calibration_frame_ready", None)
+            if frame_ready is not None:
+                if self.stop_acquisition:
+                    return
+                frame_ready.set()
             self.active_microscope.turn_on_laser()
             self.active_microscope.daq.run_acquisition(
                 wait_until_done=self.is_data_thread_on
@@ -3405,11 +3476,16 @@ class ASIModel(Model):
 
         # Run the acquisition
         try:
+            frame_ready = getattr(self, "_pixel_size_calibration_frame_ready", None)
+            if frame_ready is not None:
+                if self.stop_acquisition:
+                    return
+                frame_ready.set()
             self.active_microscope.daq.run_acquisition()
             self.logger.info("ASIModel: Acquisition started.")
         except:  # noqa
             self.active_microscope.daq.stop_acquisition()
-            if self.active_microscope.current_channel == 0:
+            if frame_ready is not None or self.active_microscope.current_channel == 0:
                 self.stop_acquisition = True
                 self.event_queue.put(
                     (

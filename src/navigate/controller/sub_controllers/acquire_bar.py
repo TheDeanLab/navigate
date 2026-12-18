@@ -147,6 +147,18 @@ class AcquireBarController(GUIController):
             self.stop_progress_bar()
             return
 
+        if mode == "pixel_size_calibration":
+            total = (
+                self.parent_controller.pixel_size_calibration_controller.expected_frames
+            )
+            percent = min(100, max(0, 100 * images_received / total)) if total else 0
+            for bar in (self.view.CurAcq, self.view.OvrAcq):
+                bar["mode"] = "determinate"
+                bar["value"] = percent
+            # Exposure rate cannot predict stage settling, registration or fitting.
+            self.view.total_acquisition_label.config(text="--:--:--")
+            return
+
         if images_received == 0:
             if mode == "live" or mode == "customized":
                 # Set to Indeterminate mode.
@@ -354,6 +366,12 @@ class AcquireBarController(GUIController):
         user with the opportunity to fill in fields that describe the experiment and
         also dictate the save path of the data in a standardized format.
         """
+        calibration = getattr(
+            self.parent_controller, "pixel_size_calibration_controller", None
+        )
+        if calibration is not None and calibration.busy:
+            self.parent_controller.execute("stop_acquire")
+            return
         slab_bridge = getattr(self.parent_controller, "slab_command_bridge", None)
         if slab_bridge is not None and slab_bridge.busy:
             self.parent_controller.execute("slab_cancel")

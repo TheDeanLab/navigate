@@ -38,6 +38,7 @@ dependencies = [
     'scikit-image',
     'zarr<3',
     'fsspec',
+    'fasteners>=0.19',
     'h5py',
     'requests',
     'psutil==6.0.0',

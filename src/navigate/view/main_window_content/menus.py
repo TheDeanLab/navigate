@@ -82,6 +82,10 @@ class Menubar(Menu):
         self.menu_resolution = Menu(self)
         self.add_cascade(menu=self.menu_resolution, label="Microscope Configuration")
 
+        #: Menu: Camera tools and calibration menu
+        self.menu_camera = Menu(self)
+        self.add_cascade(menu=self.menu_camera, label="Camera")
+
         #: Menu: Stage Control Menu
         self.menu_multi_positions = Menu(self)
         self.add_cascade(menu=self.menu_multi_positions, label="Stage Control")

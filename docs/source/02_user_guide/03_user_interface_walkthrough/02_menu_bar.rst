@@ -47,9 +47,19 @@ This menu allows users to:
 3. Open :ref:`Waveform Parameters <ui_waveform_parameters>`.
 4. Open :menuselection:`Microscope Configuration --> Configure Microscope` to
    launch :ref:`Configure Microscopes <ui_configure_microscopes>`.
-5. Open :guilabel:`Advanced Camera Settings` for camera cooling controls, trigger settings, and camera flip flags that control display orientation.
 
 When operating a multi-microscope system, camera settings can be configured independently for each microscope.
+
+Camera Menu
+-----------
+
+The :guilabel:`Camera` menu groups :guilabel:`Advanced Camera Settings`,
+:guilabel:`Camera Offset and Variance Maps`, and
+:guilabel:`Optical Magnification Calibration`.
+Advanced settings include cooling controls, trigger settings, and camera flip flags.
+
+Appearance and interface preferences are available under
+:menuselection:`Window --> Graphical User Interface Settings`.
 
 .. _stage_control_menu:
 

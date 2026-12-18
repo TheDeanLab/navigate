@@ -18,7 +18,7 @@ class GuiSettingsPopup:
     def __init__(self, root: tk.Tk) -> None:
         self.popup = PopUp(
             root,
-            name="GUI Settings",
+            name="Graphical User Interface Settings",
             size="680x520+320+180",
             top=False,
             transient=False,

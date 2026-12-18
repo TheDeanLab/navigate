@@ -16,7 +16,6 @@ from dataclasses import dataclass
 import itertools
 import importlib
 import json
-import math
 import os
 from pathlib import Path
 import secrets
@@ -34,19 +33,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 
 from navigate.model.slab_export import (
-    ReconstructionBinding,
     ReconstructionProfile,
-    synthetic_reconstruction_profile,
 )
+from navigate.model.slab_profiles import default_reconstruction_profile
 from navigate.model.slab_reader import SavedSlab, SavedSweep, open_saved_slab
 from navigate.model.slab_manifest import plan_to_dict
+from navigate.model.slab_registration import TileRegistration
 from navigate.tools.slab_derived_optics import DerivedOpticalGeometry
 from navigate.tools.slab_geometry import SweepPlan
 from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
 from navigate.tools.slab_viewer_process import READY_PREFIX
 from navigate.tools.slab_reconstruction import (
-    ReconstructionCalibration,
-    SweepTiming,
     SweepTransform,
 )
 
@@ -56,6 +53,11 @@ _DIMENSIONS = {axis: [1e-6, "m"] for axis in "xyz"}
 _INPUT_DIMENSIONS = {axis: [1e-6, "m"] for axis in ("frame", "row", "column")}
 _SCHEMA = "navigate.neuroglancer"
 _DERIVED_SCHEMA = "navigate.neuroglancer.optical-reconstruction"
+_REGISTRATION_WARNING = (
+    "Image registration applied to an explicitly selected subset; "
+    "inspect registration evidence before accepting alignment. "
+    "Optical and timing qualification are unchanged."
+)
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -119,43 +121,8 @@ def _contrast(
 
 
 def _default_profile(source: SavedSlab) -> tuple[ReconstructionProfile, list[str]]:
-    """Prefer confirmed simulation timing; label physical geometric assumptions."""
-    if all(item.simulation for item in source.manifest.capabilities):
-        return synthetic_reconstruction_profile(source), []
-    exposure = source.manifest.requested_context.get("exposure_time_ms")
-    if (
-        isinstance(exposure, bool)
-        or not isinstance(exposure, (int, float))
-        or not math.isfinite(exposure)
-        or exposure <= 0
-    ):
-        raise ValueError(
-            "Physical viewing requires a profile or saved exposure_time_ms"
-        )
-    warning = (
-        "Geometric preview only: global exposure timing and zero trigger latency "
-        "are assumed from the saved requested exposure. Rolling/grouped row timing "
-        "is not corrected; planned encoder positions are not measured trajectories."
-    )
-    timing = SweepTiming(
-        exposure_ns=round(exposure * 1e6),
-        provenance="assumed",
-        evidence_reference="source_manifest.requested_context.exposure_time_ms",
-    )
-    keys = dict.fromkeys(
-        (s.view.view_id, s.channel) for s in source.manifest.plan.sweeps
-    )
-    return (
-        ReconstructionProfile(
-            "geometric-preview-assumed-global-timing",
-            source.manifest.identity_hash,
-            tuple(
-                ReconstructionBinding(view, channel, ReconstructionCalibration(timing))
-                for view, channel in keys
-            ),
-        ),
-        [warning],
-    )
+    """Retain the viewer helper while sharing its policy with BigStitcher."""
+    return default_reconstruction_profile(source)
 
 
 def _describe(
@@ -339,6 +306,7 @@ def export_optical_reconstruction(
     profile: ReconstructionProfile | None = None,
     *,
     incomplete_policy: str = "error",
+    tile_registration: TileRegistration | None = None,
 ) -> Path:
     """Save separate camera-basis reconstruction metadata over unchanged raw pixels.
 
@@ -356,6 +324,9 @@ def export_optical_reconstruction(
         be identity so stage placement is not transformed a second time.
     incomplete_policy : {'error', 'skip'}
         Reject incomplete acquisition or explicitly retain its completed subset.
+    tile_registration : TileRegistration, optional
+        Acquisition-bound residual corrections imported from BigStitcher. Only
+        the explicitly registered strips are included; raw data remain intact.
 
     Returns
     -------
@@ -378,6 +349,7 @@ def export_optical_reconstruction(
         incomplete_policy,
         derived_geometry=geometry,
         reconstruction_name=reconstruction_name,
+        tile_registration=tile_registration,
     )
 
 
@@ -422,9 +394,14 @@ def _descriptions(
     source: SavedSlab,
     profile: ReconstructionProfile,
     derived: DerivedOpticalGeometry | None = None,
+    tile_registration: TileRegistration | None = None,
 ) -> list[dict[str, Any]]:
     """Recompute strip transforms, applying derived optics only when explicit."""
-    return [
+    corrections = None
+    if tile_registration is not None:
+        tile_registration.validate_binding(source, profile, derived)
+        corrections = tile_registration.corrections()
+    descriptions = [
         _describe(
             saved,
             profile,
@@ -435,7 +412,19 @@ def _descriptions(
             ),
         )
         for saved in source.sweeps
+        if corrections is None or saved.attempt.sweep_index in corrections
     ]
+    if tile_registration is not None:
+        for description in descriptions:
+            matrix = np.eye(4)
+            matrix[:3] = description["matrix"]
+            correction = corrections[description["sweep_index"]]
+            description["matrix"] = (correction @ matrix)[:3].tolist()
+            description["tile_registration"] = {
+                "fingerprint": tile_registration.fingerprint,
+                "correction_xyz": correction.tolist(),
+            }
+    return descriptions
 
 
 def _export_package(
@@ -446,6 +435,7 @@ def _export_package(
     *,
     derived_geometry: OpticalGeometryDocument | None = None,
     reconstruction_name: str | None = None,
+    tile_registration: TileRegistration | None = None,
 ) -> Path:
     """Publish a frozen or explicitly derived package without touching acquisition files."""
     if incomplete_policy not in ("error", "skip"):
@@ -490,7 +480,13 @@ def _export_package(
             warnings.append(
                 f"Incomplete acquisition; omitted sweeps {list(source.skipped_sweep_indices)}"
             )
-        descriptions = _descriptions(source, profile, derived)
+        if tile_registration is not None and derived is None:
+            raise ValueError(
+                "Per-strip registration requires an explicit reconstruction"
+            )
+        descriptions = _descriptions(source, profile, derived, tile_registration)
+        if tile_registration is not None:
+            warnings.append(_REGISTRATION_WARNING)
         document = {
             "schema": _SCHEMA if derived is None else _DERIVED_SCHEMA,
             "schema_version": 1,
@@ -506,6 +502,8 @@ def _export_package(
         }
         if derived is not None:
             document["derivation_fingerprint"] = derived.fingerprint
+        if tile_registration is not None:
+            document["registration_fingerprint"] = tile_registration.fingerprint
         files = {
             "sources.json": _json_bytes(document),
             "state.template.json": _json_bytes(
@@ -545,6 +543,12 @@ def _export_package(
                 b"/path/to/acquisition\n",
                 b"/path/to/acquisition/reconstructions/NAME\n",
                 1,
+            )
+        if tile_registration is not None:
+            files["tile-registration.json"] = _json_bytes(tile_registration.to_dict())
+            files["README.txt"] = files["README.txt"].replace(
+                b"Overlapping layers are displayed independently, not registered/fused.",
+                b"Per-strip registration applied; layers remain separate and are not fused.",
             )
         parent = source.root / (
             "visualization" if derived is None else "reconstructions"
@@ -707,6 +711,19 @@ def start_viewer(
             warnings.append(
                 f"Incomplete acquisition; omitted sweeps {list(source.skipped_sweep_indices)}"
             )
+        registration = None
+        if "registration_fingerprint" in document:
+            if not is_derived:
+                raise ValueError("Tile registration requires a derived reconstruction")
+            registration = TileRegistration.from_dict(
+                json.loads(
+                    (package / "tile-registration.json").read_text(encoding="utf-8")
+                )
+            )
+            if registration.fingerprint != document["registration_fingerprint"]:
+                raise ValueError("Tile registration fingerprint differs from package")
+            registration.validate_binding(source, profile, derived)
+            warnings.append(_REGISTRATION_WARNING)
         if (
             document["warnings"] != warnings
             or document["source_complete"] != source.source_complete
@@ -715,12 +732,13 @@ def start_viewer(
             raise ValueError(
                 "Viewer provenance or qualification warnings differ from verified source"
             )
-        expected = _descriptions(source, profile, derived)
+        expected = _descriptions(source, profile, derived, registration)
         if not _same_metadata(expected, document["sources"]):
             raise ValueError(
                 "Viewer sources or transforms differ from verified acquisition"
             )
-        sources = {d["id"]: (d, s) for d, s in zip(expected, source.sweeps)}
+        saved_by_index = {s.attempt.sweep_index: s for s in source.sweeps}
+        sources = {d["id"]: (d, saved_by_index[d["sweep_index"]]) for d in expected}
         token = secrets.token_urlsafe(24)
         prefix = "/" + token
         semaphore = threading.BoundedSemaphore(2)
@@ -1017,6 +1035,11 @@ def main(argv: list[str] | None = None) -> int:
         help="New name under SOURCE/reconstructions; requires --derive-optics",
     )
     parser.add_argument(
+        "--registration",
+        type=Path,
+        help="Imported per-strip BigStitcher corrections; requires --derive-optics",
+    )
+    parser.add_argument(
         "--viewer-url",
         default=None,
         help="Use this external client instead of the default local client",
@@ -1040,6 +1063,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--derive-optics requires --export and --reconstruction-name")
     if args.reconstruction_name is not None and args.derive_optics is None:
         parser.error("--reconstruction-name requires --derive-optics")
+    if args.registration is not None and args.derive_optics is None:
+        parser.error("--registration requires --derive-optics")
     stopped = threading.Event()
 
     def request_stop(_signum: int, _frame: Any) -> None:
@@ -1088,6 +1113,13 @@ def main(argv: list[str] | None = None) -> int:
                     json.loads(args.derive_optics.read_text(encoding="utf-8")),
                     profile,
                     incomplete_policy=incomplete_policy,
+                    tile_registration=(
+                        None
+                        if args.registration is None
+                        else TileRegistration.from_dict(
+                            json.loads(args.registration.read_text(encoding="utf-8"))
+                        )
+                    ),
                 )
         if args.viewer_url is None:
             service = start_local_viewer(

@@ -92,6 +92,9 @@ def make_controller(settings=None, microscope_optics=None, microscope_name=""):
         status=Variable(),
         calibration_summary=Variable(),
         optical_summary=Variable(),
+        sampling_summary=Variable(),
+        sampling_details=Variable(),
+        overlap_summary=Variable(),
         optical_variables={name: Variable() for name in optical_names},
         optical_inputs={name: Widget() for name in optical_names},
         preview_summary=Variable(),
@@ -823,6 +826,171 @@ def test_experiment_snapshot_overrides_default_but_not_another_microscope():
 def test_neuroglancer_export_default_preserves_explicit_opt_out(saved, expected):
     controller, _, _, _ = make_controller(saved)
     assert controller._collect_settings()["save_neuroglancer"] is expected
+
+
+@pytest.mark.parametrize("selected", [True, False])
+def test_bigstitcher_preference_survives_invalid_entries_close_and_reload(selected):
+    import yaml
+
+    controller, parent, view, _ = make_controller(
+        {"create_bigstitcher_project": not selected}
+    )
+    view.variables["spacing_um"].set("")
+    view.variables["exposure_time_ms"].set("not finished")
+    view.variables["create_bigstitcher_project"].set("yes" if selected else "no")
+    view.variables["save_neuroglancer"].set("no")
+    controller.close_popup()
+    saved = yaml.safe_load(yaml.safe_dump(parent.configuration["experiment"]))
+    assert saved["ContinuousSlab"]["create_bigstitcher_project"] is selected
+    assert saved["ContinuousSlab"]["save_neuroglancer"] is False
+    reopened, _, reopened_view, _ = make_controller(saved["ContinuousSlab"])
+    assert reopened_view.variables["create_bigstitcher_project"].get() == (
+        "yes" if selected else "no"
+    )
+    assert reopened._collect_settings()["create_bigstitcher_project"] is selected
+    parent.execute.assert_not_called()
+    view.popup.after_cancel.assert_called()
+
+
+def test_bigstitcher_default_off_and_running_snapshot_immutable(ui):
+    controller, parent, view, _ = ui
+    assert controller._collect_settings()["create_bigstitcher_project"] is False
+    view.variables["create_bigstitcher_project"].set("yes")
+    ready(ui)
+    assert controller.acquire()
+    acquired = copy.deepcopy(parent.execute.call_args.args[1])
+    view.variables["create_bigstitcher_project"].set("no")
+    assert acquired["create_bigstitcher_project"] is True
+    assert (
+        parent.configuration["experiment"]["ContinuousSlab"][
+            "create_bigstitcher_project"
+        ]
+        is True
+    )
+
+
+def sampling_ui():
+    calibration = make_calibration()
+    result = make_controller(
+        {"calibration": calibration.to_dict()}, nominal_optics(calibration), "scope"
+    )
+    controller, _, view, _ = result
+    view.variables["spacing_mode"].set("mechanical")
+    view.variables["spacing_um"].set("1.4")
+    view.variables["frame_rate_hz"].set("75")
+    return result
+
+
+def refresh_sampling(controller):
+    if controller._sampling_after_id is not None:
+        controller.view.popup.after_cancel(controller._sampling_after_id)
+        controller._sampling_after_id = None
+    controller._update_sampling_feedback()
+
+
+def test_sampling_tracks_angle_and_encoder_pitch_without_complete_acquisition():
+    controller, parent, view, _ = sampling_ui()
+    view.variables["x_min"].set("unfinished bounds")
+    view.variables["exposure_time_ms"].set("")
+    refresh_sampling(controller)
+    assert "Mechanical pitch: 1.4 µm" in view.sampling_summary.get()
+    assert "105 µm/s at 75 Hz" in view.sampling_summary.get()
+    assert "plane spacing 0.989949 µm" in view.sampling_summary.get()
+    assert "encoder ÷14" in view.sampling_summary.get()
+    assert "Native oblique sampling" in view.sampling_summary.get()
+    assert "positive scan step (1.4, 0.0, 0.0)" in view.sampling_details.get()
+    view.optical_variables["angle_xz_deg"].set("150")
+    refresh_sampling(controller)
+    assert "plane spacing 0.7 µm" in view.sampling_summary.get()
+    view.variables["spacing_um"].set("1.49")
+    refresh_sampling(controller)
+    assert "Mechanical pitch: 1.4 µm" in view.sampling_summary.get()
+    parent.execute.assert_not_called()
+
+
+def test_live_overlap_feedback_retains_sampling_with_invalid_or_large_height_drafts():
+    controller, parent, view, _ = sampling_ui()
+    view.variables["height_mode"].set("list")
+    view.variables["height_positions_um"].set("0, 5.5")
+    refresh_sampling(controller)
+    assert "below requested overlap" in view.overlap_summary.get()
+    assert "10% requested" in view.overlap_summary.get()
+    assert "plane spacing 0.989949" in view.sampling_summary.get()
+    view.variables["height_positions_um"].set("0,")
+    refresh_sampling(controller)
+    assert "Overlap unavailable" in view.overlap_summary.get()
+    assert "plane spacing 0.989949" in view.sampling_summary.get()
+    view.variables["height_mode"].set("range")
+    view.variables["height_start_um"].set("0")
+    view.variables["height_end_um"].set("1000000000")
+    view.variables["height_step_um"].set("0.001")
+    refresh_sampling(controller)
+    assert "Overlap unavailable" in view.overlap_summary.get()
+    assert "plane spacing 0.989949" in view.sampling_summary.get()
+    parent.execute.assert_not_called()
+
+
+def test_invalid_geometry_clears_sampling_instead_of_retaining_stale_numbers():
+    controller, _, view, _ = sampling_ui()
+    refresh_sampling(controller)
+    view.optical_variables["angle_xz_deg"].set("NaN")
+    refresh_sampling(controller)
+    assert "Sampling unavailable" in view.sampling_summary.get()
+    assert "0.989949" not in view.sampling_summary.get()
+    assert view.sampling_details.get() == ""
+    assert "Correct the geometry" in view.overlap_summary.get()
+
+
+def test_preview_diagnostics_replace_live_feedback_without_delayed_overwrite(ui):
+    from navigate.tools.slab_diagnostics import plan_diagnostics
+    from navigate.tools.slab_geometry import plan_slab
+    from test.tools.test_slab_geometry import make_request
+
+    controller, parent, view, _ = ui
+    ready(ui)
+    report = plan_diagnostics(plan_slab(make_calibration(), make_request()))
+    response = preview_response(controller, parent)
+    response["preview"]["geometry_diagnostics"] = report
+    controller.handle_status(response)
+    assert controller._sampling_after_id is None
+    assert "One position; no adjacent overlap" in view.overlap_summary.get()
+    assert "Row: 10% requested" in view.preview_summary.get()
+    assert "Native oblique sampling" in view.show_readiness.call_args.args[0]
+
+
+@pytest.mark.parametrize("error", [None, "Could not create project"])
+def test_bigstitcher_terminal_status_does_not_claim_hardware_failure(ui, error):
+    controller, _, view, _ = ui
+    ready(ui)
+    controller.acquire()
+    controller.handle_status(
+        {
+            "request_id": controller._request_id,
+            "status": "complete",
+            "cleanup_safe": True,
+            "recovery_required": False,
+            "bigstitcher_status": "failed" if error else "complete",
+            "bigstitcher_error": error,
+            "bigstitcher_directory": (
+                None if error else "/run/visualization/bigstitcher"
+            ),
+        }
+    )
+    assert not controller._recovery_required
+    assert "Slab complete" in view.status.get()
+    assert (error or "/run/visualization/bigstitcher") in view.status.get()
+
+
+def test_live_sampling_callback_is_bounded_by_popup_lifetime_and_busy_state():
+    controller, _, view, _ = sampling_ui()
+    controller._busy = True
+    controller._update_sampling_feedback()
+    assert view.sampling_summary.get() == ""
+    controller._busy = False
+    controller._schedule_sampling_update()
+    controller.close_popup()
+    controller._update_sampling_feedback()
+    assert view.sampling_summary.get() == ""
 
 
 def test_optical_edits_are_per_view_and_invalidate_preview():

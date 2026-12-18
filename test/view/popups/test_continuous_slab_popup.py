@@ -32,6 +32,88 @@ def test_active_run_locks_entries_and_restores_readonly_choices(popup):
     assert str(popup.inputs["timing_mode"].cget("state")) == "readonly"
 
 
+def test_metadata_only_bigstitcher_control_is_opt_in_and_locks_with_acquisition(popup):
+    assert popup.variables["create_bigstitcher_project"].get() == "no"
+    widget = popup.inputs["create_bigstitcher_project"]
+    assert "Create BigStitcher project" in str(widget.cget("text"))
+    assert "Data" in [popup.notebook.tab(tab, "text") for tab in popup.notebook.tabs()]
+    popup.set_busy(True)
+    assert widget.instate(["disabled"])
+    popup.set_busy(False)
+    assert widget.instate(["!disabled"])
+
+
+def test_real_tk_preferences_sampling_and_data_layout_survive_reopening(tk_root):
+    import yaml
+    from navigate.controller.sub_controllers.continuous_slab import (
+        ContinuousSlabController,
+    )
+    from test.controller.sub_controllers.test_continuous_slab import (
+        make_controller,
+        nominal_optics,
+    )
+    from test.tools.test_slab_geometry import make_calibration
+
+    tk_root.withdraw()
+    calibration = make_calibration()
+    _mock_controller, parent, _mock_view, _ = make_controller(
+        {"calibration": calibration.to_dict()}, nominal_optics(calibration), "scope"
+    )
+    view = ContinuousSlabPopup(tk_root)
+    controller = ContinuousSlabController(view, parent)
+    parent.continuous_slab_controller = controller
+    try:
+        view.variables["spacing_mode"].set("mechanical")
+        view.variables["spacing_um"].set("1.4")
+        view.variables["x_min"].set("unfinished")
+        view.variables["exposure_time_ms"].set("")
+        view.variables["create_bigstitcher_project"].set("yes")
+        # Run the actual Tk timer, rather than invoking the callback directly.
+        tk_root.after(220, tk_root.quit)
+        tk_root.mainloop()
+        assert "plane spacing 0.989949" in view.sampling_summary.get()
+        view.optical_variables["angle_xz_deg"].set("150")
+        tk_root.after(220, tk_root.quit)
+        tk_root.mainloop()
+        assert "plane spacing 0.7" in view.sampling_summary.get()
+        view.popup.geometry("1020x820")
+        for field in ("spacing_um", "x_min"):
+            tab = view.inputs[field].master
+            if field == "x_min":
+                tab = tab.master
+            view.notebook.select(tab)
+            tk_root.update()
+            widgets = list(tab.winfo_children())
+            for widget in widgets:
+                assert widget.winfo_y() + widget.winfo_height() <= tab.winfo_height()
+        assert not controller.preview()
+        parent.execute.assert_not_called()
+        controller.close_popup()
+        saved = yaml.safe_load(yaml.safe_dump(parent.configuration["experiment"]))
+        parent.configuration["experiment"] = saved
+        view = ContinuousSlabPopup(tk_root)
+        controller = ContinuousSlabController(view, parent)
+        parent.continuous_slab_controller = controller
+        assert view.variables["create_bigstitcher_project"].get() == "yes"
+        data_tab = view.inputs["create_bigstitcher_project"].master
+        view.notebook.select(data_tab)
+        view.popup.geometry("1020x820")
+        tk_root.update()
+        for widget in data_tab.winfo_children():
+            assert widget.winfo_y() >= 0
+            assert widget.winfo_y() + widget.winfo_height() <= data_tab.winfo_height()
+        view.variables["create_bigstitcher_project"].set("no")
+        controller.close_popup()
+        view = ContinuousSlabPopup(tk_root)
+        controller = ContinuousSlabController(view, parent)
+        parent.continuous_slab_controller = controller
+        assert view.variables["create_bigstitcher_project"].get() == "no"
+        parent.execute.assert_not_called()
+    finally:
+        if not controller._closed:
+            controller.close_popup()
+
+
 @pytest.mark.parametrize("mode", ["auto", "list", "range"])
 def test_height_mode_controls_only_relevant_inputs_and_preserves_values(popup, mode):
     values = {

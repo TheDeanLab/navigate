@@ -8,6 +8,10 @@ geometry. The reference locates the specimen relative to the stage. Optical
 geometry describes where camera pixels sample that specimen. Neither the
 geometry editor nor the viewer moves a stage or enables illumination.
 
+For live sampling feedback, minimum-overlap interpretation, and the optional
+BigStitcher project over the same acquired Zarr pixels, see
+:ref:`slab_project_and_sampling`.
+
 Set the geometry
 ----------------
 
@@ -217,15 +221,20 @@ valid black tissue. Conflicting attempts and unverified cleanup are not silently
 accepted. Opening a viewer holds a source lease, so close it before resuming or
 modifying that acquisition through another cooperating process.
 
-Arbitrary oblique browsing can be slower than acquisition-order reads. The first
-implementation provides bounded on-demand chunks, not a persistent multiscale
-pyramid or registered/fused overlap volume. Full-resolution raw data and its
-transforms remain available for later multiscale or reconstruction work.
+Arbitrary oblique browsing can be slower than acquisition-order reads. The
+ordinary viewer provides bounded on-demand chunks; it does not automatically
+create a persistent multiscale pyramid or fused overlap volume. Full-resolution
+raw data and its transforms remain available for offline reconstruction work.
+For offline multiscale BDV/N5 export, BigStitcher registration and diagnostic
+fusion, and imported per-strip corrections over these original pixels, use
+:ref:`slab_bdv_bigstitcher_workflow`.
 
 The Neuroglancer matrix adapter explicitly handles source axis order, units,
 crop translation, and voxel-center conventions. N5 and OME-Zarr conventions must
 not be interchanged or have their half-voxel corrections applied twice. BDV XML
-is not involved in this viewer workflow.
+is not needed for the ordinary viewer workflow. The optional registration
+importer reads a separately saved BigStitcher XML and writes a bound correction
+sidecar; the viewer validates that sidecar rather than directly loading the XML.
 
 Software validation uses synthetic forward/reverse, multi-row, multi-height
 acquisitions and checks saved pixels, per-strip transforms, server responses,

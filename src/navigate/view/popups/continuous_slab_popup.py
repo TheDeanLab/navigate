@@ -52,6 +52,7 @@ class ContinuousSlabPopup:
             "Volume and heights",
             "Acquisition",
             "Scheduling",
+            "Data",
             "Preview",
             "Readiness",
         ):
@@ -185,6 +186,16 @@ class ContinuousSlabPopup:
         ).grid(row=3, column=0, columnspan=2, sticky="w")
         self.optical_variables["mode"].trace_add("write", self._update_optical_controls)
         self._update_optical_controls()
+        self.sampling_summary = tk.StringVar(
+            master=frame, value="Load a calibration to see physical sampling."
+        )
+        self.sampling_details = tk.StringVar(master=frame, value="")
+        ttk.Label(optical, textvariable=self.sampling_summary, wraplength=920).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(12, 0)
+        )
+        ttk.Label(optical, textvariable=self.sampling_details, wraplength=920).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(6, 12)
+        )
 
         volume = tabs["Volume and heights"]
         left, right = ttk.Frame(volume), ttk.Frame(volume)
@@ -201,8 +212,14 @@ class ContinuousSlabPopup:
                     f"{axis}_{end}",
                     f"Specimen {axis.upper()} {end} (µm)",
                 )
-        self._field(left, 7, "slow_overlap_percent", "Slow overlap (%)")
-        self._field(left, 8, "height_overlap_percent", "Height overlap (%)")
+        self._field(left, 7, "slow_overlap_percent", "Minimum row overlap (%)")
+        self._field(left, 8, "height_overlap_percent", "Minimum height overlap (%)")
+        self.overlap_summary = tk.StringVar(
+            master=frame, value="Load a calibration to see usable coverage and overlap."
+        )
+        ttk.Label(left, textvariable=self.overlap_summary, wraplength=410).grid(
+            row=9, column=0, columnspan=2, sticky="nw", pady=12
+        )
         self._field(
             right, 0, "height_mode", "Physical heights", ("auto", "list", "range")
         )
@@ -272,29 +289,50 @@ class ContinuousSlabPopup:
         self.inputs["scope_only"].grid(
             row=15, column=0, columnspan=3, sticky="w", pady=8
         )
+        ttk.Label(acquisition, textvariable=self.sampling_summary, wraplength=900).grid(
+            row=16, column=0, columnspan=3, sticky="w", pady=8
+        )
+
+        data = tabs["Data"]
         self.variables["save_neuroglancer"] = tk.StringVar(master=frame, value="yes")
         self.inputs["save_neuroglancer"] = ttk.Checkbutton(
-            acquisition,
+            data,
             text="Save Neuroglancer visualization after acquisition",
             variable=self.variables["save_neuroglancer"],
             onvalue="yes",
             offvalue="no",
         )
-        self.inputs["save_neuroglancer"].grid(
-            row=16, column=0, columnspan=2, sticky="w"
-        )
-        self.buttons["open_neuroglancer"] = ttk.Button(
-            acquisition, text="Open Neuroglancer"
-        )
-        self.buttons["open_neuroglancer"].grid(row=16, column=2, padx=6)
-        self.buttons["stop_neuroglancer"] = ttk.Button(acquisition, text="Stop viewer")
-        self.buttons["stop_neuroglancer"].grid(row=18, column=2, padx=6, sticky="e")
+        self.inputs["save_neuroglancer"].grid(row=0, column=0, columnspan=2, sticky="w")
+        self.buttons["open_neuroglancer"] = ttk.Button(data, text="Open Neuroglancer")
+        self.buttons["open_neuroglancer"].grid(row=0, column=2, padx=6)
+        self.buttons["stop_neuroglancer"] = ttk.Button(data, text="Stop viewer")
+        self.buttons["stop_neuroglancer"].grid(row=2, column=2, padx=6, sticky="e")
         ttk.Label(
-            acquisition,
+            data,
             text="Physical visualization without a reconstruction profile uses "
             "assumed global exposure timing and is labeled approximate.",
             wraplength=900,
-        ).grid(row=17, column=0, columnspan=3, sticky="w", pady=6)
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=6)
+        self.variables["create_bigstitcher_project"] = tk.StringVar(
+            master=frame, value="no"
+        )
+        self.inputs["create_bigstitcher_project"] = ttk.Checkbutton(
+            data,
+            text="Create BigStitcher project after acquisition",
+            variable=self.variables["create_bigstitcher_project"],
+            onvalue="yes",
+            offvalue="no",
+        )
+        self.inputs["create_bigstitcher_project"].grid(
+            row=3, column=0, columnspan=3, sticky="w", pady=(18, 6)
+        )
+        ttk.Label(
+            data,
+            text="Save XML and metadata referring to the original Zarr images; "
+            "no pixel copy. Keep the original acquisition with this project. "
+            "Pyramids, registration and fusion can be processed separately on the cluster.",
+            wraplength=900,
+        ).grid(row=4, column=0, columnspan=3, sticky="w", pady=6)
 
         scheduling = tabs["Scheduling"]
         self._field(

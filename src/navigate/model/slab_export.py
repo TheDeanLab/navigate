@@ -14,7 +14,7 @@ import argparse
 import json
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from itertools import product
 from math import prod
@@ -25,7 +25,12 @@ import numpy as np
 import zarr
 
 from navigate import __commit__, __version__
-from navigate.model.slab_manifest import _atomic_json, _read_json, _sync_directory
+from navigate.model.slab_manifest import (
+    _atomic_json,
+    _read_json,
+    _sync_directory,
+    load_slab_manifest,
+)
 from navigate.model.slab_reader import SavedSlab, SavedSweep, open_saved_slab
 from navigate.model.slab_resampling import (
     CartesianGrid,
@@ -34,7 +39,9 @@ from navigate.model.slab_resampling import (
     grid_for_transform,
     reconstruct_region,
 )
+from navigate.tools.slab_derived_optics import DerivedOpticalGeometry
 from navigate.tools.slab_geometry import SweepPlan
+from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
 from navigate.tools.slab_reconstruction import (
     ReconstructionCalibration,
     SweepTiming,
@@ -274,7 +281,10 @@ def _ngff(grid: CartesianGrid, name: str) -> list[dict[str, Any]]:
                 {
                     "path": "0",
                     "coordinateTransformations": [
-                        {"type": "scale", "scale": list(reversed(grid.spacing_xyz_um))},
+                        {
+                            "type": "scale",
+                            "scale": list(reversed(grid.spacing_xyz_um)),
+                        },
                         {
                             "type": "translation",
                             "translation": list(reversed(grid.origin_xyz_um)),
@@ -325,12 +335,16 @@ def export_slab(
     output_directory: str | Path,
     *,
     profile: ReconstructionProfile | None = None,
+    derived_optics: DerivedOpticalGeometry | None = None,
+    sweep_indices: Sequence[int] | None = None,
     format: str = "zarr",
     mode: str = "reconstructed",
     spacing_xyz_um: tuple[float, float, float] | None = None,
     options: ResamplingOptions | None = None,
     incomplete_policy: str = "reject",
     max_output_bytes: int = 1 << 40,
+    raw_downsample_zyx: tuple[int, int, int] = (1, 1, 1),
+    resolution_factors_xyz: Sequence[tuple[int, int, int]] = ((1, 1, 1),),
     cancelled: Callable[[], bool] | None = None,
     progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> SlabExportResult:
@@ -343,8 +357,16 @@ def export_slab(
     profile : ReconstructionProfile, optional
         Exact source-bound settings. Omission is allowed only when a confirmed
         synthetic configuration supplies exposure and row timing.
+    derived_optics : DerivedOpticalGeometry, optional
+        Explicit source-bound camera-basis replacement. Acquired stage positions,
+        image centers, scan directions and frame identities remain unchanged.
+    sweep_indices : sequence of int, optional
+        Nonempty selection of verified completed sweep indices. Output retains
+        acquisition ordering and records intentionally excluded strips separately
+        from missing or incomplete source coverage.
     format : {'zarr', 'bdv', 'n5'}
-        Single-resolution OME-Zarr image groups or BDV XML with HDF5/N5.
+        Single-resolution OME-Zarr image groups or optional multiscale BDV XML
+        with HDF5/N5.
     mode : {'reconstructed', 'raw'}
         Reconstructed output samples a calibrated Cartesian grid once. Raw BDV
         preserves native pixel values, crops to the valid region and writes one
@@ -357,6 +379,14 @@ def export_slab(
         An explicit subset export retains its missing-source coverage status.
     max_output_bytes : int
         Preflight limit on total uncompressed pixels and validity masks.
+    raw_downsample_zyx : tuple of int, optional
+        Raw BDV/N5 registration-proxy block factors in frame/row/column order.
+        Factors other than one explicitly average pixels; integer data are rounded
+        to nearest even. Incomplete edge blocks are excluded and recorded, so
+        every proxy sample has the exact declared affine center.
+    resolution_factors_xyz : sequence of tuple of int, optional
+        BDV/N5 pyramid factors relative to the exported base volume, in BDV XYZ
+        order. The first level must be (1, 1, 1).
     cancelled, progress : callable, optional
         Cancellation probe and advisory worker progress, never Tk operations.
     """
@@ -364,6 +394,42 @@ def export_slab(
         raise ValueError("Unknown slab export format or mode")
     if format == "zarr" and mode != "reconstructed":
         raise ValueError("Zarr export requires Cartesian reconstruction")
+    if derived_optics is not None and not isinstance(
+        derived_optics, DerivedOpticalGeometry
+    ):
+        raise TypeError("derived_optics must be DerivedOpticalGeometry")
+    if (
+        not isinstance(raw_downsample_zyx, (list, tuple))
+        or len(raw_downsample_zyx) != 3
+        or any(type(n) is not int or n < 1 for n in raw_downsample_zyx)
+    ):
+        raise ValueError("Raw downsampling requires three positive integer factors")
+    raw_downsample_zyx = tuple(raw_downsample_zyx)
+    if raw_downsample_zyx != (1, 1, 1) and (
+        mode != "raw" or format not in ("bdv", "n5")
+    ):
+        raise ValueError("Raw downsampling is only available for raw BDV/N5 proxies")
+    if (
+        not isinstance(resolution_factors_xyz, Sequence)
+        or not resolution_factors_xyz
+        or any(
+            not isinstance(level, Sequence)
+            or len(level) != 3
+            or any(type(n) is not int or n < 1 for n in level)
+            for level in resolution_factors_xyz
+        )
+    ):
+        raise ValueError("Resolution levels require three positive integer factors")
+    levels = tuple(tuple(level) for level in resolution_factors_xyz)
+    if levels[0] != (1, 1, 1) or len(set(levels)) != len(levels):
+        raise ValueError("Resolution levels must start at (1, 1, 1) and be unique")
+    if any(
+        any(current[i] < previous[i] or current[i] % previous[i] for i in range(3))
+        for previous, current in zip(levels, levels[1:])
+    ):
+        raise ValueError("Resolution levels must increase by integer multiples")
+    if format == "zarr" and levels != ((1, 1, 1),):
+        raise ValueError("Resolution pyramids are currently available for BDV/N5")
     if type(max_output_bytes) is not int or max_output_bytes < 1:
         raise ValueError("Output byte limit must be a positive integer")
     if any(item is not None and not callable(item) for item in (cancelled, progress)):
@@ -387,6 +453,27 @@ def export_slab(
             raise ValueError(
                 "Export directory must be disjoint from the raw acquisition"
             )
+        available_indices = tuple(item.attempt.sweep_index for item in source.sweeps)
+        if sweep_indices is not None:
+            if (
+                not isinstance(sweep_indices, Sequence)
+                or not sweep_indices
+                or any(type(index) is not int or index < 0 for index in sweep_indices)
+                or len(set(sweep_indices)) != len(sweep_indices)
+            ):
+                raise ValueError("Sweep selection requires unique nonnegative indices")
+            if not set(sweep_indices).issubset(available_indices):
+                raise ValueError(
+                    "Selected sweeps must have verified completed attempts"
+                )
+            source = replace(
+                source,
+                sweeps=tuple(
+                    saved
+                    for saved in source.sweeps
+                    if saved.attempt.sweep_index in sweep_indices
+                ),
+            )
         profile = (
             synthetic_reconstruction_profile(source) if profile is None else profile
         )
@@ -403,12 +490,32 @@ def export_slab(
             raise ValueError(
                 "Profile bindings must exactly cover the planned views/channels"
             )
+        if derived_optics is not None:
+            if derived_optics.source_manifest_identity != source.manifest.identity_hash:
+                raise ValueError("Derived optics belong to another acquisition")
+            if any(
+                not np.array_equal(binding.calibration.registration_xyz, np.eye(4))
+                for binding in profile.bindings
+            ):
+                raise ValueError(
+                    "Derived optics require identity registration to preserve stage placement"
+                )
+            views = derived_optics.geometry.to_dict()["views"]
+            serial = source.manifest.confirmed_context.get("camera_serial")
+            if len(views) == 1 and serial is not None and views[0]["camera_identity"]:
+                if views[0]["camera_identity"] != str(serial):
+                    raise ValueError(
+                        "Derived optical camera identity differs from acquired camera"
+                    )
         transforms, grids, descriptions = [], [], []
         total_bytes = 0
         for saved in source.sweeps:
-            transform = SweepTransform(
-                saved.sweep, profile.calibration_for(saved.sweep)
+            sweep = (
+                saved.sweep
+                if derived_optics is None
+                else derived_optics.apply(saved.sweep, source.manifest.plan.calibration)
             )
+            transform = SweepTransform(sweep, profile.calibration_for(saved.sweep))
             grid = None
             if mode == "reconstructed":
                 if spacing_xyz_um is None:
@@ -418,7 +525,6 @@ def export_slab(
                 grid = grid_for_transform(transform, spacing_xyz_um)
                 if grid.voxel_count > options.max_output_voxels:
                     raise ValueError("Reconstructed volume exceeds the voxel limit")
-                size = grid.voxel_count
                 itemsize = (
                     4 if options.interpolation == "linear" else saved.dtype.itemsize
                 )
@@ -427,22 +533,29 @@ def export_slab(
                     raise ValueError(
                         "Nonaffine row timing requires reconstructed export"
                     )
-                size = prod(
-                    b - a
-                    for a, b in zip(transform.valid_start_zyx, transform.valid_stop_zyx)
+                shape = tuple(
+                    (b - a) // factor
+                    for a, b, factor in zip(
+                        transform.valid_start_zyx,
+                        transform.valid_stop_zyx,
+                        raw_downsample_zyx,
+                    )
                 )
+                if any(n < 1 for n in shape):
+                    raise ValueError(
+                        "Raw downsampling exceeds the retained source shape"
+                    )
                 itemsize = saved.dtype.itemsize
-            total_bytes += size * (itemsize + 1)
+            shape = grid.shape_zyx if grid is not None else shape
+            total_bytes += sum(
+                prod(
+                    (n + factor - 1) // factor for n, factor in zip(shape, level[::-1])
+                )
+                * (itemsize + 1)
+                for level in levels
+            )
             if total_bytes > max_output_bytes:
                 raise ValueError("Planned output exceeds the total byte limit")
-            shape = (
-                grid.shape_zyx
-                if grid is not None
-                else tuple(
-                    b - a
-                    for a, b in zip(transform.valid_start_zyx, transform.valid_stop_zyx)
-                )
-            )
             chunks = _bounded_chunks(
                 cast(tuple[int, int, int], shape),
                 options.chunk_shape_zyx,
@@ -454,7 +567,20 @@ def export_slab(
             descriptions.append(
                 {
                     **_volume_description(saved, transform, grid),
+                    "output_shape_zyx": list(shape),
                     "output_chunks_zyx": list(chunks),
+                    "raw_downsample_zyx": list(raw_downsample_zyx),
+                    "retained_source_start_zyx": list(transform.valid_start_zyx),
+                    "retained_source_stop_zyx": (
+                        list(transform.valid_stop_zyx)
+                        if grid is not None
+                        else [
+                            start + size * factor
+                            for start, size, factor in zip(
+                                transform.valid_start_zyx, shape, raw_downsample_zyx
+                            )
+                        ]
+                    ),
                 }
             )
         if format in ("bdv", "n5"):
@@ -471,15 +597,43 @@ def export_slab(
             "mode": mode,
             "source": source.provenance(),
             "profile": profile.to_dict(),
+            "derived_optics": (
+                None if derived_optics is None else derived_optics.to_dict()
+            ),
+            "derivation_fingerprint": (
+                None if derived_optics is None else derived_optics.fingerprint
+            ),
+            "selected_sweep_indices": [
+                item.attempt.sweep_index for item in source.sweeps
+            ],
+            "excluded_sweep_indices": [
+                index
+                for index in available_indices
+                if index not in {item.attempt.sweep_index for item in source.sweeps}
+            ],
             "volumes": descriptions,
+            "raw_downsample_zyx": list(raw_downsample_zyx),
+            "resolution_factors_xyz": [list(level) for level in levels],
+            "pixel_processing": (
+                "block_mean_registration_proxy"
+                if raw_downsample_zyx != (1, 1, 1)
+                else (
+                    "cartesian_resampling" if mode == "reconstructed" else "unchanged"
+                )
+            ),
             "options": options.to_dict(),
             "storage_buffer_bytes": options.max_working_bytes // 4,
             "reconstruction_buffer_bytes": options.max_working_bytes
             - options.max_working_bytes // 4,
             "estimated_pixel_mask_bytes": total_bytes,
-            "software": {"navigate_version": __version__, "package_commit": __commit__},
+            "software": {
+                "navigate_version": __version__,
+                "package_commit": __commit__,
+            },
             "fusion": "none",
-            "resampling_passes": 1 if mode == "reconstructed" else 0,
+            "resampling_passes": int(
+                mode == "reconstructed" or raw_downsample_zyx != (1, 1, 1)
+            ),
         }
         if format in ("bdv", "n5"):
             return _export_bdv(
@@ -651,6 +805,7 @@ def _export_bdv(
         BdvExportCancelled,
         BdvVolume,
         export_slab_bdv,
+        downsample_bdv_volume,
     )
     from navigate.model.metadata_sources.slab_bdv_metadata import BdvSetup
 
@@ -662,7 +817,8 @@ def _export_bdv(
         source.sweeps, transforms, grids, plan["volumes"]
     ):
         if grid is None:
-            start, stop = transform.valid_start_zyx, transform.valid_stop_zyx
+            start = transform.valid_start_zyx
+            stop = tuple(description["retained_source_stop_zyx"])
             shape = tuple(b - a for a, b in zip(start, stop))
             matrix = np.asarray(transform.affine_xyz_from_zyx, dtype=float)
             crop = np.eye(4)
@@ -723,7 +879,16 @@ def _export_bdv(
             saved.attempt.stream.attempt_id,
             provenance_json=json.dumps(description, allow_nan=False),
         )
-        volumes.append(BdvVolume(setup, dtype, read))
+        volume = BdvVolume(setup, dtype, read)
+        factors = tuple(plan["raw_downsample_zyx"])
+        if factors != (1, 1, 1):
+            volume = downsample_bdv_volume(
+                volume,
+                factors[::-1],
+                max_buffer_bytes=plan["reconstruction_buffer_bytes"],
+                cancelled=cancelled,
+            )
+        volumes.append(volume)
     outcome = export_slab_bdv(
         volumes,
         output,
@@ -735,6 +900,9 @@ def _export_bdv(
             for axis in range(3)
         ),
         max_buffer_bytes=plan["storage_buffer_bytes"],
+        resolution_factors_xyz=tuple(
+            tuple(level) for level in plan["resolution_factors_xyz"]
+        ),
         cancelled=cancelled,
         progress=progress,
     )
@@ -767,6 +935,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--incomplete", choices=("reject", "skip"), default="reject")
     parser.add_argument(
+        "--derive-optics",
+        type=Path,
+        help="Optical or source-bound derived-optics JSON",
+    )
+    parser.add_argument(
+        "--sweeps", type=int, nargs="+", help="Verified sweep indices to export"
+    )
+    parser.add_argument("--raw-downsample-zyx", type=int, nargs=3, default=(1, 1, 1))
+    parser.add_argument(
+        "--resolutions-xyz",
+        nargs="+",
+        default=("1,1,1",),
+        help="Pyramid factors as X,Y,Z triples",
+    )
+    parser.add_argument(
         "--interpolation", choices=("linear", "nearest"), default="linear"
     )
     parser.add_argument("--memory-mib", type=int, default=128)
@@ -779,10 +962,25 @@ def main(argv: list[str] | None = None) -> int:
             if args.profile is None
             else ReconstructionProfile.from_dict(_read_json(args.profile))
         )
+        derived = None
+        if args.derive_optics is not None:
+            document = _read_json(args.derive_optics)
+            if not isinstance(document, Mapping):
+                raise ValueError("Derived optical metadata must be a JSON object")
+            derived = (
+                DerivedOpticalGeometry.from_dict(document)
+                if document.get("schema") == "navigate.slab.derived-optics"
+                else DerivedOpticalGeometry(
+                    load_slab_manifest(args.source).identity_hash,
+                    OpticalGeometryDocument.from_dict(document),
+                )
+            )
         result = export_slab(
             args.source,
             args.output,
             profile=profile,
+            derived_optics=derived,
+            sweep_indices=args.sweeps,
             format=args.format,
             mode=args.mode,
             spacing_xyz_um=(
@@ -795,11 +993,19 @@ def main(argv: list[str] | None = None) -> int:
                 max_output_voxels=args.max_volume_voxels,
             ),
             max_output_bytes=args.max_output_gib * 1024**3,
+            raw_downsample_zyx=tuple(args.raw_downsample_zyx),
+            resolution_factors_xyz=tuple(
+                tuple(int(value) for value in level.split(","))
+                for level in args.resolutions_xyz
+            ),
         )
     except KeyboardInterrupt:
         print(
             json.dumps(
-                {"status": "cancelled", "error": "Interrupted before export completed"}
+                {
+                    "status": "cancelled",
+                    "error": "Interrupted before export completed",
+                }
             )
         )
         return 130

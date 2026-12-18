@@ -20,9 +20,11 @@ inferred.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from copy import deepcopy
 from itertools import product
 from math import ceil, floor, isclose, isfinite
 from numbers import Real
+from typing import Any
 
 import numpy as np
 
@@ -30,6 +32,28 @@ from navigate.tools.slab_calibration import SlabCalibration, ViewCalibration
 
 Vector3 = tuple[float, float, float]
 _TOL = 1e-8
+
+
+class SlabGeometryError(ValueError):
+    """A rejected geometry request with read-only diagnostic context.
+
+    Parameters
+    ----------
+    message : str
+        Actionable human-readable error, compatible with existing ValueError
+        handlers and error-message prefixes.
+    diagnostics : dict, optional
+        JSON-compatible sampling and coverage details. The supplied object is
+        copied so an exception does not retain mutable caller settings.
+    """
+
+    def __init__(self, message: str, diagnostics: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.diagnostics = deepcopy(diagnostics) if diagnostics is not None else {}
+
+    def __reduce__(self) -> tuple[Any, tuple[str, dict[str, Any]]]:
+        """Preserve details through the model's multiprocessing exception pipe."""
+        return type(self), (str(self), self.diagnostics)
 
 
 def _vector(values: tuple[float, ...], name: str) -> Vector3:
@@ -813,7 +837,23 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
             b - a > height * (1 - request.height_overlap) + _TOL
             for a, b in zip(ordered, ordered[1:])
         ):
-            raise ValueError("Explicit heights leave gaps or insufficient overlap")
+            from navigate.tools.slab_diagnostics import geometry_diagnostics
+
+            diagnostics = geometry_diagnostics(calibration, request)
+            report = diagnostics["overlap"]["height"]
+            pair = report["first_insufficient_pair"]
+            raise SlabGeometryError(
+                "Explicit heights leave gaps or insufficient overlap: "
+                f"height list entries {pair['first_index'] + 1} and "
+                f"{pair['second_index'] + 1} have a {pair['step_um']:.6g} µm step. "
+                f"The projected usable height is {height:.6g} µm, giving "
+                f"{pair['overlap_um']:.6g} µm ({pair['overlap_percent']:.6g}%) "
+                f"overlap; at least {report['requested_percent']:.6g}% was "
+                f"requested. Maximum permitted step: {report['max_step_um']:.6g} µm. "
+                "Reduce the height step or use automatic placement; explicit "
+                "height coordinates have not been changed.",
+                diagnostics,
+            )
         if any(h + height / 2 <= lo[2] or h - height / 2 >= hi[2] for h in ordered):
             raise ValueError(
                 "An explicit height does not intersect the requested volume"

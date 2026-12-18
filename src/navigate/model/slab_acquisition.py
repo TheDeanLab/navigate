@@ -27,6 +27,7 @@ from navigate.model.sweep_contract import CoordinatorOptions, SweepBackend
 from navigate.model.sweep_coordinator import SweepCoordinator
 from navigate.model.synthetic_sweep import SyntheticSweepBackend, SyntheticSweepConfig
 from navigate.tools.slab_calibration import AxisRoles, SlabCalibration
+from navigate.tools.slab_diagnostics import plan_diagnostics
 from navigate.tools.slab_geometry import (
     Bounds3D,
     SlabPlan,
@@ -112,6 +113,8 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         raise ValueError("Resume must be boolean")
     if type(value.get("save_neuroglancer", True)) is not bool:
         raise ValueError("Save Neuroglancer visualization must be boolean")
+    if type(value.get("create_bigstitcher_project", False)) is not bool:
+        raise ValueError("Create BigStitcher project must be boolean")
     if not isinstance(value.get("request_id"), str) or not value["request_id"]:
         raise ValueError("Preview requires a request identifier")
     if not isinstance(value.get("output_directory", ""), str):
@@ -180,6 +183,7 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         "acquisition_id": value.get("acquisition_id") or str(uuid4()),
         "optical_geometry": optical_geometry,
         "save_neuroglancer": value.get("save_neuroglancer", True),
+        "create_bigstitcher_project": value.get("create_bigstitcher_project", False),
     }
     if "optical_microscope" in value:
         if not isinstance(value["optical_microscope"], str):
@@ -230,6 +234,7 @@ def _summary(plan: SlabPlan) -> dict[str, Any]:
             "imaging_seconds": plan.imaging_seconds,
             "role_bounds": asdict(plan.role_bounds),
             "sampling": asdict(plan.sampling),
+            "geometry_diagnostics": plan_diagnostics(plan),
             "height_positions_um": plan.height_positions_um,
             "slow_positions_um": plan.slow_positions_um,
             "sweeps_truncated": len(plan.sweeps) > 200,
@@ -739,6 +744,13 @@ class SlabAcquisitionService:
         complete_sweeps = 0
         recovery_required = False
         neuroglancer_directory = None
+        bigstitcher_directory = None
+        bigstitcher_error = None
+        bigstitcher_status = (
+            "skipped"
+            if settings.get("create_bigstitcher_project", False)
+            else "disabled"
+        )
         visualization_error = None
         visualization_status = (
             "skipped" if settings.get("save_neuroglancer", True) else "disabled"
@@ -749,6 +761,10 @@ class SlabAcquisitionService:
             "exposure_time_ms": settings["exposure_time_ms"],
             "uniform_exposure_across_channels": True,
         }
+        # The plan already freezes the geometry needed to reproduce feedback.
+        # Derived reports and optional viewer/project choices must not enter
+        # acquisition identity: legacy cancelled scans must remain resumable,
+        # including when a user changes only post-acquisition output choices.
         if settings.get("optical_geometry") is not None:
             requested["optical_geometry"] = _snapshot(settings["optical_geometry"])
         if settings.get("scan_execution") == "native":
@@ -883,6 +899,28 @@ class SlabAcquisitionService:
                     logging.getLogger(__name__).exception(
                         "Slab completed but Neuroglancer export failed"
                     )
+            if (
+                status == "complete"
+                and not recovery_required
+                and settings.get("create_bigstitcher_project", False)
+            ):
+                try:
+                    from navigate.model.slab_bdv_project import (
+                        export_bigstitcher_project,
+                    )
+
+                    bigstitcher_directory = str(
+                        export_bigstitcher_project(settings["output_directory"])
+                    )
+                    bigstitcher_status = "complete"
+                except Exception as project_exception:
+                    # Project publication is optional metadata, never a hardware
+                    # cleanup failure or grounds to discard a successful scan.
+                    bigstitcher_error = str(project_exception)
+                    bigstitcher_status = "failed"
+                    logging.getLogger(__name__).exception(
+                        "Slab completed but BigStitcher project publication failed"
+                    )
             with self._lock:
                 self._active = False
                 self._recovery_required = recovery_required
@@ -902,6 +940,9 @@ class SlabAcquisitionService:
                     neuroglancer_directory=neuroglancer_directory,
                     visualization_error=visualization_error,
                     visualization_status=visualization_status,
+                    bigstitcher_directory=bigstitcher_directory,
+                    bigstitcher_status=bigstitcher_status,
+                    bigstitcher_error=bigstitcher_error,
                     message=(
                         "Recovery required before further acquisition"
                         if recovery_required

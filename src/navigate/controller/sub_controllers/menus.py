@@ -443,7 +443,13 @@ class MenuController(GUIController):
         windows_menu = {
             self.view.menubar.menu_window: {
                 "Online Documentation": ["standard", self.popup_help, None, None, None],
-                "Setting": ["standard", self.popup_gui_settings, None, None, None],
+                "Graphical User Interface Settings": [
+                    "standard",
+                    self.popup_gui_settings,
+                    None,
+                    None,
+                    None,
+                ],
                 "Continuous Slab…": [
                     "standard",
                     self.popup_continuous_slab,
@@ -661,6 +667,7 @@ class MenuController(GUIController):
                 ],
             }
         }
+        configuration_dict[self.view.menubar.menu_camera] = {}
         # camera setting menus
         for microscope_name in self.parent_controller.configuration["configuration"][
             "microscopes"
@@ -676,7 +683,7 @@ class MenuController(GUIController):
                 "disabled",
             ]
 
-        configuration_dict[self.view.menubar.menu_resolution][
+        configuration_dict[self.view.menubar.menu_camera][
             "Advanced Camera Settings"
         ] = [
             "standard",
@@ -686,7 +693,7 @@ class MenuController(GUIController):
             None,
         ]
 
-        configuration_dict[self.view.menubar.menu_resolution][
+        configuration_dict[self.view.menubar.menu_camera][
             "Camera Offset and Variance Maps"
         ] = [
             "standard",
@@ -696,7 +703,7 @@ class MenuController(GUIController):
             None,
         ]
 
-        configuration_dict[self.view.menubar.menu_resolution][
+        configuration_dict[self.view.menubar.menu_camera][
             "Optical Magnification Calibration"
         ] = ["standard", self.popup_pixel_size_calibration, None, None, None]
 

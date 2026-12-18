@@ -123,7 +123,7 @@ hardware assignments.
 Optical Magnification Calibration
 =================================
 
-Open :menuselection:`Microscope Configuration --> Optical Magnification Calibration`
+Open :menuselection:`Camera --> Optical Magnification Calibration`
 to measure micrometers per unbinned pixel for the current microscope and zoom.
 Choose an in-plane stage axis, scan a textured specimen, review the displacement
 fit and residuals, then accept or reject the result. Acceptance saves to the

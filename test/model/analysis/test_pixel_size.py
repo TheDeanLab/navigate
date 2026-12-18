@@ -107,9 +107,7 @@ def test_robust_fit_excludes_an_outlier_without_mutating_measurements():
     assert points == original
 
 
-@pytest.mark.parametrize(
-    "error", ["scale", "offset", "missing", "stationary", "direction"]
-)
+@pytest.mark.parametrize("error", ["scale", "missing", "stationary", "direction"])
 def test_bad_measurements_cannot_be_accepted(error):
     points = measurements()
     for p in points:
@@ -141,3 +139,103 @@ def test_signed_scan_and_exact_endpoint():
 def test_invalid_scan(args):
     with pytest.raises(ValueError):
         scan_positions(*args)
+
+
+@pytest.mark.parametrize("distance_sign", [1, -1])
+def test_many_exclusions_accepted_when_retained_span_is_sufficient(distance_sign):
+    points = measurements()
+    for point in points:
+        index = int((point["position"] - 1500) / 2)
+        point["position"] *= distance_sign
+        if index % 2:
+            point.update(valid=False, reason="Weak image correlation")
+    result = fit_pixel_size(points, (1, 1))
+    assert result["acceptable"], result["problems"]
+    assert result["pixel_size_um"] == pytest.approx(0.4)
+    assert all(f["coverage"] == pytest.approx(1) for f in result["fits"])
+    assert len(result["warnings"]) == 2
+
+
+def test_small_retained_region_rejected_despite_perfect_fit():
+    points = measurements(reverse=False)
+    for point in points:
+        point["shift"] = [v * 2 for v in point["shift"]]
+        if point["position"] > 1508:
+            point.update(valid=False, reason="Weak image correlation")
+    result = fit_pixel_size(points, (1, 1))
+    assert not result["acceptable"]
+    assert any("50%" in p for p in result["problems"])
+    assert result["fits"][0]["r_squared"] == pytest.approx(1)
+
+
+def test_reversal_offset_is_warning_only_with_agreeing_slopes():
+    points = measurements()
+    for point in points:
+        if point["pass"] == "Reverse":
+            point["shift"][0] += 4
+    result = fit_pixel_size(points, (1, 1))
+    assert result["acceptable"], result["problems"]
+    assert result["pixel_size_um"] == pytest.approx(0.4)
+    assert any("Reversal offset" in w for w in result["warnings"])
+    for point in points:
+        if point["pass"] == "Reverse":
+            point["shift"] = [v * 1.1 for v in point["shift"]]
+    result = fit_pixel_size(points, (1, 1))
+    assert not result["acceptable"]
+    assert any("Reversal offset" in p for p in result["problems"])
+
+
+def test_plot_keeps_failed_registrations_visible_without_inventing_shifts(tmp_path):
+    from matplotlib.figure import Figure
+    from navigate.view.popups.pixel_size_calibration_popup import (
+        draw_calibration_figure,
+    )
+
+    points = measurements(reverse=False)
+    points[-1] = dict(
+        position=1520,
+        valid=False,
+        **{"pass": "Forward"},
+        reason="Weak image correlation",
+    )
+    result = fit_pixel_size(points, (1, 1))
+    figure = Figure(figsize=(10, 6), layout="constrained")
+    grid = figure.add_gridspec(2, 2, height_ratios=(4, 1))
+    axes = [
+        figure.add_subplot(grid[0, 0]),
+        figure.add_subplot(grid[0, 1]),
+        figure.add_subplot(grid[1, :]),
+    ]
+    draw_calibration_figure(figure, axes, result)
+    assert axes[0].get_xlim()[1] > 20
+    np.testing.assert_allclose(axes[2].collections[1].get_offsets(), [[20, 0]])
+    assert len(axes[0].collections[0].get_offsets()) == 10
+    for suffix in ("svg", "pdf"):
+        output = tmp_path / f"calibration.{suffix}"
+        figure.savefig(output)
+        assert output.stat().st_size > 1000
+
+
+def test_plot_shows_all_rejections_when_no_fit_is_possible():
+    from matplotlib.figure import Figure
+    from navigate.view.popups.pixel_size_calibration_popup import (
+        draw_calibration_figure,
+    )
+
+    points = [
+        dict(
+            position=i * 5,
+            valid=False,
+            **{"pass": "Forward"},
+            reason="Weak correlation",
+        )
+        for i in range(6)
+    ]
+    result = fit_pixel_size(points, (1, 1))
+    figure = Figure()
+    axes = list(figure.subplots(3, 1))
+    draw_calibration_figure(figure, axes, result)
+    assert not result["acceptable"]
+    assert len(axes[2].collections[1].get_offsets()) == 6
+    draw_calibration_figure(figure, axes, None)
+    assert not axes[2].collections

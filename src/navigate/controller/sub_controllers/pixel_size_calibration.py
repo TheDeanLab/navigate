@@ -44,6 +44,7 @@ class PixelSizeCalibrationController:
         self.display_state = None
         self.expected_frames = 0
         self.target = None
+        self._restoring_settings = False
         self.parent.register_event_listener("pixel_size_calibration", self.handle_event)
         self.view.popup.protocol("WM_DELETE_WINDOW", self.close)
         self.view.inputs["axis"].bind("<<ComboboxSelected>>", self.axis_changed)
@@ -57,6 +58,56 @@ class PixelSizeCalibrationController:
         ):
             self.view.buttons[name].configure(command=callback)
         self.showup()
+        for variable in self.view.variables.values():
+            variable.trace_add("write", self._remember_settings)
+
+    def _remember_settings(self, *args: Any) -> None:
+        """Keep Tk preferences in GUI configuration, saved by normal application exit."""
+        if self._restoring_settings or self.target is None:
+            return
+        gui = self.parent.configuration.get("gui")
+        if gui is None:
+            update_config_dict(
+                self.parent.manager, self.parent.configuration, "gui", {}
+            )
+            gui = self.parent.configuration["gui"]
+        preferences = copy_proxy_object(gui.get("pixel_size_calibration", {}))
+        if not isinstance(preferences, dict):
+            preferences = {}
+        microscope, zoom = self.target
+        if not isinstance(preferences.get(microscope), dict):
+            preferences[microscope] = {}
+        preferences[microscope][zoom] = {
+            key: variable.get() for key, variable in self.view.variables.items()
+        }
+        update_config_dict(
+            self.parent.manager, gui, "pixel_size_calibration", preferences
+        )
+
+    def _saved_settings(self, target: tuple[str, str]) -> dict:
+        """Read preferences for a microscope/zoom, tolerating missing YAML sections."""
+        saved = copy_proxy_object(self.parent.configuration.get("gui", {}))
+        for key in ("pixel_size_calibration", *target):
+            saved = saved.get(key, {}) if isinstance(saved, dict) else {}
+        return saved if isinstance(saved, dict) else {}
+
+    @staticmethod
+    def _valid_saved_number(key: str, value: Any) -> bool:
+        """Validate persisted numeric inputs before restoring editable fields."""
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return False
+        if isinstance(value, bool) or not math.isfinite(number):
+            return False
+        return {
+            "start": True,
+            "step": number > 0,
+            "distance": number != 0,
+            "settle": 0 <= number <= 10,
+            "average": 1 <= number <= 10 and number.is_integer(),
+            "backlash": number >= 0,
+        }[key]
 
     def _context(self) -> tuple[str, str]:
         """Return the current microscope and zoom identity."""
@@ -67,7 +118,10 @@ class PixelSizeCalibrationController:
         """Raise the popup and refresh defaults when its target changes."""
         if not self.busy:
             target = self._context()
-            if self.target != target:
+            changed_target = self.target != target
+            self._restoring_settings = True
+            saved = self._saved_settings(target) if changed_target else {}
+            if changed_target:
                 self.target = target
                 self.measurement = None
                 self.view.plot(None)
@@ -95,9 +149,21 @@ class PixelSizeCalibrationController:
                     "settle": "0.2",
                     "average": "3",
                     "backlash": "0",
+                    "reverse": True,
+                    "return_to_start": True,
                 }.items():
+                    candidate = saved.get(key)
+                    if key == "axis":
+                        if candidate in axes:
+                            value = candidate
+                    elif key in ("reverse", "return_to_start"):
+                        if isinstance(candidate, bool):
+                            value = candidate
+                    elif self._valid_saved_number(key, candidate):
+                        # A coordinate belongs to the saved axis, not its fallback.
+                        if key != "start" or saved.get("axis") in axes:
+                            value = str(candidate)
                     self.view.variables[key].set(value)
-                self.use_current_position()
             channels = self.parent.configuration["experiment"]["MicroscopeState"][
                 "channels"
             ]
@@ -107,11 +173,19 @@ class PixelSizeCalibrationController:
             }
             labels = list(self.channel_labels)
             self.view.inputs["channel"].configure(values=labels)
+            if changed_target and saved.get("channel") in labels:
+                self.view.variables["channel"].set(saved["channel"])
             if self.view.variables["channel"].get() not in labels:
                 self.view.variables["channel"].set(labels[0] if labels else "")
+            self._restoring_settings = False
+            if changed_target and not self.view.variables["start"].get():
+                self.use_current_position()
             self._refresh_context()
             self._refresh_buttons()
-        self.view.popup.showup()
+        # PopUp.showup() forces global topmost status; this is a modeless window.
+        self.view.popup.attributes("-topmost", False)
+        self.view.popup.deiconify()
+        self.view.popup.lift()
 
     def _refresh_context(self) -> None:
         """Display the exact setting that acceptance will replace."""
@@ -405,6 +479,12 @@ class PixelSizeCalibrationController:
             else:
                 self.view.status.set(
                     "Cannot accept this measurement: " + " ".join(result["problems"])
+                )
+            if result.get("warnings"):
+                self.view.status.set(
+                    self.view.status.get()
+                    + "\nWarnings: "
+                    + " ".join(result["warnings"])
                 )
             self._refresh_buttons()
         elif payload["status"] == "failed":

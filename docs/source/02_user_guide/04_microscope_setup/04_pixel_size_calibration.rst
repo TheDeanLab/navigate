@@ -3,7 +3,7 @@
 Calibrating Optical Pixel Size
 ==============================
 
-Use :menuselection:`Microscope Configuration --> Optical Magnification Calibration`
+Use :menuselection:`Camera --> Optical Magnification Calibration`
 to measure the specimen distance represented by one camera pixel. **navigate**
 moves a stage through known distances, aligns images of the same specimen, and
 fits image displacement against stage readback. The result is micrometers per
@@ -72,12 +72,15 @@ cross-correlation. It does not accumulate frame-to-frame displacements. It check
 image texture, usable overlap, correlation strength, repeated correlation peaks,
 and saturation when the camera's output bit depth is known. A robust fit excludes
 outlying positions. Acceptance requires at least five reliable positions per
-pass, at least 20 unbinned pixels of measured travel, and no more than 20% rejected
-positions. Fits must have R² of at least 0.995 and RMS residuals no larger than
+pass, at least 20 unbinned pixels of measured travel, and reliable positions
+spanning at least 50% of each pass's measured scan range. The fraction of excluded
+positions is reported for review rather than used as a fixed rejection cutoff.
+Fits must have R² of at least 0.995 and RMS residuals no larger than
 1% of the measured travel or 0.5 pixels, whichever is larger. Forward and reverse
 pixel sizes must agree within 2% and their image motion directions within two
-degrees; their reversal offset must be within 1% of
-travel or one pixel, whichever is larger.
+degrees. A reversal offset greater than 1% of travel or one unbinned pixel
+(whichever is larger) is a warning when these slope checks pass; inspect backlash
+or drift before accepting.
 
 Press :guilabel:`Accept and save` to replace the current microscope/zoom's
 ``zoom.pixel_size`` entry in the configuration file shown in the header.
@@ -114,3 +117,15 @@ Improve accuracy
 Synthetic devices can exercise the workflow but do not validate physical stage
 accuracy or optical scale. Their default random images are not a translating
 specimen and are expected to fail correlation checks.
+
+
+Reviewing and exporting diagnostics
+----------------------------------
+
+The displacement and residual panels show retained measurements and fitted outliers.
+The sampling-coverage panel shows every position, including failed registrations
+that have no measurable displacement. Crosses mark exclusions; the scrollable
+list gives each excluded position and its reason. All panels cover the full
+measured scan range. Residuals describe retained-fit precision, not stage accuracy.
+Use the plot toolbar's save button to export PDF or SVG for vector graphics.
+Warnings remain visible before acceptance and are saved with the measurement.

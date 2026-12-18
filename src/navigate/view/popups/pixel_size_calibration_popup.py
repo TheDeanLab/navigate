@@ -6,13 +6,14 @@
 from __future__ import annotations
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, font as tkfont
 
 import numpy as np
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
 
 from navigate.view.custom_widgets.popup import PopUp
+from navigate.view.theme import get_theme_color
 
 
 class PixelSizeCalibrationPopup:
@@ -28,12 +29,12 @@ class PixelSizeCalibrationPopup:
         self.popup = PopUp(
             root,
             "Optical Magnification Calibration",
-            "920x780+100+60",
+            "1100x1000+100+30",
             top=False,
             transient=False,
         )
         self.popup.resizable(True, True)
-        self.popup.minsize(920, 680)
+        self.popup.minsize(1000, 760)
         frame = self.popup.get_frame()
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(3, weight=1)
@@ -96,18 +97,95 @@ class PixelSizeCalibrationPopup:
             widget = ttk.Checkbutton(controls, text=label, variable=variable)
             self.inputs[name] = widget
             widget.grid(row=4, column=col * 3, columnspan=3, sticky="w", pady=8)
-        self.figure = Figure(figsize=(8.5, 3.2), dpi=100)
-        self.axes = self.figure.subplots(1, 2)
+        self.figure = Figure(figsize=(10, 5), dpi=100, layout="constrained")
+        grid = self.figure.add_gridspec(2, 2, height_ratios=(4, 1))
+        self.axes = [
+            self.figure.add_subplot(grid[0, 0]),
+            self.figure.add_subplot(grid[0, 1]),
+            self.figure.add_subplot(grid[1, :]),
+        ]
+        toolbar_frame = ttk.Frame(frame)
+        toolbar_frame.grid(row=4, column=0, sticky="ew", padx=12)
+
         self.canvas = FigureCanvasTkAgg(self.figure, master=frame)
         self.canvas.get_tk_widget().grid(row=3, column=0, sticky="nsew", padx=12)
+        self.toolbar = NavigationToolbar2Tk(
+            self.canvas, toolbar_frame, pack_toolbar=False
+        )
+        self.toolbar.pack(side="left")
+        diagnostics = ttk.LabelFrame(
+            frame,
+            text="Excluded positions — stage displacement relative to first image (µm)",
+        )
+        diagnostics.grid(row=5, column=0, sticky="ew", padx=12, pady=4)
+        diagnostics.columnconfigure(0, weight=1)
+        # Scope the palette to this table, including native theme state maps.
+        style = ttk.Style(frame)
+        table_style = "Calibration.Treeview"
+        background = get_theme_color("input_bg", "#202833")
+        foreground = get_theme_color("text", "#edf2f7")
+        selection = get_theme_color("accent", "#2463a0")
+        style.configure(
+            table_style,
+            background=background,
+            fieldbackground=background,
+            foreground=foreground,
+            font="TkDefaultFont",
+            rowheight=tkfont.nametofont("TkDefaultFont", root=frame).metrics(
+                "linespace"
+            )
+            + 10,
+        )
+        style.map(
+            table_style,
+            background=[("selected", selection), ("!selected", background)],
+            foreground=[("selected", "#ffffff"), ("!selected", foreground)],
+        )
+        style.configure(
+            table_style + ".Heading",
+            background=background,
+            foreground=foreground,
+            font="TkHeadingFont",
+        )
+        style.map(
+            table_style + ".Heading",
+            background=[("active", background), ("!active", background)],
+            foreground=[("active", foreground), ("!active", foreground)],
+        )
+        self.rejections = ttk.Treeview(
+            diagnostics,
+            style=table_style,
+            columns=("pass", "position", "reason"),
+            show="headings",
+            height=4,
+        )
+        for key, title, width in (
+            ("pass", "Pass", 90),
+            ("position", "Displacement (µm)", 140),
+            ("reason", "Reason", 650),
+        ):
+            self.rejections.heading(key, text=title)
+            self.rejections.column(key, width=width, stretch=key == "reason")
+        self.rejections.grid(row=0, column=0, sticky="ew")
+        scrollbar = ttk.Scrollbar(
+            diagnostics, orient="vertical", command=self.rejections.yview
+        )
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        horizontal_scrollbar = ttk.Scrollbar(
+            diagnostics, orient="horizontal", command=self.rejections.xview
+        )
+        horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
+        self.rejections.configure(
+            yscrollcommand=scrollbar.set, xscrollcommand=horizontal_scrollbar.set
+        )
         self.status = tk.StringVar(
             master=frame, value="Ready. No calibration has been measured."
         )
         ttk.Label(frame, textvariable=self.status, wraplength=870).grid(
-            row=4, column=0, sticky="w", padx=12, pady=8
+            row=6, column=0, sticky="w", padx=12, pady=8
         )
         buttons = ttk.Frame(frame, padding=12)
-        buttons.grid(row=5, column=0, sticky="e")
+        buttons.grid(row=7, column=0, sticky="e")
         for index, (name, label) in enumerate(
             (
                 ("run", "Run calibration"),
@@ -140,52 +218,141 @@ class PixelSizeCalibrationPopup:
         )
 
     def plot(self, result: dict | None) -> None:
-        """Plot projected unbinned displacement and residuals for each fitted pass."""
-        distance_ax, residual_ax = self.axes
-        for ax in self.axes:
-            ax.clear()
-            ax.set_xlabel("Stage displacement (µm)")
-        distance_ax.set_ylabel("Image displacement (unbinned pixels)")
-        residual_ax.set_ylabel("Fit residual (unbinned pixels)")
-        residual_ax.axhline(0, color="gray", linewidth=0.7)
+        """Render fits, residuals and sampling coverage without hiding failed positions."""
+        draw_calibration_figure(self.figure, self.axes, result)
+        self.rejections.delete(*self.rejections.get_children())
         if result and result["samples"]:
             origin = result["samples"][0]["position"]
-            for fit, color in zip(result["fits"], ("#2675b8", "#d77922")):
-                points = [
-                    p
-                    for p in result["samples"]
-                    if p["pass"] == fit["pass"] and "pixels" in p
-                ]
-                if not points:
-                    continue
-                x = [p["position"] - origin for p in points]
-                distance_ax.scatter(
-                    x,
-                    [p["pixels"] for p in points],
-                    s=18,
+            for point in result["samples"]:
+                if not point["valid"]:
+                    self.rejections.insert(
+                        "",
+                        "end",
+                        values=(
+                            point["pass"],
+                            f"{point['position'] - origin:.3f}",
+                            point.get("reason", "Registration unavailable"),
+                        ),
+                    )
+        self.canvas.draw_idle()
+
+
+def draw_calibration_figure(figure: Figure, axes: list, result: dict | None) -> None:
+    """Draw exportable calibration diagnostics; unavailable shifts appear only in coverage.
+
+    Parameters
+    ----------
+    figure : matplotlib.figure.Figure
+        Figure owning the three axes.
+    axes : list
+        Displacement, residual and sampling-coverage axes.
+    result : dict or None
+        Fit result, including rejected measurements and their reasons.
+    """
+    distance_ax, residual_ax, coverage_ax = axes
+    for ax, title in zip(
+        axes, ("A  Displacement", "B  Fit residuals", "C  Sampling coverage")
+    ):
+        ax.clear()
+        ax.set_facecolor("white")
+        ax.set_title(title, loc="left", fontsize=11, fontweight="bold", pad=10)
+        ax.set_xlabel("Stage displacement (µm)", fontsize=10)
+        ax.tick_params(labelsize=9, direction="out", width=0.7)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.grid(axis="y", color="#e5e7eb", linewidth=0.6)
+        ax.set_axisbelow(True)
+    distance_ax.set_ylabel("Displacement (unbinned px)", fontsize=10)
+    residual_ax.set_ylabel("Residual (unbinned px)", fontsize=10)
+    residual_ax.axhline(0, color="#67717a", linewidth=0.8, linestyle="--")
+    coverage_ax.set_yticks([])
+    figure.set_facecolor("white")
+    if result and result["samples"]:
+        samples = result["samples"]
+        origin = samples[0]["position"]
+        passes = list(dict.fromkeys(p["pass"] for p in samples))
+        fits = {f["pass"]: f for f in result["fits"]}
+        for index, name in enumerate(passes):
+            color = ("#0072B2", "#D55E00")[index % 2]
+            marker = ("o", "s")[index % 2]
+            points = [p for p in samples if p["pass"] == name]
+            valid = [p for p in points if p["valid"] and "pixels" in p]
+            rejected = [p for p in points if not p["valid"]]
+            for subset, symbol, shade in (
+                ([p for p in points if p["valid"]], marker, color),
+                (rejected, "x", "#555555"),
+            ):
+                coverage_ax.scatter(
+                    [p["position"] - origin for p in subset],
+                    [index] * len(subset),
+                    marker=symbol,
+                    color=shade,
+                    s=24,
+                    linewidths=1,
+                )
+            for ax, field in ((distance_ax, "pixels"), (residual_ax, "residual")):
+                ax.scatter(
+                    [p["position"] - origin for p in valid],
+                    [p[field] for p in valid],
+                    s=25,
+                    marker=marker,
                     color=color,
-                    label=fit["pass"],
+                    edgecolors="white",
+                    linewidths=0.4,
+                    zorder=3,
+                    label=name,
                 )
-                residual_ax.scatter(
-                    x, [p["residual"] for p in points], s=18, color=color
-                )
-                rejected = [p for p in points if not p["valid"]]
-                distance_ax.scatter(
-                    [p["position"] - origin for p in rejected],
-                    [p["pixels"] for p in rejected],
+                outliers = [p for p in rejected if field in p]
+                ax.scatter(
+                    [p["position"] - origin for p in outliers],
+                    [p[field] for p in outliers],
                     marker="x",
-                    color="red",
+                    color="#555555",
+                    s=32,
+                    zorder=4,
                 )
+            if name in fits and valid:
+                fit = fits[name]
                 slope = np.asarray(fit["slope"])
                 unit = slope / np.linalg.norm(slope)
-                ends = np.array([min(x), max(x)])
-                predicted = (ends + origin) / fit["pixel_size_um"] + np.asarray(
-                    fit["intercept"]
-                ) @ unit
-                distance_ax.plot(ends, predicted, color=color, linewidth=1)
-            if result["fits"]:
-                distance_ax.legend()
-        lower, upper = residual_ax.get_ylim()
-        residual_ax.set_ylim(min(lower, -0.5), max(upper, 0.5))
-        self.figure.tight_layout()
-        self.canvas.draw_idle()
+                ends = np.array(
+                    [
+                        min(p["position"] for p in valid),
+                        max(p["position"] for p in valid),
+                    ]
+                )
+                predicted = (
+                    ends / fit["pixel_size_um"] + np.asarray(fit["intercept"]) @ unit
+                )
+                distance_ax.plot(
+                    ends - origin, predicted, color=color, linewidth=1.2, zorder=2
+                )
+                residual_ax.text(
+                    0.03,
+                    0.97 - index * 0.13,
+                    f"{name}: {fit['pixel_size_um']:.5g} µm/px; RMS {fit['rms_pixels']:.3g} px",
+                    transform=residual_ax.transAxes,
+                    va="top",
+                    fontsize=8,
+                    color=color,
+                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.85),
+                )
+        coverage_ax.set_yticks(range(len(passes)), passes)
+        coverage_ax.set_ylim(-0.6, len(passes) - 0.4)
+        coverage_ax.text(
+            1,
+            1.08,
+            "× Excluded position",
+            transform=coverage_ax.transAxes,
+            ha="right",
+            fontsize=8,
+            color="#555555",
+        )
+        positions = np.array([p["position"] - origin for p in samples])
+        pad = max(float(np.ptp(positions)) * 0.04, 1)
+        for ax in axes:
+            ax.set_xlim(float(positions.min()) - pad, float(positions.max()) + pad)
+        if fits:
+            distance_ax.legend(frameon=False, fontsize=9, loc="best")
+    lower, upper = residual_ax.get_ylim()
+    bound = max(abs(lower), abs(upper), 0.5)
+    residual_ax.set_ylim(-bound, bound)

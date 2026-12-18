@@ -172,7 +172,7 @@ def fit_pixel_size(samples: list[dict], binning: tuple[int, int]) -> dict[str, A
     if len(binning) != 2 or any(v < 1 for v in binning):
         raise ValueError("Invalid camera binning.")
     points = [dict(sample) for sample in samples]
-    fits, problems = [], []
+    fits, problems, warnings = [], [], []
     for pass_name in dict.fromkeys(p["pass"] for p in points):
         candidates = [p for p in points if p["pass"] == pass_name and p["valid"]]
         if len(candidates) < 5:
@@ -218,6 +218,18 @@ def fit_pixel_size(samples: list[dict], binning: tuple[int, int]) -> dict[str, A
         for point, value, residual in zip(candidates, y, residuals):
             point["pixels"] = float(value @ (slope / rate))
             point["residual"] = float(residual @ (slope / rate))
+        total = sum(p["pass"] == pass_name for p in points)
+        measured_positions = [p["position"] for p in points if p["pass"] == pass_name]
+        full_span = float(np.ptp(measured_positions))
+        coverage = float(np.ptp(x[keep]) / full_span) if full_span > 0 else 0.0
+        if coverage < 0.5:
+            problems.append(
+                f"{pass_name}: reliable positions span less than 50% of the scan range."
+            )
+        if total > keep.sum():
+            warnings.append(
+                f"{pass_name}: {total - int(keep.sum())} of {total} positions excluded; retained span {coverage:.0%}."
+            )
         fits.append(
             {
                 "pass": pass_name,
@@ -228,11 +240,10 @@ def fit_pixel_size(samples: list[dict], binning: tuple[int, int]) -> dict[str, A
                 "rms_pixels": rms,
                 "span_pixels": span,
                 "inliers": int(keep.sum()),
+                "total_positions": total,
+                "coverage": coverage,
             }
         )
-        total = sum(p["pass"] == pass_name for p in points)
-        if keep.sum() < 0.8 * total:
-            problems.append(f"{pass_name}: more than 20% of positions were rejected.")
         if r2 < 0.995 or rms > max(0.5, span * 0.01):
             problems.append(
                 f"{pass_name}: excessive fit residuals; check drift or focus."
@@ -259,7 +270,14 @@ def fit_pixel_size(samples: list[dict], binning: tuple[int, int]) -> dict[str, A
             - origin * np.array(second["slope"])
         )
         if offset > max(1.0, first["span_pixels"] * 0.01):
-            problems.append("Reversal offset exceeds 1% of travel (or one pixel).")
+            message = f"Reversal offset is {offset:.3g} unbinned pixels; exceeds 1% of travel (or one pixel)."
+            if difference <= 0.02 and cosine >= math.cos(math.radians(2)):
+                warnings.append(
+                    message
+                    + " Slopes agree; inspect backlash or drift before accepting."
+                )
+            else:
+                problems.append(message)
     return {
         "acceptable": bool(fits) and not problems,
         "pixel_size_um": (
@@ -268,4 +286,5 @@ def fit_pixel_size(samples: list[dict], binning: tuple[int, int]) -> dict[str, A
         "fits": fits,
         "samples": points,
         "problems": problems,
+        "warnings": warnings,
     }

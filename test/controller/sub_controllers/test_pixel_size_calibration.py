@@ -18,6 +18,7 @@ class Variable:
     def __init__(self, value=""):
         self.value = value
         self.owner = threading.get_ident()
+        self.callbacks = []
 
     def get(self):
         assert threading.get_ident() == self.owner
@@ -26,6 +27,11 @@ class Variable:
     def set(self, value):
         assert threading.get_ident() == self.owner
         self.value = value
+        for callback in self.callbacks:
+            callback()
+
+    def trace_add(self, mode, callback):
+        self.callbacks.append(callback)
 
 
 @pytest.fixture
@@ -412,6 +418,7 @@ def test_worker_queue_failure_allows_readback_and_cancellation_retry(popup):
 
 def test_opening_during_acquisition_does_not_default_to_zero_coordinate(popup):
     controller, parent, view, jobs, _ = popup
+    parent.configuration["gui"] = {}  # No saved coordinate to restore.
     parent.acquire_bar_controller.is_acquiring = True
     controller.target = None
     controller.showup()
@@ -479,3 +486,106 @@ def test_accept_detaches_inherited_zoom_proxy(popup):
         # future calibrations, rather than an untracked local dictionary copy.
         scopes["scope"]["zoom"]["pixel_size"]["1x"] = 0.43
         assert scopes["scope"]["zoom"]["pixel_size"]["1x"] == 0.43
+
+
+def test_completion_displays_warnings_without_disabling_acceptance(popup):
+    controller, parent, view, jobs, _ = popup
+    payload = complete(controller)
+    payload["result"]["warnings"] = ["Reversal offset; slopes agree."]
+    controller.handle_event(payload)
+    assert "Warnings: Reversal offset; slopes agree." in view.status.get()
+    assert controller.measurement["result"]["acceptable"]
+
+
+def test_showup_raises_popup_without_global_topmost(popup):
+    controller, parent, view, jobs, _ = popup
+    view.popup.reset_mock()
+    controller.showup()
+    view.popup.attributes.assert_called_once_with("-topmost", False)
+    view.popup.deiconify.assert_called_once_with()
+    view.popup.lift.assert_called_once_with()
+    view.popup.showup.assert_not_called()
+
+
+def test_preferences_restore_per_target_and_survive_yaml_roundtrip(popup):
+    controller, parent, view, jobs, _ = popup
+    expected = dict(
+        axis="y",
+        channel="CH2",
+        start="123",
+        step="3",
+        distance="-30",
+        settle="1",
+        average="2",
+        backlash="4",
+        reverse=False,
+        return_to_start=False,
+    )
+    channels = parent.configuration["experiment"]["MicroscopeState"]["channels"]
+    channels["channel_2"] = {"is_selected": True}
+    for key, value in expected.items():
+        view.variables[key].set(value)
+    parent.configuration["gui"] = yaml.safe_load(
+        yaml.safe_dump(parent.configuration["gui"])
+    )
+    controller.target = None  # Simulate a newly created popup after restart.
+    controller.showup()
+    assert {k: v.get() for k, v in view.variables.items()} == expected
+    assert not jobs  # Restoring a coordinate does not query or move hardware.
+    parent.configuration["configuration"]["microscopes"]["scope"]["zoom"]["pixel_size"][
+        "2x"
+    ] = 0.25
+    parent.configuration["experiment"]["MicroscopeState"]["zoom"] = "2x"
+    controller.showup()
+    assert view.variables["axis"].get() == "x"
+    assert view.variables["reverse"].get() is True
+    assert (
+        parent.configuration["gui"]["pixel_size_calibration"]["scope"]["1x"] == expected
+    )
+
+
+def test_invalid_saved_preferences_fall_back(popup):
+    controller, parent, view, jobs, _ = popup
+    parent.configuration["gui"] = {
+        "pixel_size_calibration": {
+            "scope": {
+                "1x": dict(
+                    axis="theta",
+                    channel="CH99",
+                    start="123",
+                    step="nan",
+                    distance="0",
+                    settle="-1",
+                    average="1.5",
+                    backlash="bad",
+                    reverse="false",
+                )
+            }
+        }
+    }
+    controller.target = None
+    controller.showup()
+    assert view.variables["axis"].get() == "x"
+    assert view.variables["channel"].get() == "CH1"
+    assert view.variables["start"].get() == ""
+    assert view.variables["step"].get() == "2.56"
+    assert view.variables["distance"].get() == "25.6"
+    assert view.variables["reverse"].get() is True
+    assert len(jobs) == 1  # Existing default coordinate-read behavior, mocked.
+
+
+@pytest.mark.parametrize(
+    "saved", [None, [], "invalid", {"scope": None}, {"scope": {"1x": []}}]
+)
+def test_malformed_preferences_use_defaults(popup, saved):
+    controller, parent, view, jobs, _ = popup
+    parent.configuration["gui"] = {"pixel_size_calibration": saved}
+    controller.target = None
+    controller.showup()
+    assert view.variables["axis"].get() == "x"
+    assert view.variables["step"].get() == "2.56"
+    view.variables["settle"].set("1")
+    assert (
+        parent.configuration["gui"]["pixel_size_calibration"]["scope"]["1x"]["settle"]
+        == "1"
+    )

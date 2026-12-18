@@ -122,12 +122,12 @@ class HamamatsuBase(CameraBase, SequenceDevice):
         self.camera_parameters["y_pixels"] = self.camera_controller.max_image_height
         self.camera_parameters["x_pixels_min"] = self.camera_controller.min_image_width
         self.camera_parameters["y_pixels_min"] = self.camera_controller.min_image_height
-        self.camera_parameters[
-            "x_pixels_step"
-        ] = self.camera_controller.step_image_width
-        self.camera_parameters[
-            "y_pixels_step"
-        ] = self.camera_controller.step_image_height
+        self.camera_parameters["x_pixels_step"] = (
+            self.camera_controller.step_image_width
+        )
+        self.camera_parameters["y_pixels_step"] = (
+            self.camera_controller.step_image_height
+        )
         self.minimum_exposure_time, _, _ = self.camera_controller.get_property_range(
             "exposure_time"
         )
@@ -147,9 +147,9 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             else:
                 self.camera_controller.set_property_value("readout_speed", 1)
 
-        self.camera_parameters[
-            "pixel_size_in_microns"
-        ] = self.camera_controller.get_property_value("pixel_width")
+        self.camera_parameters["pixel_size_in_microns"] = (
+            self.camera_controller.get_property_value("pixel_width")
+        )
 
         # Values are pulled from the CameraParameters section of the configuration.yml
         # file. Exposure time converted here from milliseconds to seconds.
@@ -1116,10 +1116,45 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             logger.debug(f"can't set binning to {binning_string}")
             print(f"can't set binning to {binning_string}")
             return False
-        self.camera_controller.set_property_value(
-            "binning", binning_dict[binning_string]
-        )
+        factor = binning_dict[binning_string]
+        sdk = self.camera_controller
+        actual = self._discrete_value(sdk.get_property_value("binning"))
+        if actual != factor:
+            if not sdk.set_property_value("binning", factor):
+                logger.error("DCAM rejected %s binning", binning_string)
+                return False
+            actual = self._discrete_value(sdk.get_property_value("binning"))
+        if actual != factor:
+            logger.error("DCAM binning mismatch: expected %s, got %s", factor, actual)
+            return False
         self._refresh_image_format()
+        return True
+
+    def set_ROI_and_binning(
+        self,
+        roi_width: int = 2048,
+        roi_height: int = 2048,
+        center_x: int = 1024,
+        center_y: int = 1024,
+        binning: str = "1x1",
+    ) -> bool:
+        """Confirm the sensor subarray first, then the final binned frame size."""
+        if not super().set_ROI_and_binning(
+            roi_width, roi_height, center_x, center_y, binning
+        ):
+            return False
+        layout = self.camera_controller.get_frame_layout()
+        x_bin, y_bin = map(int, binning.split("x"))
+        if (layout.width * x_bin, layout.height * y_bin) != (roi_width, roi_height):
+            logger.error(
+                "DCAM returned %s x %s for %s x %s ROI with %s binning",
+                layout.width,
+                layout.height,
+                roi_width,
+                roi_height,
+                binning,
+            )
+            return False
         return True
 
     def set_ROI(
@@ -1172,29 +1207,24 @@ class HamamatsuBase(CameraBase, SequenceDevice):
             logger.debug(f"can't set roi to {roi_width} and {roi_height}")
             return False
 
-        # Set ROI
-        self.x_pixels, self.y_pixels = self.camera_controller.set_ROI(
-            roi_left, roi_top, roi_right, roi_bottom
-        )
-
-        logger.info(
-            "HamamatsuOrca - subarray_hpos, "
-            f"{self.camera_controller.get_property_value('subarray_hpos')}"
-        )
-        logger.info(
-            "HamamatsuOrca - subarray_hsize, "
-            f"{self.camera_controller.get_property_value('subarray_hsize')}"
-        )
-        logger.info(
-            "HamamatsuOrca - subarray_vpos, "
-            f"{self.camera_controller.get_property_value('subarray_vpos')}"
-        )
-        logger.info(
-            "HamamatsuOrca - subarray_vsize, "
-            f"{self.camera_controller.get_property_value('subarray_vsize')}"
-        )
-
-        return self.x_pixels == roi_width and self.y_pixels == roi_height
+        # DCAM returns image dimensions with the *previous* binning still
+        # applied. Only subarray properties are in unbinned sensor coordinates.
+        sdk = self.camera_controller
+        sdk.set_ROI(roi_left, roi_top, roi_right, roi_bottom)
+        for name, expected in (
+            ("subarray_hpos", roi_left),
+            ("subarray_vpos", roi_top),
+            ("subarray_hsize", roi_width),
+            ("subarray_vsize", roi_height),
+        ):
+            actual = self._discrete_value(sdk.get_property_value(name))
+            if actual != expected:
+                logger.error(
+                    "DCAM %s mismatch: expected %s, got %s", name, expected, actual
+                )
+                return False
+        self.x_pixels, self.y_pixels = int(roi_width), int(roi_height)
+        return True
 
     def initialize_image_series(
         self, data_buffer: Optional[list] = None, number_of_frames: int = 100

@@ -774,7 +774,6 @@ class Microscope:
         center_y = self.configuration["experiment"]["CameraParameters"][
             self.microscope_name
         ]["center_y"]
-        self.camera.set_ROI(img_width, img_height, center_x, center_y)
         return self.camera.set_ROI_and_binning(
             img_width,
             img_height,

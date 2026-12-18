@@ -1,6 +1,8 @@
 """Accepted optical calibration persists atomically to the chosen configuration."""
 
 import copy
+import multiprocessing
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -50,7 +52,10 @@ def test_failed_atomic_replace_preserves_file(calibration_file, monkeypatch):
     with pytest.raises(PermissionError):
         save_pixel_size_calibration(path, measurement)
     assert path.read_bytes() == original
-    assert list(path.parent.iterdir()) == [path]
+    assert set(path.parent.iterdir()) == {
+        path,
+        path.with_name(".custom.yaml.calibration.lock"),
+    }
 
 
 @pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
@@ -350,7 +355,10 @@ def test_concurrent_edit_is_not_overwritten(calibration_file, monkeypatch):
     with pytest.raises(RuntimeError, match="Configuration changed"):
         save_pixel_size_calibration(path, measurement)
     assert path.read_text() == "# independently edited\nother: 12\n"
-    assert list(path.parent.iterdir()) == [path]
+    assert set(path.parent.iterdir()) == {
+        path,
+        path.with_name(".custom.yaml.calibration.lock"),
+    }
 
 
 @pytest.mark.parametrize("trailer", [",", ", # keep trailing comment\n        "])
@@ -469,3 +477,50 @@ def test_migration_does_not_copy_records_to_inheriting_children(calibration_file
     assert "pixel_size_calibration" not in path.read_text()
     assert saved["microscopes"]["child (scope)"]["zoom"]["pixel_size"]["1x"] == 1
     assert yaml.safe_load(calibration_history_path(path).read_text()) == [old, current]
+
+
+def _pause_calibration_save(path, measurement, ready, resume):
+    """Hold the first writer between history and scale commits."""
+    import os
+
+    replace = os.replace
+
+    def pause_before_scale(source, target):
+        if target == path:
+            ready.set()
+            assert resume.wait(30)
+        replace(source, target)
+
+    with patch("navigate.tools.pixel_size_calibration.os.replace", pause_before_scale):
+        save_pixel_size_calibration(path, measurement)
+
+
+def test_concurrent_calibrations_serialize_history_and_scale(
+    calibration_file, monkeypatch
+):
+    path, _, first = calibration_file
+    second = copy.deepcopy(first)
+    second["settings"]["zoom"] = "2x"
+    second["result"]["pixel_size_um"] = 0.27
+    ctx = multiprocessing.get_context("spawn")
+    ready, resume = ctx.Event(), ctx.Event()
+    writer = ctx.Process(
+        target=_pause_calibration_save, args=(path, first, ready, resume)
+    )
+    writer.start()
+    try:
+        assert ready.wait(30)
+        with monkeypatch.context() as m:
+            m.setattr("navigate.tools.pixel_size_calibration._SAVE_TIMEOUT", 0)
+            with pytest.raises(TimeoutError, match="calibration"):
+                save_pixel_size_calibration(path, second)
+    finally:
+        resume.set()
+        writer.join(30)
+    assert writer.exitcode == 0
+
+    save_pixel_size_calibration(path, second)
+    history = yaml.safe_load(calibration_history_path(path).read_text())
+    assert [record["settings"]["zoom"] for record in history] == ["1x", "2x"]
+    zoom = yaml.safe_load(path.read_text())["microscopes"]["scope"]["zoom"]
+    assert zoom["pixel_size"] == {"1x": 0.42, "2x": 0.27}

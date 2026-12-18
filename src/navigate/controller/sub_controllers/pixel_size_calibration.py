@@ -438,11 +438,10 @@ class PixelSizeCalibrationController:
 
         def finished(error: str) -> None:
             self._stop_pending = False
-            if error:
-                self.view.status.set(f"Stop failed: {error}. Retry Cancel scan.")
-                return
             if self._capture_done:
-                self.capture_finished()
+                self.capture_finished(f"Stop failed: {error}" if error else "")
+            elif error:
+                self.view.status.set(f"Stop failed: {error}. Retry Cancel scan.")
 
         def worker() -> None:
             error = ""

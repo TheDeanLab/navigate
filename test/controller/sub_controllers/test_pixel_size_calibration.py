@@ -304,6 +304,31 @@ def test_cancel_holds_controls_until_capture_and_stop_both_finish(popup):
     assert controller.measurement is None
 
 
+@pytest.mark.parametrize("action", ["close", "exit"])
+def test_stop_error_after_capture_releases_controls_and_finishes_request(popup, action):
+    controller, parent, view, jobs, ui = popup
+    controller.start()
+    jobs.clear()
+    parent.model.run_command.side_effect = RuntimeError("stop RPC failed")
+    if action == "close":
+        controller.close()
+    else:
+        controller.block_command("exit")
+    controller.capture_finished()
+    assert controller.busy
+
+    run_worker(jobs, ui)
+
+    assert not controller.busy and not controller._stop_pending
+    assert not parent.acquire_bar_controller.is_acquiring
+    assert "stop RPC failed" in view.status.get()
+    assert "Retry" not in view.status.get()
+    if action == "close":
+        view.popup.withdraw.assert_called_once()
+    else:
+        parent.execute.assert_called_once_with("exit")
+
+
 def test_cancel_before_camera_worker_never_prepares_or_starts_hardware(popup):
     controller, parent, _, jobs, ui = popup
     controller.start()

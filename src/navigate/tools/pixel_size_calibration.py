@@ -12,8 +12,14 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+import threading
 
+from fasteners import InterProcessLock
 import yaml
+
+# POSIX record locks are per process, so serialize local writers as well.
+_SAVE_LOCK = threading.Lock()
+_SAVE_TIMEOUT = 10.0
 
 
 def _target_zoom(microscopes: dict, name: str) -> tuple[str, dict, dict]:
@@ -351,8 +357,27 @@ def save_pixel_size_calibration(path: str | os.PathLike, measurement: dict) -> d
     value = float(result["pixel_size_um"])
     if not result["acceptable"] or not math.isfinite(value) or value <= 0:
         raise ValueError("Only a successful calibration can be accepted.")
-    settings = measurement["settings"]
     destination = Path(path).resolve(strict=True)
+    # The two YAML files are replaced during a save. Lock a stable sibling
+    # and leave it in place so all waiting processes lock the same file.
+    lock = InterProcessLock(
+        destination.with_name(f".{destination.name}.calibration.lock")
+    )
+    with _SAVE_LOCK:
+        if not lock.acquire(timeout=_SAVE_TIMEOUT):
+            raise TimeoutError(
+                "Another instance is saving a calibration. Please retry."
+            )
+        try:
+            return _save_locked(destination, measurement, value)
+        finally:
+            lock.release()
+
+
+def _save_locked(destination: Path, measurement: dict, value: float) -> dict:
+    """Read, merge and commit both files while the calibration lock is held."""
+    settings = measurement["settings"]
+    result = measurement["result"]
     original = destination.read_bytes()
     source = original.decode("utf-8")
     config = yaml.load(source, Loader=yaml.FullLoader)

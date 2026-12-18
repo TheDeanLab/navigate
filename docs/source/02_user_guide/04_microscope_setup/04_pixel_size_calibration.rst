@@ -16,6 +16,11 @@ Choose a fixed, dense specimen with irregular texture. Focus carefully, use an
 unsaturated exposure, and keep the illumination and focus unchanged during the
 scan. Select one imaging channel in Channel Settings, then stop acquisition.
 
+Choose a waveform template that triggers one frame at a time, such as
+:guilabel:`Default`. In Light-Sheet mode, select a unidirectional readout.
+Calibration checks for repeated triggers before camera setup or stage motion.
+Use :guilabel:`Frames per position` to average multiple exposures.
+
 The chosen stage axis must translate the specimen **within the focal plane**.
 Camera rotation within that plane is allowed. An oblique stage axis or a move
 through a three-dimensional specimen changes the structures being imaged and

@@ -20,6 +20,7 @@ from navigate.model.analysis.pixel_size import (
 from navigate.model.features.feature_container import load_features
 from navigate.model.utils.exceptions import UserVisibleException
 from navigate.tools.common_functions import copy_proxy_object
+from navigate.tools.waveform_template_funcs import get_waveform_template_parameters
 
 
 class PixelSizeCalibration:
@@ -350,6 +351,19 @@ def validate_pixel_size_calibration(model: Any, settings: dict) -> None:
         raise RuntimeError("Stop the current acquisition before calibrating.")
     if getattr(model, "_resolution_change_task", None) is not None:
         raise RuntimeError("Wait for the microscope or zoom change before calibrating.")
+    # The signal/data handshake acknowledges one exposure at a time, even
+    # when averaging. Resolve dynamic repeat counts exactly as the DAQ does.
+    state = model.configuration["experiment"]["MicroscopeState"]
+    template = state.get("waveform_template", "Default")
+    repeat, expand = get_waveform_template_parameters(
+        template, model.configuration.get("waveform_templates", {}), state
+    )
+    if (repeat, expand) != (1, 1):
+        raise ValueError(
+            f"Calibration requires one camera trigger per exposure. The {template!r} "
+            f"waveform uses repeat={repeat}, expand={expand}. Choose a single-frame "
+            "template and a unidirectional readout before calibrating."
+        )
     PixelSizeCalibration(model, settings)
 
 

@@ -140,6 +140,40 @@ def test_invalid_plan_does_not_move_or_open_camera(scan, field, value):
     assert not model.is_acquiring
 
 
+@pytest.mark.parametrize(
+    "name,template",
+    [
+        ("Bidirectional", {"repeat": 1, "expand": 2}),
+        ("Custom", {"repeat": "timepoints", "expand": 1}),
+    ],
+)
+def test_multiframe_waveforms_fail_preflight_before_devices(scan, name, template):
+    model, settings, _ = scan
+    state = model.configuration["experiment"]["MicroscopeState"]
+    state.update(waveform_template=name, timepoints=3)
+    model.configuration["waveform_templates"] = {name: template}
+    model.prepare_acquisition = Mock()
+    with pytest.raises(ValueError, match="one camera trigger"):
+        Model.run_command(model, "pixel_size_calibration_validate", settings)
+    assert state["waveform_template"] == name
+    model.prepare_acquisition.assert_not_called()
+    model.get_stage_position.assert_not_called()
+    model.move_stage.assert_not_called()
+    model.active_microscope.prepare_channel.assert_not_called()
+
+
+def test_single_trigger_template_allows_frame_averaging(scan):
+    model, settings, _ = scan
+    state = model.configuration["experiment"]["MicroscopeState"]
+    state.update(waveform_template="Custom", timepoints=1)
+    model.configuration["waveform_templates"] = {
+        "Custom": {"repeat": "timepoints", "expand": 1}
+    }
+    assert settings["average"] == 2
+    assert Model.run_command(model, "pixel_size_calibration_validate", settings)
+    model.move_stage.assert_not_called()
+
+
 def test_cancel_wakes_signal_wait_without_return_motion(scan):
     model, settings, _ = scan
     feature = PixelSizeCalibration(model, settings)

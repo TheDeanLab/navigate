@@ -120,6 +120,14 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
     if not isinstance(value.get("output_directory", ""), str):
         raise TypeError("Output directory must be a path")
     exposure = value.get("exposure_time_ms", 1.0)
+    settling = value.get("settling_time_ms", 0.0)
+    if (
+        isinstance(settling, bool)
+        or not isinstance(settling, (int, float))
+        or not isfinite(settling)
+        or settling < 0
+    ):
+        raise ValueError("Additional settling time must be finite and nonnegative")
     if (
         isinstance(exposure, bool)
         or not isinstance(exposure, (int, float))
@@ -178,6 +186,7 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         "scan_execution": execution,
         "native_sync_confirmed": value.get("native_sync_confirmed", False),
         "exposure_time_ms": float(exposure),
+        "settling_time_ms": float(settling),
         "preview_id": value["request_id"],
         "request_id": value["request_id"],
         "acquisition_id": value.get("acquisition_id") or str(uuid4()),
@@ -399,6 +408,71 @@ class SlabAcquisitionService:
                 calibration_path=value.get("calibration_path", ""),
             )
 
+    def capture_reference(
+        self,
+        settings: Mapping[str, Any],
+        read_positions: Callable[[], Mapping[str, Any]],
+    ) -> dict[str, Any]:
+        """Capture fresh motor references without moving or changing optical geometry.
+
+        Parameters
+        ----------
+        settings : Mapping[str, Any]
+            Frozen calibration, selected axis roles, microscope and request ID.
+        read_positions : Callable
+            Fresh device reader returning absolute ``<axis>_pos`` coordinates.
+
+        Returns
+        -------
+        dict[str, Any]
+            Detached calibration response with a new specimen identity.
+        """
+        with self._lock:
+            if self.busy:
+                raise RuntimeError(
+                    "Stop the slab before capturing a specimen reference"
+                )
+            self._plan = None
+            self._settings = None
+            value = _snapshot(dict(settings))
+            if not isinstance(value.get("request_id"), str) or not value["request_id"]:
+                raise ValueError("Reference capture requires a request identifier")
+            calibration = _read_calibration(value)
+            roles = AxisRoles(**value["axis_roles"])
+            required = {axis for axis in asdict(roles).values() if axis is not None}
+            if not required.issubset(axis.name for axis in calibration.axes):
+                raise ValueError("Selected axes must belong to the loaded calibration")
+            positions = read_positions()
+            references = {}
+            for name in required:
+                position = positions.get(name + "_pos")
+                if (
+                    isinstance(position, bool)
+                    or not isinstance(position, (int, float))
+                    or not isfinite(position)
+                ):
+                    raise ValueError(f"No finite fresh position for stage axis {name}")
+                references[name] = float(position)
+            calibration = replace(
+                calibration,
+                calibration_id="specimen-" + uuid4().hex,
+                axes=tuple(
+                    (
+                        replace(axis, reference_um=references[axis.name])
+                        if axis.name in references
+                        else axis
+                    )
+                    for axis in calibration.axes
+                ),
+            )
+            self._settings = {"request_id": value["request_id"]}
+            return self._payload(
+                "reference",
+                "calibration",
+                calibration=calibration.to_dict(),
+                microscope=value.get("microscope"),
+            )
+
     def _retain_preflight_failure(
         self,
         error: Exception,
@@ -592,7 +666,8 @@ class SlabAcquisitionService:
                 and backend.instrument.fingerprint != frozen_identity
             ):
                 raise ValueError("Connected instrument identity changed; preview again")
-            duration = max(
+            settling_seconds = settings.get("settling_time_ms", 0.0) / 1000
+            duration = 2 * settling_seconds + max(
                 abs(s.departure_um - s.approach_um) / s.speed_um_s for s in plan.sweeps
             )
             if getattr(backend, "native_raster", False):
@@ -602,6 +677,7 @@ class SlabAcquisitionService:
                     * sum(
                         abs(plan.sweeps[i].departure_um - plan.sweeps[i].approach_um)
                         / plan.sweeps[i].speed_um_s
+                        + 2 * settling_seconds
                         for i in g
                     )
                     + abs(plan.sweeps[g[-1]].slow_um - plan.sweeps[g[0]].slow_um) / 100
@@ -770,6 +846,9 @@ class SlabAcquisitionService:
         if settings.get("scan_execution") == "native":
             requested["scan_execution"] = "native"
         if settings["backend"] == "physical":
+            # Absent/zero retains the identity of earlier zero-settling runs.
+            if settings.get("settling_time_ms", 0):
+                requested["settling_time_ms"] = settings["settling_time_ms"]
             requested.update(
                 {
                     key: settings[key]

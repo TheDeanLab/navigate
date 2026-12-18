@@ -1245,6 +1245,7 @@ class Model:
                     **native_options,
                     instrument=settings["instrument"],
                     operating_point=settings["operating_point"],
+                    settling_time_ms=settings.get("settling_time_ms", 0.0),
                     camera=microscope.camera,
                     stage=stage,
                     daq=microscope.daq,
@@ -1263,7 +1264,12 @@ class Model:
                 preview_queue=getattr(self, "slab_preview_queue", None),
             )
             self._slab_service = service
-        if command in ("slab_preview", "slab_acquire", "slab_calibration"):
+        if command in (
+            "slab_preview",
+            "slab_acquire",
+            "slab_calibration",
+            "slab_reference",
+        ):
             if service.busy:
                 raise RuntimeError("A slab is active or requires recovery")
             scopes = (
@@ -1285,6 +1291,12 @@ class Model:
                 )
             ):
                 raise RuntimeError("Stop acquisition and finish device changes first")
+        if command == "slab_reference":
+            if settings.get("microscope") != self.active_microscope_name:
+                raise ValueError("Microscope changed. Reopen Continuous Slab first")
+            return service.capture_reference(
+                settings, lambda: self.get_stage_position(require_fresh=True)
+            )
         if command == "slab_calibration":
             return service.import_calibration(settings)
         if command == "slab_preview":
@@ -1326,6 +1338,7 @@ class Model:
             "slab_recover",
             "slab_status",
             "slab_calibration",
+            "slab_reference",
         ):
             settings = args[0] if args else None
             try:

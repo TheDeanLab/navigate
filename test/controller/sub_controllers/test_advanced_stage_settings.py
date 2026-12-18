@@ -1,4 +1,5 @@
 import os
+from multiprocessing import Manager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -8,6 +9,82 @@ from navigate.config.config import get_navigate_path
 from navigate.controller.sub_controllers.stages_advanced import (
     AdvancedStageParametersController,
 )
+
+
+@pytest.mark.parametrize("qualification", ["nominal", "measured"])
+def test_stage_save_reload_preserves_optical_metadata_and_preload(
+    tmp_path, qualification
+):
+    from navigate.config.config import update_config_dict
+    from navigate.config.preload import PreloadReport, _run_rules
+    from navigate.tools.file_functions import load_yaml_file
+    from navigate.tools.slab_optical_geometry import (
+        OpticalGeometryDocument,
+        geometry_fingerprint,
+    )
+    from test.config.test_slab_optical_preload import nominal_optics, optical_rule
+
+    optics = nominal_optics()
+    view = optics["views"][0]
+    view["qualification"].update(status=qualification, date="2026-12-12")
+    if qualification == "measured":
+        view["qualification"].update(
+            method="Bead calibration",
+            evidence="beads.json",
+            rms_error_um=0.25,
+            geometry_fingerprint=geometry_fingerprint(view),
+        )
+    before = OpticalGeometryDocument.from_dict(optics)
+    path = tmp_path / "configuration.yaml"
+    with Manager() as manager:
+        configuration = manager.dict()
+        update_config_dict(
+            manager,
+            configuration,
+            "configuration",
+            {
+                "microscopes": {
+                    "scope": {
+                        "stage": {"x_min": -100.5, "x_max": 100.5},
+                        "slab_optical_geometry": optics,
+                    }
+                }
+            },
+        )
+        controller = AdvancedStageParametersController.__new__(
+            AdvancedStageParametersController
+        )
+        controller.parent_controller = SimpleNamespace(
+            manager=manager,
+            configuration=configuration,
+            configuration_path=str(path),
+            configuration_controller=SimpleNamespace(update_configuration=MagicMock()),
+            execute=MagicMock(),
+        )
+        controller.current_microscope = "scope"
+        controller.stage_dict = {"x_min": -123.4, "x_max": 234.5}
+        for _ in range(2):
+            controller.save_stage_parameters()
+            loaded = load_yaml_file(str(path))
+            microscope = loaded["microscopes"]["scope"]
+            assert microscope["stage"] == controller.stage_dict
+            assert microscope["slab_optical_geometry"] == optics
+            assert (
+                OpticalGeometryDocument.from_dict(
+                    microscope["slab_optical_geometry"]
+                ).fingerprint
+                == before.fingerprint
+            )
+            report = PreloadReport()
+            _run_rules(
+                SimpleNamespace(configuration={"configuration": loaded}, report=report),
+                [optical_rule()],
+            )
+            assert not report.issues
+            update_config_dict(manager, configuration, "configuration", loaded)
+        controller.parent_controller.execute.assert_called_with(
+            "update_stage_limits", "scope"
+        )
 
 
 def test_limit_edit_immediately_refreshes_open_autofocus_popup(

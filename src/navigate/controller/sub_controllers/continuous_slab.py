@@ -42,6 +42,7 @@ SWEEP_ORDER_LABELS = {
 DEFAULT_VALUES = {
     "scan_execution": "Independent rows",
     "native_sync_confirmed": "no",
+    "settling_time_ms": "100",
     "calibration_path": "",
     "fast_axis": "",
     "slow_axis": "",
@@ -117,6 +118,7 @@ class ContinuousSlabController:
         self._updating = False
         self._closed = False
         self._busy = False
+        self._reference_pending = False
         self._recovery_required = False
         self._terminal_received = False
         self._request_id: str | None = None
@@ -151,6 +153,7 @@ class ContinuousSlabController:
             ("close", self.close_popup),
             ("browse_calibration", self.browse_calibration),
             ("load_calibration", self.import_calibration),
+            ("use_current_position", self.use_current_stage_position),
             ("browse_output", self.browse_output),
             ("optical_preset", self.optical_preset),
             ("optical_apply", self.apply_optical_view),
@@ -243,6 +246,7 @@ class ContinuousSlabController:
             "acquisition_id",
             "height_mode",
             "exposure_time_ms",
+            "settling_time_ms",
         ):
             if settings.get(name) is not None:
                 values[name] = str(settings[name])
@@ -379,6 +383,7 @@ class ContinuousSlabController:
             details.append(
                 f"{axis['name']}: {axis.get('controller', '')}/"
                 f"{axis.get('hardware_axis', '')}; limits {axis['limits_um']} µm; "
+                f"reference {axis.get('reference_um', 0):g} µm; "
                 f"specimen direction {axis['direction']}"
             )
         details.append("Views: " + ", ".join(views))
@@ -486,7 +491,7 @@ class ContinuousSlabController:
 
     def _optical_changed(self, name: str) -> None:
         """Preserve per-view edits and invalidate frozen acquisition previews."""
-        if self._updating or self._closed or self._busy:
+        if self._updating or self._closed or self._busy or self._reference_pending:
             return
         self._file_token = None
         if name == "view_id":
@@ -855,6 +860,9 @@ class ContinuousSlabController:
         exposure = number("exposure_time_ms")
         if exposure <= 0:
             raise ValueError("Common exposure must be positive")
+        settling = number("settling_time_ms")
+        if settling < 0:
+            raise ValueError("Additional settling time must be nonnegative")
         return {
             "schema_version": 1,
             "calibration_path": values["calibration_path"],
@@ -882,6 +890,7 @@ class ContinuousSlabController:
             "scope_only": values["scope_only"] == "yes",
             "acquisition_id": values["acquisition_id"],
             "exposure_time_ms": exposure,
+            "settling_time_ms": settling,
             "optical_geometry": _snapshot(self._optical_document),
             "optical_geometry_source": self._optical_source,
             "optical_microscope": self._optical_microscope,
@@ -1081,7 +1090,7 @@ class ContinuousSlabController:
         self.view.overlap_summary.set("\n".join(overlap_lines))
 
     def _changed(self, *_: Any) -> None:
-        if self._updating or self._closed or self._busy:
+        if self._updating or self._closed or self._busy or self._reference_pending:
             return
         self._persist_data_preferences()
         self._schedule_sampling_update()
@@ -1113,12 +1122,14 @@ class ContinuousSlabController:
         self._update_buttons()
 
     def _update_buttons(self) -> None:
-        self.view.set_busy(self._busy)
-        self.view.buttons["preview"].configure(
-            state="disabled" if self._busy else "normal"
+        locked = self._busy or self._reference_pending
+        self.view.set_busy(locked)
+        self.view.buttons["preview"].configure(state="disabled" if locked else "normal")
+        self.view.buttons["use_current_position"].configure(
+            state="normal" if self._calibration and not locked else "disabled"
         )
         can_acquire = (
-            not self._busy
+            not locked
             and self._preview_settings is not None
             and self._execution_allowed
             and bool(self._preview_settings.get("output_directory"))
@@ -1144,7 +1155,7 @@ class ContinuousSlabController:
 
     def preview(self) -> bool:
         """Freeze setup and ask the worker to load calibration and plan coverage."""
-        if self._busy or self._closed:
+        if self._busy or self._closed or self._reference_pending:
             return False
         try:
             settings = self._collect_settings()
@@ -1171,6 +1182,7 @@ class ContinuousSlabController:
         if (
             self._closed
             or self._busy
+            or self._reference_pending
             or self._preview_settings is None
             or not self._execution_allowed
             or not self._preview_settings.get("output_directory")
@@ -1217,7 +1229,7 @@ class ContinuousSlabController:
 
     def import_calibration(self) -> bool:
         """Read measured geometry on the worker independently of volume validity."""
-        if self._busy or self._closed:
+        if self._busy or self._closed or self._reference_pending:
             return False
         path = self.view.variables["calibration_path"].get().strip()
         if not path:
@@ -1239,6 +1251,92 @@ class ContinuousSlabController:
             return False
         return True
 
+    def use_current_stage_position(self) -> bool:
+        """Request a fresh specimen reference through the model worker."""
+        if self._busy or self._closed or self._reference_pending:
+            return False
+        if self._calibration is None:
+            self.view.status.set("Load a specimen calibration first.")
+            return False
+        if self._microscope_name() != self._optical_microscope:
+            self.view.status.set(
+                "Microscope changed. Close and reopen Continuous Slab."
+            )
+            return False
+        settings = {
+            "request_id": uuid4().hex,
+            "microscope": self._microscope_name(),
+            "calibration": _snapshot(self._calibration),
+            "axis_roles": {
+                role: self.view.variables[role + "_axis"].get().strip() or None
+                for role in ("fast", "slow", "height", "focus")
+            },
+        }
+        self._request_id = settings["request_id"]
+        self._terminal_received = False
+        self._preview_settings = None
+        self._execution_allowed = False
+        self._file_token = None
+        self._reference_pending = True
+        self.view.preview_summary.set(
+            "Preview is stale. Capture reference, then preview again."
+        )
+        self.view.status.set("Reading current stage coordinates…")
+        self._update_buttons()
+        try:
+            self.parent_controller.execute("slab_reference", settings)
+        except (ValueError, TypeError, RuntimeError) as error:
+            self._reference_pending = False
+            self.view.status.set(str(error))
+            self._update_buttons()
+            return False
+        return True
+
+    def _apply_reference(self, payload: dict[str, Any]) -> None:
+        """Retain the captured reference even while volume fields are incomplete."""
+        self._reference_pending = False
+        if payload.get("microscope") != self._microscope_name():
+            self.view.status.set(
+                "Microscope changed. Close and reopen Continuous Slab."
+            )
+            return
+        self._calibration = _snapshot(payload["calibration"])
+        self._updating = True
+        try:
+            self.view.variables["height_mode"].set("auto")
+            self.view.variables["height_positions_um"].set("")
+            self.view.variables["focus_positions_um"].set("")
+            self._show_calibration()
+        finally:
+            self._updating = False
+        try:
+            settings = self._collect_settings()
+        except (ValueError, TypeError):
+            settings = _plain(
+                self.parent_controller.configuration["experiment"].get(
+                    "ContinuousSlab", {}
+                )
+            )
+            settings.update(
+                calibration=_snapshot(self._calibration),
+                calibration_path=self._calibration_path,
+                axis_roles={
+                    role: self.view.variables[role + "_axis"].get().strip() or None
+                    for role in ("fast", "slow", "height", "focus")
+                },
+                height_mode="auto",
+                height_range_um=None,
+            )
+            settings.setdefault("request", {}).update(
+                height_positions_um=[], focus_positions_um=[]
+            )
+        self._persist(settings)
+        self._schedule_sampling_update()
+        self.view.status.set(
+            "Specimen reference updated to current stage coordinates. "
+            "Automatic heights and captured focus selected. Preview again before acquisition."
+        )
+
     def _apply_status(self, payload: dict[str, Any]) -> None:
         if self._closed or payload.get("request_id") != self._request_id:
             return
@@ -1251,7 +1349,13 @@ class ContinuousSlabController:
                 self.view.popup.after_cancel(self._sampling_after_id)
                 self._sampling_after_id = None
             self._render_geometry_feedback(diagnostics)
-        if status == "calibration":
+        if status == "calibration" and payload.get("operation") == "reference":
+            if not self._reference_pending or not isinstance(
+                payload.get("calibration"), dict
+            ):
+                return
+            self._apply_reference(payload)
+        elif status == "calibration":
             if self._busy or not isinstance(payload.get("calibration"), dict):
                 return
             calibration: dict[str, Any] = _snapshot(payload["calibration"])
@@ -1360,6 +1464,7 @@ class ContinuousSlabController:
                 )
             self.view.status.set(" · ".join(parts))
         elif status in ("complete", "failed", "cancelled", "recovered"):
+            self._reference_pending = False
             unsafe = (
                 payload.get("cleanup_safe") is False
                 or payload.get("recovery_required") is True
@@ -1418,6 +1523,7 @@ class ContinuousSlabController:
             + str(report.get("axis_bindings", instrument["stage"]["axes"])),
             f"Interval: requested {report['nominal_period_ns']/1e6:g} ms; achievable {report['actual_period_ns']/1e6:.3f} ms",
             f"Maximum height span: {instrument['motion']['max_height_span_um']:g} µm",
+            f"Additional velocity settling: {report.get('settling_time_ms', 0):g} ms",
             "",
             "Wiring:",
         ]

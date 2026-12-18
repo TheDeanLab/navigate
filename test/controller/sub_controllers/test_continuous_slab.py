@@ -79,6 +79,7 @@ def make_controller(settings=None, microscope_optics=None, microscope_name=""):
                 "close",
                 "browse_calibration",
                 "load_calibration",
+                "use_current_position",
                 "browse_output",
                 "optical_preset",
                 "optical_apply",
@@ -193,12 +194,196 @@ def ready(ui, **changes):
     return response
 
 
+@pytest.mark.parametrize("source", ["calibration", "explicit"])
+def test_capture_reference_updates_on_tk_and_persists_without_reusing_targets(
+    ui, source
+):
+    controller, parent, view, queued = ui
+    ready(ui)
+    controller._optical_source = source
+    view.variables["height_mode"].set("list")
+    view.variables["height_positions_um"].set("-35499, -35125")
+    view.variables["focus_positions_um"].set("7, 8")
+    optics = copy.deepcopy(controller._optical_document)
+    bounds = {
+        name: view.variables[name].get()
+        for name in ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
+    }
+    before = copy.deepcopy(controller._calibration)
+    assert controller.use_current_stage_position()
+    command, request = parent.execute.call_args.args
+    assert command == "slab_reference" and request["calibration"] == before
+    assert controller._preview_settings is None
+    assert (
+        not controller.preview()
+        and not controller.acquire()
+        and not controller.import_calibration()
+    )
+    assert not controller.use_current_stage_position()
+    assert view.buttons["use_current_position"].options["state"] == "disabled"
+    captured = copy.deepcopy(before)
+    captured["calibration_id"] = "specimen-new"
+    for i, axis in enumerate(captured["axes"]):
+        axis["reference_um"] = 100 + i
+    response = dict(
+        request_id=request["request_id"],
+        operation="reference",
+        status="calibration",
+        calibration=captured,
+        microscope="",
+    )
+    worker = threading.Thread(target=controller.handle_status, args=(response,))
+    worker.start()
+    worker.join()
+    assert controller._calibration == before
+    assert queued
+    callback, args = queued.pop(0)
+    callback(*args)
+    assert controller._calibration == captured
+    assert controller._optical_document["views"] == optics["views"]
+    assert controller._optical_source == source
+    if source == "explicit":
+        assert controller._optical_document == optics
+    assert view.variables["height_mode"].get() == "auto"
+    assert view.variables["height_positions_um"].get() == ""
+    assert view.variables["focus_positions_um"].get() == ""
+    assert bounds == {name: view.variables[name].get() for name in bounds}
+    assert "reference 100 µm" in view.calibration_summary.get()
+    assert view.buttons["acquire"].options["state"] == "disabled"
+    assert view.buttons["use_current_position"].options["state"] == "normal"
+    saved = parent.configuration["experiment"]["ContinuousSlab"]
+    assert saved["calibration"] == captured
+    reopened, _, reopened_view, _ = make_controller(saved)
+    assert reopened._calibration == captured
+    assert reopened_view.variables["height_mode"].get() == "auto"
+
+
+def test_reference_capture_persists_even_with_incomplete_volume_entries(ui):
+    controller, parent, view, _ = ui
+    ready(ui)
+    view.variables["x_min"].set("-")
+    assert controller.use_current_stage_position()
+    captured = copy.deepcopy(controller._calibration)
+    captured["axes"][0]["reference_um"] = 25
+    controller.handle_status(
+        dict(
+            request_id=controller._request_id,
+            operation="reference",
+            status="calibration",
+            calibration=captured,
+            microscope="",
+        )
+    )
+    saved = parent.configuration["experiment"]["ContinuousSlab"]
+    assert saved["calibration"] == captured
+    assert saved["height_mode"] == "auto"
+    assert saved["request"]["focus_positions_um"] == []
+    assert view.variables["x_min"].get() == "-"
+
+
+@pytest.mark.parametrize("failure", ["rpc", "readback", "microscope"])
+def test_failed_reference_capture_retains_previous_reference_and_releases_controls(
+    ui, failure
+):
+    controller, parent, view, _ = ui
+    ready(ui)
+    before = copy.deepcopy(controller._calibration)
+    if failure == "rpc":
+        parent.execute.side_effect = RuntimeError("disconnected")
+        assert not controller.use_current_stage_position()
+    else:
+        assert controller.use_current_stage_position()
+        if failure == "readback":
+            controller.handle_status(
+                dict(
+                    request_id=controller._request_id,
+                    operation="reference",
+                    status="failed",
+                    error="No fresh position",
+                    cleanup_safe=True,
+                )
+            )
+        else:
+            parent.configuration["experiment"]["MicroscopeState"][
+                "microscope_name"
+            ] = "other"
+            controller.handle_status(
+                dict(
+                    request_id=controller._request_id,
+                    operation="reference",
+                    status="calibration",
+                    calibration=before,
+                    microscope="",
+                )
+            )
+    assert not controller._reference_pending
+    assert controller._calibration == before
+    assert controller._preview_settings is None
+    assert view.buttons["use_current_position"].options["state"] == "normal"
+
+
+def test_reference_button_requires_loaded_calibration_and_ignores_stale_responses(ui):
+    controller, parent, view, _ = ui
+    assert view.buttons["use_current_position"].options["state"] == "disabled"
+    assert not controller.use_current_stage_position()
+    parent.execute.assert_not_called()
+    ready(ui)
+    before = copy.deepcopy(controller._calibration)
+    assert controller.use_current_stage_position()
+    controller.handle_status(
+        dict(
+            request_id="stale",
+            operation="reference",
+            status="calibration",
+            calibration={},
+            microscope="",
+        )
+    )
+    assert controller._calibration == before and controller._reference_pending
+    controller.close_popup()
+    controller.handle_status(
+        dict(
+            request_id=controller._request_id,
+            operation="reference",
+            status="calibration",
+            calibration={},
+            microscope="",
+        )
+    )
+    assert controller._calibration == before
+
+
 def test_default_synthetic_setup_uses_selected_channels_and_requires_preview(ui):
     controller, parent, view, _ = ui
     assert view.variables["backend"].get() == "synthetic"
     assert view.variables["channels"].get() == "channel_2"
     assert view.buttons["acquire"].options["state"] == "disabled"
     assert not controller.acquire() and not controller.preview()
+    parent.execute.assert_not_called()
+
+
+def test_settling_defaults_persist_and_invalidate_preview(ui) -> None:
+    controller, parent, view, _ = ui
+    assert view.variables["settling_time_ms"].get() == "100"
+    ready(ui)
+    view.variables["settling_time_ms"].set("250")
+    assert not controller.acquire()
+    assert controller.preview()
+    assert parent.execute.call_args.args[1]["settling_time_ms"] == 250
+    saved = parent.configuration["experiment"]["ContinuousSlab"]
+    assert saved["settling_time_ms"] == 250
+    reopened, _, reopened_view, _ = make_controller(saved)
+    assert reopened_view.variables["settling_time_ms"].get() == "250.0"
+    reopened.close_popup()
+
+
+@pytest.mark.parametrize("value", ["-1", "nan", "inf", "bad"])
+def test_invalid_settling_never_reaches_worker(ui, value: str) -> None:
+    controller, parent, view, _ = ui
+    ready(ui)
+    parent.execute.reset_mock()
+    view.variables["settling_time_ms"].set(value)
+    assert not controller.preview()
     parent.execute.assert_not_called()
 
 

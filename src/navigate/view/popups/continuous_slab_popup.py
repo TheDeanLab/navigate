@@ -80,6 +80,18 @@ class ContinuousSlabPopup:
         ttk.Label(
             calibration, textvariable=self.calibration_summary, wraplength=800
         ).grid(row=6, column=0, columnspan=4, sticky="nw", pady=12)
+        self.buttons["use_current_position"] = ttk.Button(
+            calibration, text="Use current stage position"
+        )
+        self.buttons["use_current_position"].grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=4
+        )
+        ttk.Label(
+            calibration,
+            text="Capture the current stage coordinates as the specimen reference. "
+            "Uses automatic heights and the captured focus reference. Preview again before acquiring.",
+            wraplength=800,
+        ).grid(row=8, column=0, columnspan=4, sticky="w", pady=4)
 
         optical_host = tabs["Optical geometry"]
         optical_host.columnconfigure(0, weight=1)
@@ -368,6 +380,16 @@ class ContinuousSlabPopup:
             ("Channel, view, row", "View, channel, row", "Row, channel, view"),
         )
         self._field(scheduling, 2, "view_groups", "Simultaneous view groups")
+        self._field(
+            scheduling, 5, "settling_time_ms", "Additional velocity settling (ms)"
+        )
+        ttk.Label(
+            scheduling,
+            text="ASI physical scans: extra time at scan speed before imaging. "
+            "100 ms is a starting point; verify with your sample mount. "
+            "0 uses only the acceleration ramp. Preview again after changing.",
+            wraplength=780,
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=6)
         ttk.Label(
             scheduling,
             text="Views separated by commas share one pass; separate groups with "
@@ -383,7 +405,7 @@ class ContinuousSlabPopup:
             "stage row-SYNC connection to PXIe-6363 P0.0. Check that wiring before "
             "enabling it.",
             wraplength=780,
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=16)
+        ).grid(row=7, column=0, columnspan=2, sticky="w", pady=16)
 
         preview = tabs["Preview"]
         preview.rowconfigure(1, weight=1)
@@ -515,7 +537,12 @@ class ContinuousSlabPopup:
                     else "readonly" if name in self._choice_fields else "normal"
                 )
             )
-        for name in ("browse_calibration", "load_calibration", "browse_output"):
+        for name in (
+            "browse_calibration",
+            "load_calibration",
+            "use_current_position",
+            "browse_output",
+        ):
             self.buttons[name].configure(state="disabled" if busy else "normal")
         self._update_height_controls()
         self._update_optical_controls()

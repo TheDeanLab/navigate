@@ -1,6 +1,9 @@
 import os
 from pathlib import Path
 
+import pytest
+import yaml
+
 from navigate.tools import file_functions
 
 
@@ -54,19 +57,58 @@ def test_write_to_yaml_handles_nested_dicts_and_lists(tmp_path):
         "a": {"z": 1, "y": 0},
         "simple_list": [1, 2],
         "complex_list": [{"k": "v"}],
-        "": "ignore_me",
+        "": "empty key",
     }
 
     file_functions.write_to_yaml(content, str(output))
     text = output.read_text()
 
-    assert "a:\n" in text
-    assert "  y: 0\n" in text
-    assert "  z: 1\n" in text
-    assert "simple_list: [1, 2]\n" in text
-    assert "complex_list:\n" in text
-    assert "    k: v\n" in text
-    assert "ignore_me" not in text
+    assert file_functions.load_yaml_file(str(output)) == content
+    assert text.index("a:\n") < text.index("b: 2\n")
+    assert text.index("  y: 0\n") < text.index("  z: 1\n")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2026-12-12",
+        "",
+        None,
+        "None",
+        "null",
+        "true",
+        "yes",
+        "0123",
+        "1.0",
+        "text: with # punctuation",
+        "two\nlines",
+        "µm",
+        True,
+        False,
+        1,
+        1.5,
+        [],
+        {},
+        [None, "", {"date": "2026-12-12"}],
+        [[1, 2], []],
+    ],
+)
+def test_write_to_yaml_preserves_scalar_and_collection_types(tmp_path, value):
+    path = tmp_path / "configuration.yaml"
+    original = {"value": value}
+    file_functions.write_to_yaml(original, str(path))
+    restored = file_functions.load_yaml_file(str(path))
+    assert restored == original
+    assert type(restored["value"]) is type(value)
+
+
+def test_write_to_yaml_serialization_failure_preserves_existing_file(tmp_path):
+    path = tmp_path / "configuration.yaml"
+    previous = b"existing: true\n"
+    path.write_bytes(previous)
+    with pytest.raises(yaml.representer.RepresenterError):
+        file_functions.write_to_yaml({"unsupported": object()}, str(path))
+    assert path.read_bytes() == previous
 
 
 def test_delete_folder_ignores_permission_and_os_errors(monkeypatch):

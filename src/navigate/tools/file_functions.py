@@ -38,7 +38,6 @@ import yaml
 from pathlib import Path
 import psutil
 from typing import Union
-from multiprocessing.managers import ListProxy, DictProxy
 
 # Third party imports
 
@@ -223,8 +222,9 @@ def save_yaml_file(
 def write_to_yaml(content_dict: dict, filename: str) -> None:
     """Write to a standard yaml file.
 
-    The yaml file is written according with the keys in alphabetical order to make it
-    easier to read.
+    Keys are sorted for readability. Scalar types and nested collections are
+    preserved, including date-like strings, empty strings and null values.
+    Serialization completes before the destination is opened for writing.
 
     Parameters
     ----------
@@ -234,33 +234,9 @@ def write_to_yaml(content_dict: dict, filename: str) -> None:
         yaml file name
     """
 
-    def write_func(prefix, config_dict, f):
-        for k in sorted(config_dict.keys(), key=lambda x: str(x)):
-            if type(config_dict[k]) in [dict, DictProxy]:
-                f.write(f"{prefix}{k}:\n")
-                write_func(prefix + " " * 2, config_dict[k], f)
-            elif type(config_dict[k]) in [list, ListProxy]:
-                # it the list is a simple list, we can write it out
-                is_simple_list = True
-                for item in config_dict[k]:
-                    if type(item) in [dict, DictProxy, list, ListProxy]:
-                        is_simple_list = False
-                        break
-                if is_simple_list:
-                    f.write(f"{prefix}{k}: {config_dict[k]}\n")
-                    continue
-                list_prefix = " "
-                if k != "None":
-                    f.write(f"{prefix}{k}:\n")
-                    list_prefix = " " * 2
-                for list_item in config_dict[k]:
-                    f.write(f"{prefix}{list_prefix}-\n")
-                    write_func(prefix + list_prefix * 2, list_item, f)
-            elif k != "":
-                f.write(f"{prefix}{k}: {config_dict[k]}\n")
-
-    with open(filename, "w") as f:
-        write_func("", content_dict, f)
+    serialized = yaml.safe_dump(copy_proxy_object(content_dict), sort_keys=True)
+    with open(filename, "w", encoding="utf-8") as f:
+        f.write(serialized)
 
 
 def delete_folder(top: str) -> None:

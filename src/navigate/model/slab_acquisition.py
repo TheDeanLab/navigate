@@ -110,6 +110,8 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         raise TypeError("Native row wiring confirmation must be boolean")
     if type(value.get("resume", False)) is not bool:
         raise ValueError("Resume must be boolean")
+    if type(value.get("save_neuroglancer", True)) is not bool:
+        raise ValueError("Save Neuroglancer visualization must be boolean")
     if not isinstance(value.get("request_id"), str) or not value["request_id"]:
         raise ValueError("Preview requires a request identifier")
     if not isinstance(value.get("output_directory", ""), str):
@@ -136,6 +138,13 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
                 )
             calibration = replace(calibration, encoder_step_um=None)
         calibration = replace(calibration, roles=selected)
+    optical_geometry = value.get("optical_geometry")
+    if optical_geometry is not None:
+        from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
+
+        optical = OpticalGeometryDocument.from_dict(optical_geometry)
+        calibration = optical.compile(calibration)
+        optical_geometry = optical.to_dict()
     mode = value.get("height_mode", "auto")
     if mode == "auto":
         request_data["height_positions_um"] = ()
@@ -169,7 +178,17 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         "preview_id": value["request_id"],
         "request_id": value["request_id"],
         "acquisition_id": value.get("acquisition_id") or str(uuid4()),
+        "optical_geometry": optical_geometry,
+        "save_neuroglancer": value.get("save_neuroglancer", True),
     }
+    if "optical_microscope" in value:
+        if not isinstance(value["optical_microscope"], str):
+            raise ValueError("Optical microscope owner must be a name")
+        normalized["optical_microscope"] = value["optical_microscope"]
+    if "optical_geometry_source" in value:
+        if value["optical_geometry_source"] not in ("calibration", "explicit"):
+            raise ValueError("Optical geometry source must be calibration or explicit")
+        normalized["optical_geometry_source"] = value["optical_geometry_source"]
     if normalized["resume"]:
         if not output:
             raise ValueError("Choose the existing slab directory to resume")
@@ -450,6 +469,19 @@ class SlabAcquisitionService:
             normalized, plan = _normalize(requested)
             normalized["scope_only"] = requested.get("scope_only") is True
             if instrument is not None:
+                if normalized.get("optical_geometry") is not None:
+                    selected_views = {s.view.view_id for s in plan.sweeps}
+                    serial = instrument.to_dict()["camera"]["serial_number"]
+                    for view in normalized["optical_geometry"]["views"]:
+                        if (
+                            view["view_id"] in selected_views
+                            and view["camera_identity"]
+                            and view["camera_identity"] != serial
+                        ):
+                            raise ValueError(
+                                f"Optical camera identity for {view['view_id']} "
+                                "does not match the configured slab camera"
+                            )
                 normalized.update(
                     instrument=instrument.to_dict(),
                     instrument_microscope=owner,
@@ -706,12 +738,19 @@ class SlabAcquisitionService:
         error = None
         complete_sweeps = 0
         recovery_required = False
+        neuroglancer_directory = None
+        visualization_error = None
+        visualization_status = (
+            "skipped" if settings.get("save_neuroglancer", True) else "disabled"
+        )
         # Ephemeral GUI tokens and output location are not acquisition settings.
         requested = {
             "backend": settings["backend"],
             "exposure_time_ms": settings["exposure_time_ms"],
             "uniform_exposure_across_channels": True,
         }
+        if settings.get("optical_geometry") is not None:
+            requested["optical_geometry"] = _snapshot(settings["optical_geometry"])
         if settings.get("scan_execution") == "native":
             requested["scan_execution"] = "native"
         if settings["backend"] == "physical":
@@ -821,6 +860,29 @@ class SlabAcquisitionService:
             recovery_required = recovery_required or any(
                 not session.restored for session in backend.sessions
             )
+            if (
+                status == "complete"
+                and not recovery_required
+                and settings.get("save_neuroglancer", True)
+            ):
+                try:
+                    from navigate.model.slab_neuroglancer import export_neuroglancer
+
+                    neuroglancer_directory = str(
+                        export_neuroglancer(
+                            settings["output_directory"],
+                            optical_geometry=settings.get("optical_geometry"),
+                        )
+                    )
+                    visualization_status = "complete"
+                except Exception as visualization_exception:
+                    # Image acquisition and its committed manifest remain valid
+                    # if an optional, reproducible visualization export fails.
+                    visualization_error = str(visualization_exception)
+                    visualization_status = "failed"
+                    logging.getLogger(__name__).exception(
+                        "Slab completed but Neuroglancer export failed"
+                    )
             with self._lock:
                 self._active = False
                 self._recovery_required = recovery_required
@@ -837,6 +899,9 @@ class SlabAcquisitionService:
                     simulation=simulation,
                     cleanup_safe=not recovery_required,
                     recovery_required=recovery_required,
+                    neuroglancer_directory=neuroglancer_directory,
+                    visualization_error=visualization_error,
+                    visualization_status=visualization_status,
                     message=(
                         "Recovery required before further acquisition"
                         if recovery_required

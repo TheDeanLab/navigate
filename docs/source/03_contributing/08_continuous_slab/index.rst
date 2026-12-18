@@ -12,6 +12,7 @@ hardware observations below have different scopes and are not interchangeable.
 
    continuous_slab_acquisition
    gui_image_feedback
+   optical_geometry_neuroglancer
    instrument_configuration
    merge_qualification
    zaber_motion_adapter

@@ -45,8 +45,14 @@ dependencies = [
 
 [project.scripts]
 navigate = "navigate.main:main"
+navigate-slab-view = "navigate.model.slab_neuroglancer:main"
 
 [project.optional-dependencies]
+neuroglancer = [
+    "neuroglancer>=2.40.1,<2.41; python_version < '3.10'",
+    "neuroglancer>=2.41.2,<3; python_version >= '3.10'"
+    ]
+
 prodrive = [
     "harvesters==1.4.3"
     ]

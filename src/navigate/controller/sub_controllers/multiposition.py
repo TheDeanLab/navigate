@@ -49,7 +49,6 @@ from navigate.tools.dataframe_compat import append_dataframe_rows, insert_blank_
 from navigate.tools.file_functions import save_yaml_file
 from navigate.tools.multipos_table_tools import update_rowcolors
 
-
 # Logger Setup
 p = __name__.split(".")[1]
 logger = logging.getLogger(p)
@@ -438,7 +437,9 @@ class MultiPositionController(GUIController):
         This function will get the stage's current position and add it to position list
         """
         position = self.parent_controller.execute("get_stage_position")
-        self.append_position(position)
+        # Calibration can block the query, and invalid stage fields also return None.
+        if position is not None:
+            self.append_position(position)
 
     def append_position(self, position: dict) -> None:
         """Append a position to the Multi-Position Acquisition Interface.

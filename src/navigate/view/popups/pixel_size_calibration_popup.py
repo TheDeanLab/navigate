@@ -131,9 +131,9 @@ class PixelSizeCalibrationPopup:
             fieldbackground=background,
             foreground=foreground,
             font="TkDefaultFont",
-            rowheight=tkfont.nametofont("TkDefaultFont", root=frame).metrics(
-                "linespace"
-            )
+            rowheight=tkfont.Font(
+                root=frame, name="TkDefaultFont", exists=True
+            ).metrics("linespace")
             + 10,
         )
         style.map(

@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from navigate.controller.controller import Controller
+from navigate.controller.sub_controllers.multiposition import MultiPositionController
 from navigate.controller.sub_controllers.pixel_size_calibration import (
     PixelSizeCalibrationController,
 )
@@ -329,6 +330,28 @@ def test_busy_calibration_blocks_competing_commands(popup, command):
     Controller.execute(parent, command)
     assert not jobs
     assert controller.busy
+
+
+def test_add_position_during_calibration_skips_blocked_read(popup):
+    controller, parent, _, jobs, _ = popup
+    controller.start()
+    jobs.clear()
+    parent.execute = Controller.execute.__get__(parent)
+    parent.stage_controller = Mock()
+    panel = MultiPositionController.__new__(MultiPositionController)
+    panel.parent_controller = parent
+    panel.append_position = Mock()
+
+    panel.add_stage_position()
+
+    panel.append_position.assert_not_called()
+    parent.stage_controller.get_position.assert_not_called()
+    assert controller.busy and not jobs
+
+    controller.capture_finished()
+    parent.stage_controller.get_position.return_value = {"x": 12, "y": 34}
+    panel.add_stage_position()
+    panel.append_position.assert_called_once_with({"x": 12, "y": 34})
 
 
 def test_close_cancels_then_hides_without_premature_release(popup):

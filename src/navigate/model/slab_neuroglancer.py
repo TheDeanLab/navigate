@@ -16,7 +16,6 @@ from dataclasses import dataclass
 import itertools
 import importlib
 import json
-import math
 import os
 from pathlib import Path
 import secrets
@@ -717,7 +716,9 @@ def start_viewer(
             if not is_derived:
                 raise ValueError("Tile registration requires a derived reconstruction")
             registration = TileRegistration.from_dict(
-                json.loads((package / "tile-registration.json").read_text())
+                json.loads(
+                    (package / "tile-registration.json").read_text(encoding="utf-8")
+                )
             )
             if registration.fingerprint != document["registration_fingerprint"]:
                 raise ValueError("Tile registration fingerprint differs from package")
@@ -1116,7 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
                         None
                         if args.registration is None
                         else TileRegistration.from_dict(
-                            json.loads(args.registration.read_text())
+                            json.loads(args.registration.read_text(encoding="utf-8"))
                         )
                     ),
                 )

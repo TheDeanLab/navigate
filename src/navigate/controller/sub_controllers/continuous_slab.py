@@ -130,8 +130,8 @@ class ContinuousSlabController:
         self._optical_view_id = ""
         self._optical_microscope = ""
         self._file_token: str | None = None
-        self._viewer_after_id: str | None = None
         self._sampling_after_id: str | None = None
+        self._viewer_after_id: str | None = None
         self._traces: list[tuple[Any, str]] = []
         settings = _plain(
             parent_controller.configuration["experiment"].get("ContinuousSlab", {})
@@ -163,9 +163,9 @@ class ContinuousSlabController:
         self.view.popup.protocol("WM_DELETE_WINDOW", self.close_popup)
         self.view.popup.bind("<Escape>", lambda event: self.close_popup())
         self._update_buttons()
+        self._schedule_sampling_update()
         if getattr(self.parent_controller, "_slab_viewer_process", None) is not None:
             self._check_viewer_process()
-        self._schedule_sampling_update()
 
     def _microscope_name(self) -> str:
         """Return the instrument owning the current optical snapshot."""
@@ -1573,10 +1573,10 @@ class ContinuousSlabController:
         if self._busy:
             self.view.popup.withdraw()
             return
+        self._persist_data_preferences()
         if self._viewer_after_id is not None:
             self.view.popup.after_cancel(self._viewer_after_id)
             self._viewer_after_id = None
-        self._persist_data_preferences()
         if self._sampling_after_id is not None:
             self.view.popup.after_cancel(self._sampling_after_id)
             self._sampling_after_id = None

@@ -148,7 +148,11 @@ class SweepCoordinator:
         """Validate the entire immutable plan and all views before moving anything."""
         if not isinstance(plan, SlabPlan) or not plan.sweeps:
             raise ValueError("A nonempty immutable slab plan is required")
-        if plan.view_timings and self.allow_physical:
+        if (
+            plan.view_timings
+            and self.allow_physical
+            and not getattr(self.backend, "physical_interleaved", False)
+        ):
             raise ValueError("Per-view encoder timing is qualified for simulation only")
         if (
             plan_slab(
@@ -380,6 +384,7 @@ class SweepCoordinator:
                         sweep_indices=indices,
                         total_sweeps=len(plan.sweeps),
                         native_raster=getattr(self.backend, "native_raster", False),
+                        physical_pair=self.allow_physical and bool(plan.view_timings),
                         preview_publisher=self.preview_publisher,
                     )
                 try:

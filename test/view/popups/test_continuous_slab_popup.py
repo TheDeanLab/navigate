@@ -329,3 +329,24 @@ def test_optical_mode_inputs_and_busy_lock(popup, mode):
     assert popup.optical_inputs["angle_xz_deg"].instate(
         ["!disabled" if mode == "angle_xz" else "disabled"]
     )
+
+
+def test_pair_controls_and_contextual_help(popup, tk_root):
+    from navigate.view.popups.slab_help import HELP
+
+    assert set(popup.inputs) | set(popup.optical_inputs) <= set(HELP)
+    popup.variables["path_mode"].set("Interleaved A + B")
+    assert "Combined" in popup.rate_label.cget("text")
+    popup.notebook.select(popup.inputs["path_mode"].master)
+    tk_root.update()
+    for key in ("path_mode", "frame_rate_hz", "spacing_um"):
+        popup.inputs[key].event_generate("<FocusIn>")
+        tk_root.update()
+        assert popup.help_text.get() == HELP[key]
+    popup.set_busy(True)
+    popup.set_busy(False)
+    for name in ("view_ids", "view_groups"):
+        assert popup.inputs[name].instate(["disabled"])
+    popup.variables["path_mode"].set("Default")
+    assert "Requested" in popup.rate_label.cget("text")
+    assert popup.inputs["view_ids"].instate(["!disabled"])

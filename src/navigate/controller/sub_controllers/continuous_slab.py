@@ -39,7 +39,14 @@ SWEEP_ORDER_LABELS = {
     "row_channel_view": "Row, channel, view",
 }
 
+PATH_LABELS = {
+    "path_a": "Camera A",
+    "path_b": "Camera B",
+    "interleaved": "Interleaved A + B",
+}
+
 DEFAULT_VALUES = {
+    "path_mode": "Default",
     "scan_execution": "Independent rows",
     "native_sync_confirmed": "no",
     "settling_time_ms": "100",
@@ -216,6 +223,10 @@ class ContinuousSlabController:
         ):
             if name in request:
                 values[name] = str(request[name])
+        path = settings.get("path_mode")
+        values["path_mode"] = PATH_LABELS.get(path, "Default")
+        if path == "interleaved" and "frame_rate_hz" in request:
+            values["frame_rate_hz"] = f"{2*float(request['frame_rate_hz']):.12g}"
         values["spacing_view"] = request.get("spacing_view") or ""
         values["direction"] = "+1" if request.get("direction", 1) == 1 else "-1"
         values["traversal"] = TRAVERSAL_LABELS.get(
@@ -258,6 +269,8 @@ class ContinuousSlabController:
         values["native_sync_confirmed"] = (
             "yes" if settings.get("native_sync_confirmed") is True else "no"
         )
+        if path:
+            values["view_ids"] = values["view_groups"] = ""
         values["scope_only"] = "yes" if settings.get("scope_only") is True else "no"
         values["save_neuroglancer"] = (
             "yes" if settings.get("save_neuroglancer", True) is True else "no"
@@ -810,8 +823,13 @@ class ContinuousSlabController:
         )
         if traversal is None or sweep_order is None:
             raise ValueError("Choose a traversal and acquisition order")
+        path = {label: key for key, label in PATH_LABELS.items()}.get(
+            values["path_mode"]
+        )
+        if not path and values["path_mode"] != "Default":
+            raise ValueError("Select a camera path")
         groups = []
-        if values["view_groups"]:
+        if not path and values["view_groups"]:
             for group in values["view_groups"].split(";"):
                 members = [member.strip() for member in group.split(",")]
                 if any(not member for member in members):
@@ -822,11 +840,12 @@ class ContinuousSlabController:
         request: dict[str, Any] = {
             "bounds": {"lower": lower, "upper": upper},
             "spacing_um": number("spacing_um"),
-            "frame_rate_hz": number("frame_rate_hz"),
+            "frame_rate_hz": number("frame_rate_hz")
+            / (2 if path == "interleaved" else 1),
             "spacing_mode": values["spacing_mode"],
             "spacing_view": values["spacing_view"] or None,
             "timing_mode": values["timing_mode"],
-            "view_ids": names("view_ids"),
+            "view_ids": [] if path else names("view_ids"),
             "channels": names("channels"),
             "slow_overlap": number("slow_overlap_percent") / 100,
             "height_overlap": number("height_overlap_percent") / 100,
@@ -865,6 +884,7 @@ class ContinuousSlabController:
             raise ValueError("Additional settling time must be nonnegative")
         return {
             "schema_version": 1,
+            **({"path_mode": path} if path else {}),
             "calibration_path": values["calibration_path"],
             "calibration": _snapshot(self._calibration) if self._calibration else None,
             "axis_roles": roles if any(roles.values()) else None,
@@ -970,7 +990,8 @@ class ContinuousSlabController:
                 # These feedback calculations do not plan or move through a volume.
                 bounds=Bounds3D((0, 0, 0), (1, 1, 1)),
                 spacing_um=float(values["spacing_um"]),
-                frame_rate_hz=float(values["frame_rate_hz"]),
+                frame_rate_hz=float(values["frame_rate_hz"])
+                / (2 if values["path_mode"] == PATH_LABELS["interleaved"] else 1),
                 spacing_mode=values["spacing_mode"],
                 spacing_view=values["spacing_view"] or None,
                 timing_mode=values["timing_mode"],
@@ -1514,11 +1535,18 @@ class ContinuousSlabController:
     def _instrument_summary(report: dict[str, Any]) -> list[str]:
         """Describe resolved bindings without exposing per-frame implementation details."""
         instrument = report["instrument"]
-        camera = instrument["camera"]
+        cameras = (
+            [instrument["camera"]]
+            if "camera" in instrument
+            else [path["camera"] for path in instrument["paths"].values()]
+        )
         lines = [
             "",
             "Instrument: " + instrument["profile_id"],
-            f"Camera: {camera['serial_number']} via {camera['transport']}",
+            *[
+                f"Camera: {camera['serial_number']} via {camera['transport']}"
+                for camera in cameras
+            ],
             "Physical axes: "
             + str(report.get("axis_bindings", instrument["stage"]["axes"])),
             f"Interval: requested {report['nominal_period_ns']/1e6:g} ms; achievable {report['actual_period_ns']/1e6:.3f} ms",
@@ -1550,8 +1578,9 @@ class ContinuousSlabController:
             and math.isfinite(duration)
             else "?"
         )
+        passes = summary.get("pass_count", count)
         self.view.preview_summary.set(
-            f"{summary.get('pass_count', count)} passes · {count} camera sweeps · "
+            f"{passes} {'pass' if passes==1 else 'passes'} · {count} camera sweeps · "
             f"{summary.get('total_frames', '?')} frames · "
             f"{duration_text} s imaging time · "
             f"{summary.get('total_bytes', '?')} uncompressed bytes\n"
@@ -1590,7 +1619,30 @@ class ContinuousSlabController:
                     str(diagnostics.get("support_convention", "")),
                 )
             )
-        if "native_raster_eligible_count" in summary:
+        schedule = preview.get("camera_schedule")
+        if schedule:
+            rate = f"{schedule['aggregate_hz']:.6g} Hz combined · {schedule['per_camera_hz']:.6g} Hz per camera"
+            self.view.preview_summary.set(rate + "\n" + self.view.preview_summary.get())
+            readiness.extend(["", rate])
+            for path in schedule["paths"]:
+                delay = path["timing"].get("trigger_delay_ns", 0) / 1e6
+                motion = path["first_group_relative_motion_um"]
+                offsets = ", ".join(
+                    f"{'forward' if direction=='1' else 'reverse'} {offset:+.6g} µm"
+                    for direction, offset in motion.items()
+                )
+                readiness.append(
+                    f"{path['view_id']} ({path['camera_id']}) · {delay:.5g} ms after encoder · relative fast-axis offset {offsets}"
+                )
+            if not preview.get("simulation"):
+                readiness.extend(
+                    [
+                        "Global reset edge · 1 ms nominal exposure · 10.55 ms between camera triggers.",
+                        "Only X moves. Y and Z must match their current positions. Both camera Timing Out 2 ports must already be low.",
+                        "The relative displacement uses planned speed. Actual exposure gaps are checked against a 1 ms minimum.",
+                    ]
+                )
+        if "native_raster_eligible_count" in summary and not schedule:
             readiness.extend(
                 (
                     "",

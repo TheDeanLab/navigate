@@ -187,8 +187,13 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         from navigate.config.slab_instrument import SlabInstrument
         from navigate.model.slab_interleaving import compile_path_plan
 
-        if value["backend"] != "synthetic":
-            raise ValueError("Named camera paths are synthetic only")
+        if value["backend"] == "physical":
+            if execution != "independent" or value["path_mode"] != "interleaved":
+                raise ValueError(
+                    "Physical camera pairing requires interleaved independent rows"
+                )
+            if settling != 2000:
+                raise ValueError("Set velocity settling to 2000 ms for the Quest pair")
         instrument = SlabInstrument.from_dict(value.get("instrument", {}))
         plan, point = compile_path_plan(
             calibration,
@@ -197,6 +202,7 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
             value["path_mode"],
             exposure,
             optical_geometry,
+            physical=value["backend"] == "physical",
         )
         request = plan.request
         path_settings = {
@@ -546,6 +552,15 @@ class SlabAcquisitionService:
             message="Readback cleanup requires recovery before further acquisition",
         )
 
+    def _installed(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        """Select the installed profile, independently of caller-supplied routes."""
+        if self._instrument_configuration is None:
+            raise ValueError("Select a version-2 camera path profile")
+        current = self._instrument_configuration()
+        if "path_mode" in settings and current.get("pair_profile") is not None:
+            return {**current, "profile": current["pair_profile"]}
+        return current
+
     def preview(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """Freeze geometry and settings without moving, arming, or creating output."""
         with self._lock:
@@ -560,14 +575,20 @@ class SlabAcquisitionService:
             self._execution_allowed = False
             requested = _snapshot(dict(settings))
             if "path_mode" in requested:
-                if requested.get("backend") != "synthetic":
-                    raise ValueError("Named camera paths are synthetic only")
-                if "instrument" not in requested:
-                    if self._instrument_configuration is None:
-                        raise ValueError("Select a version-2 camera path profile")
-                    requested["instrument"] = self._instrument_configuration()[
-                        "profile"
-                    ]
+                if requested.get("backend") == "physical":
+                    if "instrument" in requested or not self._instrument_configuration:
+                        raise ValueError(
+                            "Caller-supplied profiles are synthetic only. Install the Quest pair on the microscope."
+                        )
+                    if (
+                        requested.get("scope_only") is not True
+                        or requested.get("native_sync_confirmed") is not True
+                    ):
+                        raise ValueError(
+                            "Confirm scope-only illumination and Tiger row-SYNC wiring before physical pairing"
+                        )
+                elif "instrument" not in requested:
+                    requested["instrument"] = self._installed(requested)["profile"]
             elif (
                 isinstance(requested.get("instrument"), dict)
                 and requested["instrument"].get("schema_version") == 2
@@ -586,10 +607,14 @@ class SlabAcquisitionService:
                     raise ValueError(
                         "Configure the microscope's continuous_slab instrument profile first"
                     )
-                current = self._instrument_configuration()
+                current = self._installed(requested)
                 owner = current["microscope"]
                 instrument = SlabInstrument.from_dict(current["profile"])
-                instrument.require_physical()
+                if "path_mode" in requested:
+                    instrument.require_quest_pair()
+                    requested["instrument"] = instrument.to_dict()
+                else:
+                    instrument.require_physical()
                 _bind_stage_limits(requested, current)
                 # Resolve normal-distance requests and encoder-grid rounding
                 # before selecting a qualified mechanical operating point.
@@ -605,7 +630,10 @@ class SlabAcquisitionService:
             normalized, plan = _normalize(requested)
             normalized["scope_only"] = requested.get("scope_only") is True
             if instrument is not None:
-                if normalized.get("optical_geometry") is not None:
+                if (
+                    "path_mode" not in normalized
+                    and normalized.get("optical_geometry") is not None
+                ):
                     selected_views = {s.view.view_id for s in plan.sweeps}
                     serial = instrument.to_dict()["camera"]["serial_number"]
                     for view in normalized["optical_geometry"]["views"]:
@@ -717,9 +745,7 @@ class SlabAcquisitionService:
             from navigate.model.sweep_coordinator import threaded_sweep_writer
 
             current = (
-                self._instrument_configuration()
-                if self._instrument_configuration
-                else None
+                self._installed(settings) if self._instrument_configuration else None
             )
             if (
                 current is None
@@ -754,13 +780,14 @@ class SlabAcquisitionService:
                     + abs(plan.sweeps[g[-1]].slow_um - plan.sweeps[g[0]].slow_um) / 100
                     for g in groups
                 )
+            paired = bool(plan.view_timings)
             options = CoordinatorOptions(
-                ring_capacity=32,
+                ring_capacity=16 if paired else 32,
                 # Qualified at 75 Hz with full-resolution Quest 2 frames.
                 # Native rows share this pool; allocation does not grow with
                 # strip length. The combined camera/pool budget stays enforced.
-                pool_capacity=16,
-                writer_capacity=16,
+                pool_capacity=10 if paired else 16,
+                writer_capacity=10 if paired else 16,
                 max_buffer_bytes=1024 * 1024 * 1024,
                 sweep_timeout_ns=max(60_000_000_000, ceil((duration + 30) * 1e9)),
                 drain_timeout_ns=30_000_000_000,

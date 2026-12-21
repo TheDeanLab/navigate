@@ -884,7 +884,7 @@ class camReg(object):
 
 
 class DCAM:
-    def __init__(self, index=0):
+    def __init__(self, index: int = 0, *, preserve_subarray: bool = False) -> None:
         self.__hdcam = 0
         self.__hdcamwait = 0
         self._frame_receipts = CameraReceiptState()
@@ -902,7 +902,8 @@ class DCAM:
         self.__open_hdcamwait()
 
         # TODO: Is turning binning off necessary?
-        self.prop_setvalue(property_dict["subarray_mode"], DCAMPROP_MODE__OFF)
+        if not preserve_subarray:
+            self.prop_setvalue(property_dict["subarray_mode"], DCAMPROP_MODE__OFF)
         _, self.max_image_width, _ = self.get_property_range("image_width")
         _, self.max_image_height, _ = self.get_property_range("image_height")
         self.min_image_width, _, self.step_image_width = self.get_property_range(
@@ -969,6 +970,11 @@ class DCAM:
 
         self.__hdcamwait = 0
         return True
+
+    @property
+    def device_index(self) -> int:
+        """Return the index of this open handle within the current DCAM runtime."""
+        return self.__iDevice
 
     def dev_open(self, index=-1):
         """

@@ -1,0 +1,376 @@
+# Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
+# All rights reserved. See LICENSE.md for license terms.
+"""Hardware-retriggered camera pair with independent count and exposure evidence."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import numpy as np
+
+from navigate.config.slab_instrument import SlabInstrument
+
+
+@dataclass(frozen=True)
+class PairProgram:
+    """Inert reservation for all three boards, including timing-only resources."""
+
+    instrument: SlabInstrument
+    frames: int
+    delays_ns: tuple[int, int]
+
+    def __post_init__(self) -> None:
+        self.instrument.require_quest_pair()
+        if (
+            type(self.frames) is not int
+            or self.delays_ns != (10000, 10560000)
+            or not 2 <= self.frames <= self.instrument.to_dict()["motion"]["max_frames"]
+        ):
+            raise ValueError("Unqualified pair count or encoder delay")
+
+    @staticmethod
+    def wiring(instrument: SlabInstrument) -> list[dict[str, str]]:
+        """Show the counters used for pulse widths, separate from edge counts."""
+        config = instrument.to_dict()
+        devices = config["daq"]["devices"]
+
+        def name(alias: str) -> str:
+            return devices[alias]["name"]
+
+        rows = instrument.wiring()
+        # With one row there is no per-row counter latch. Both spare
+        # 6363 counters timestamp B exposure, including its trailing edge.
+        for row in rows:
+            if row["signal"] == "path_b trigger feedback":
+                row["terminal"] = row["terminal"].split(",")[0]
+        rows.extend(
+            [
+                {
+                    "signal": "Filtered encoder",
+                    "terminal": f"{name('waveform')}/PFI0 → {name('waveform')}/ctr2",
+                },
+                {
+                    "signal": "Camera A exposure falling",
+                    "terminal": f"{name('counter')}/PFI31 → {name('counter')}/ctr7",
+                },
+                {
+                    "signal": "Camera B exposure falling",
+                    "terminal": f"{name('sync')}/PFI8 → {name('sync')}/ctr3",
+                },
+            ]
+        )
+        return rows
+
+    @property
+    def resources(self) -> tuple[str, ...]:
+        config = self.instrument.to_dict()
+        return tuple(
+            item["name"] + "/ctr0" for item in config["daq"]["devices"].values()
+        )
+
+
+def verify_pair_timing(ticks: dict[str, list[int]], frames: int) -> dict[str, Any]:
+    """Check both exposure gaps, including the wrap to the next encoder edge."""
+    if (
+        frames < 2
+        or len(ticks["sync"]) != 2
+        or any(len(ticks[k]) != frames for k in ("enc", "At", "Ax", "Ae", "Bx", "Be"))
+    ):
+        raise RuntimeError("Incomplete encoder, SYNC or exposure timestamps")
+    t = {k: np.asarray(v, dtype=np.int64) for k, v in ticks.items()}
+    if any(np.any(np.diff(v) <= 0) for v in t.values()):
+        raise RuntimeError("Nonmonotonic NI timestamps")
+    width = int(np.diff(t["sync"])[0])
+    if not 0 < t["enc"][0] < 10000 or abs(width - t["enc"][-1]) > 10:
+        raise RuntimeError(
+            "SYNC does not bracket the encoder train at the qualified cadence"
+        )
+    if np.any(np.abs(t["At"] - t["enc"] - 1) > 2) or np.any(
+        np.abs(t["Ax"] - t["At"] - 3) > 3
+    ):
+        raise RuntimeError("Camera A is out of phase with the encoder")
+    if any(np.any(np.abs(t[k + "e"] - t[k + "x"] - 930) > 5) for k in "AB"):
+        raise RuntimeError("Unexpected global-reset any-row window")
+    phase = t["Bx"] - t["Ax"]
+    if np.any(np.abs(phase - 1055) > 4):
+        raise RuntimeError("Camera B exposure phase differs from 10.55 ms")
+    ab = t["Bx"] - t["Ae"]
+    ba = t["Ax"][1:] - t["Be"][:-1]
+    if min(ab.min(), ba.min()) < 100:
+        raise RuntimeError("Camera exposure gap below 1 ms")
+    return dict(
+        sync_to_encoder_ms=int(t["enc"][0]) / 100,
+        sync_width_ms=width / 100,
+        phase_ms=(phase / 100).tolist(),
+        gap_ab_ms=(ab / 100).tolist(),
+        gap_ba_ms=(ba / 100).tolist(),
+    )
+
+
+class NIPairExecutor:
+    """Keep ownership through hardware stop, line release and task cleanup."""
+
+    def __init__(
+        self, program: PairProgram, *, driver: Any, release_owner: Callable[[], None]
+    ) -> None:
+        if driver is None:
+            import nidaqmx as driver
+        self.ni = driver
+        self._uncertain: set[str] = set()
+        self.program = program
+        self.release_owner = release_owner
+        self.tasks: dict[str, Any] = {}
+        self.monitors: dict[str, Any] = {}
+        self.clocks: dict[str, Any] = {}
+        self.closed = False
+        self.armed = False
+        self.touched = False
+        self.config = program.instrument.to_dict()
+        self.a = self.config["paths"]["path_a"]
+        self.b = self.config["paths"]["path_b"]
+
+    def _route(self, resource: str) -> str:
+        alias, suffix = resource.strip("/").split("/", 1)
+        return self.config["daq"]["devices"][alias]["name"] + "/" + suffix
+
+    def _task(self, name: str) -> Any:
+        task = self.ni.Task()
+        self.tasks[name] = task
+        return task
+
+    def _low(self) -> None:
+        from nidaqmx.constants import LineGrouping
+
+        task = self._task("low")
+        task.do_channels.add_do_chan(
+            self._route(self.a["trigger"]["line"]),
+            line_grouping=LineGrouping.CHAN_PER_LINE,
+        )
+        if task.write(False, timeout=1) != 1:
+            raise RuntimeError("Camera A trigger low write unconfirmed")
+        self._clear("low")
+
+    def _clear(self, name: str) -> None:
+        """A failed DAQmx clear can lose its handle. Never retry it as proof."""
+        if name in self._uncertain:
+            raise RuntimeError(
+                f"Unconfirmed NI clear for {name} requires external recovery"
+            )
+        try:
+            self.tasks[name].close()
+        except BaseException:
+            self._uncertain.add(name)
+            raise
+        del self.tasks[name]
+
+    def arm(self) -> None:
+        """Arm feedback and timestamp tasks before enabling either retrigger."""
+        from nidaqmx.constants import (
+            AcquisitionType,
+            Edge,
+            Level,
+            LineGrouping,
+            Signal,
+            TaskMode,
+            TriggerType,
+        )
+
+        if self.tasks or self.closed:
+            raise RuntimeError("NI pair cannot be rearmed")
+        cfg = self.config["daq"]
+        enc = "/" + self._route(cfg["encoder_terminal"])
+        self.touched = True
+        self._low()
+        monitors = {
+            "enc": cfg["position"],
+            "filtered": {
+                "counter": "waveform/ctr2",
+                "terminal": cfg["encoder_terminal"],
+            },
+            "At": self.a["feedback"]["trigger"],
+            "Ax": self.a["feedback"]["exposure"],
+            "Bt": self.b["feedback"]["trigger"],
+            "Bx": self.b["feedback"]["exposure"],
+        }
+        for key, route in monitors.items():
+            task = self._task(key)
+            ch = task.ci_channels.add_ci_count_edges_chan(self._route(route["counter"]))
+            ch.ci_count_edges_term = "/" + self._route(route["terminal"])
+            if key == "filtered":
+                ch.ci_count_edges_dig_fltr_min_pulse_width = 5.12e-6
+                ch.ci_count_edges_dig_fltr_enable = True
+            if ch.ci_count_edges_term.strip("/") != self._route(route["terminal"]):
+                raise RuntimeError(f"Incorrect monitor terminal for {key}")
+            task.start()
+            self.monitors[key] = task
+        native = self.config["native"]
+        sync = self._task("row")
+        line = self._route(native["sync_input"])
+        sync.di_channels.add_di_chan(line)
+        sync.timing.cfg_change_detection_timing(
+            rising_edge_chan=line,
+            falling_edge_chan=line,
+            sample_mode=AcquisitionType.CONTINUOUS,
+            samps_per_chan=1000,
+        )
+        sync.export_signals.export_signal(
+            Signal.CHANGE_DETECTION_EVENT, "/" + self._route(native["export_terminal"])
+        )
+        sync.start()
+        # Counter inputs latch 100 kHz ticks relative to the same SYNC rise.
+        # B's spare trigger latch is used for the falling exposure edge.
+        for key, counter, source in [
+            ("enc", monitors["enc"]["latched_counter"], monitors["enc"]["terminal"]),
+            ("At", monitors["At"]["latched_counter"], monitors["At"]["terminal"]),
+            ("Ax", monitors["Ax"]["latched_counter"], monitors["Ax"]["terminal"]),
+            ("Ae", "counter/ctr7", monitors["Ax"]["terminal"]),
+            ("Bx", monitors["Bx"]["latched_counter"], monitors["Bx"]["terminal"]),
+            ("Be", monitors["Bt"]["latched_counter"], monitors["Bx"]["terminal"]),
+            ("sync", native["timestamp_counter"], native["sample_clock"]),
+        ]:
+            task = self._task("ticks_" + key)
+            ctr = self._route(counter)
+            board = ctr.split("/")[0]
+            task.ci_channels.add_ci_count_edges_chan(ctr).ci_count_edges_term = (
+                f"/{board}/100kHzTimebase"
+            )
+            task.timing.cfg_samp_clk_timing(
+                1000,
+                source="/" + self._route(source),
+                active_edge=Edge.FALLING if key.endswith("e") else Edge.RISING,
+                sample_mode=AcquisitionType.CONTINUOUS,
+                samps_per_chan=1000,
+            )
+            if key != "sync":
+                arm = task.triggers.arm_start_trigger
+                arm.trig_type = TriggerType.DIGITAL_EDGE
+                arm.dig_edge_src = f"/{board}/PXI_Trig0"
+                arm.dig_edge_edge = Edge.RISING
+            task.start()
+            self.clocks[key] = task
+        a = self._task("out_a")
+        a.do_channels.add_do_chan(
+            self._route(self.a["trigger"]["line"]),
+            line_grouping=LineGrouping.CHAN_PER_LINE,
+        )
+        a.timing.cfg_samp_clk_timing(
+            100000, sample_mode=AcquisitionType.FINITE, samps_per_chan=200
+        )
+        wave = np.zeros(200, dtype=np.bool_)
+        wave[1:11] = True
+        b = self._task("out_b")
+        ch = b.co_channels.add_co_pulse_chan_time(
+            self._route(self.b["trigger"]["counter"]),
+            idle_state=Level.LOW,
+            initial_delay=self.program.delays_ns[1] * 1e-9,
+            low_time=0.0001,
+            high_time=0.0001,
+        )
+        ch.co_pulse_term = "/" + self._route(self.b["trigger"]["terminal"])
+        ch.co_enable_initial_delay_on_retrigger = True
+        b.timing.cfg_implicit_timing(
+            sample_mode=AcquisitionType.FINITE, samps_per_chan=1
+        )
+        for task in (a, b):
+            start = task.triggers.start_trigger
+            start.cfg_dig_edge_start_trig(enc)
+            start.retriggerable = True
+            start.dig_edge_dig_fltr_min_pulse_width = 5.12e-6
+            start.dig_edge_dig_fltr_enable = True
+            if task is a and a.write(wave, auto_start=False) != len(wave):
+                raise RuntimeError("Incomplete camera A trigger waveform")
+            task.control(TaskMode.TASK_COMMIT)
+            if not start.retriggerable or start.dig_edge_src.strip("/") != enc.strip(
+                "/"
+            ):
+                raise RuntimeError("Incorrect camera retrigger configuration")
+        if (
+            not ch.co_enable_initial_delay_on_retrigger
+            or abs(ch.co_pulse_time_initial_delay - 0.01056) > 1e-7
+            or ch.co_pulse_term.strip("/") != self._route(self.b["trigger"]["terminal"])
+        ):
+            raise RuntimeError("Incorrect camera B counter delay or route")
+        b.start()
+        a.start()
+        self.armed = True
+
+    def counts(self) -> dict[str, int]:
+        values = {k: int(t.read(timeout=0.1)) for k, t in self.monitors.items()}
+        values["sync"] = int(self.tasks["row"].in_stream.total_samp_per_chan_acquired)
+        return values
+
+    def finish(self, evidence: dict[str, Any]) -> None:
+        """Stop triggers, verify the final count and persist the measured gaps."""
+        self._stop_outputs()
+        counts = self.counts()
+        evidence["counts"] = counts
+        ticks = {}
+        for key, task in self.clocks.items():
+            n = task.in_stream.avail_samp_per_chan
+            ticks[key] = (
+                task.read(number_of_samples_per_channel=n, timeout=0.3) if n else []
+            )
+        evidence["ticks_10us"] = ticks
+        if len(ticks["enc"]) > 1:
+            evidence["measured_combined_hz"] = (
+                200000 * (len(ticks["enc"]) - 1) / (ticks["enc"][-1] - ticks["enc"][0])
+                if ticks["enc"][-1] > ticks["enc"][0]
+                else None
+            )
+        if ticks["enc"]:
+            evidence["sync_to_encoder_ms"] = ticks["enc"][0] / 100
+        levels = (
+            self.tasks["row"].read(
+                number_of_samples_per_channel=counts["sync"], timeout=0.3
+            )
+            if counts["sync"]
+            else []
+        )
+        evidence["sync_levels"] = levels
+        if any(
+            n != (2 if k == "sync" else self.program.frames) for k, n in counts.items()
+        ):
+            raise RuntimeError(
+                f"Expected {self.program.frames} encoder pulses and frames per camera. "
+                f"Encoder, SYNC or camera count mismatch: {counts}. "
+                f"SYNC to first encoder pulse (ms): {evidence.get('sync_to_encoder_ms', 'unavailable')}"
+            )
+        if levels != [True, False]:
+            raise RuntimeError("Expected one rising and one falling SYNC transition")
+        evidence.update(verify_pair_timing(ticks, self.program.frames))
+        if self.counts() != counts:
+            raise RuntimeError("Late trigger or exposure during pair drain")
+
+    def _stop_outputs(self) -> None:
+        errors = []
+        for name in ("out_a", "out_b"):
+            if name in self.tasks:
+                try:
+                    self._clear(name)
+                except Exception as error:
+                    errors.append(str(error))
+        if errors:
+            raise RuntimeError("Cannot release camera triggers: " + ", ".join(errors))
+        self.armed = False
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        errors = []
+        for key in dict.fromkeys(("out_a", "out_b", *reversed(self.tasks))):
+            if key in self.tasks:
+                try:
+                    self._clear(key)
+                except Exception as error:
+                    errors.append(f"{key}: {error}")
+        self.armed = False
+        if self.touched and "out_a" not in self.tasks and "low" not in self.tasks:
+            try:
+                self._low()
+            except Exception as error:
+                errors.append(f"trigger low: {error}")
+        if errors:
+            raise RuntimeError("NI pair cleanup failed: " + ", ".join(errors))
+        self.release_owner()
+        self.closed = True

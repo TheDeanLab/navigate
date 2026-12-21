@@ -1374,3 +1374,28 @@ def test_viewer_exit_monitor_survives_edits_and_refreshes_controls():
     assert parent._slab_viewer_process is None
     assert view.buttons["stop_neuroglancer"].options["state"] == "disabled"
     assert "release is not confirmed" in view.status.get()
+
+
+@pytest.mark.parametrize(
+    "mode,label,rate",
+    [
+        ("interleaved", "Interleaved A + B", "75"),
+        ("path_a", "Camera A", "37.5"),
+        ("path_b", "Camera B", "37.5"),
+    ],
+)
+def test_path_selection_round_trips_per_camera_rate(tmp_path, mode, label, rate):
+    from navigate.tools.simulate_dual_slab import example_settings
+
+    settings = example_settings(tmp_path)
+    settings["path_mode"] = mode
+    controller, _, view, _ = make_controller(settings)
+    assert view.variables["path_mode"].get() == label
+    assert float(view.variables["frame_rate_hz"].get()) == float(rate)
+    view.variables["view_ids"].set("old")
+    view.variables["view_groups"].set("old,")
+    collected = controller._collect_settings()
+    assert collected["path_mode"] == mode
+    assert collected["request"]["frame_rate_hz"] == 37.5
+    assert not collected["request"]["view_ids"]
+    assert not collected["request"].get("view_groups")

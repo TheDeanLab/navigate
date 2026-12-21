@@ -109,6 +109,28 @@ def default_reconstruction_profile(
             ),
         )
         return profile, viewer_timing_warnings(source, profile)
+    if source.manifest.plan.view_timings:
+        timings = dict(source.manifest.plan.view_timings)
+        if any(
+            t.provenance != "assumed" or t.row_model != "global"
+            for t in timings.values()
+        ):
+            raise ValueError(
+                "A physical row-timing profile is required for this source"
+            )
+        keys = dict.fromkeys(
+            (s.view.view_id, s.channel) for s in source.manifest.plan.sweeps
+        )
+        return ReconstructionProfile(
+            "nominal-pair-global-reset",
+            source.manifest.identity_hash,
+            tuple(
+                ReconstructionBinding(v, c, ReconstructionCalibration(timings[v]))
+                for v, c in keys
+            ),
+        ), [
+            "Nominal global-reset geometry includes the per-camera delay. Row-dependent integration and actual trajectory remain uncalibrated."
+        ]
     exposure = source.manifest.requested_context.get("exposure_time_ms")
     if (
         isinstance(exposure, bool)

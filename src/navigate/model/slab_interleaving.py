@@ -1,6 +1,6 @@
 # Copyright (c) 2021-2026 The University of Texas Southwestern Medical Center.
 # All rights reserved. See LICENSE.md for license terms.
-"""Compile a synthetic, encoder-referenced camera schedule without device access."""
+"""Compile an encoder-referenced camera schedule without device access."""
 
 from __future__ import annotations
 
@@ -72,6 +72,8 @@ def compile_path_plan(
     mode: str,
     exposure_ms: float,
     optics: Mapping[str, Any] | None = None,
+    *,
+    physical: bool = False,
 ) -> tuple[SlabPlan, dict[str, float]]:
     """Select one or both paths and freeze each trigger relative to the encoder.
 
@@ -82,13 +84,15 @@ def compile_path_plan(
     request : SlabRequest
         Pitch and frame rate are per active camera, including in paired mode.
     instrument : SlabInstrument
-        Synthetic version-2 path, timing and encoder bindings.
+        Version-2 path, timing and encoder bindings.
     mode : str
         One of path_a, path_b or interleaved.
     exposure_ms : float
         Integration duration for each sensor row.
     optics : mapping, optional
         Authoring document used to check arm and camera identities.
+    physical : bool
+        Use nominal hardware timing in the frozen geometry.
 
     Returns
     -------
@@ -136,7 +140,9 @@ def compile_path_plan(
         if index:
             timing["trigger_delay_ns"] += phase_ns
         timings[path["view_id"]] = SweepTiming(
-            exposure_ns=round(exposure_ms * 1e6), provenance="synthetic", **timing
+            exposure_ns=round(exposure_ms * 1e6),
+            provenance="assumed" if physical else "synthetic",
+            **timing,
         )
     # Fractional periods alternate between the two nearest nanosecond ticks.
     _check_windows(timings, calibration, floor(period), interleaving["guard_ns"])

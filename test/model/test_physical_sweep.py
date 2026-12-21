@@ -1387,3 +1387,29 @@ def test_transition_allows_finite_slow_axis_settling(setup, monkeypatch):
     motion._move_transition("Y", 300, start=0)
     waiter.assert_called_once_with(300, start=0, timeout=pytest.approx(13), axis="Y")
     assert motion._transition_saved == {}
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+def test_pair_approach_lead_is_bounded_and_preserves_imaging_start(setup):
+    motion = setup.session.motion
+    motion.approach_lead_um = 2.0
+    motion.fixed_axes = True
+    motion.motion["extra_margin_um"] = 10
+    setup.session.prepare()
+    program = setup.tiger.prepare_scan.call_args.args[1]
+    sweep = setup.session.spec.sweep
+    assert program.start_mm == pytest.approx(sweep.fast_start_um / 1000)
+    assert abs(setup.positions["X"] - sweep.fast_start_um) == pytest.approx(
+        motion.backend._run_in_um(sweep) + 2
+    )
+    motion.approach_lead_um = 11
+    with pytest.raises(ValueError, match="reserved margin"):
+        motion._position_for_scan()
+    setup.positions["Y"] = sweep.slow_um + 0.8
+    assert motion.poll_idle()
+    assert motion.evidence["fixed_axis_readback_um"]["Y"] == [setup.positions["Y"]] * 2
+    setup.positions["Y"] = sweep.slow_um + 1.2
+    with pytest.raises(RuntimeError, match="Fixed Y"):
+        motion.poll_idle()
+    setup.positions["Y"] = sweep.slow_um
+    cleanup(setup.session)

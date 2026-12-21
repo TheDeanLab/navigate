@@ -351,6 +351,8 @@ class ASISlabMotion(SlabMotionSession):
         self._natural = self._returned = False
         self._position_speed_saved = None
         self._transition_saved = {}
+        self.fixed_axes = False
+        self.approach_lead_um = 0.0
         self._manual_inputs_saved: dict[str, int] = {}
         self._check_cancel = lambda: None
         self.allow_return = False
@@ -455,6 +457,8 @@ class ASISlabMotion(SlabMotionSession):
             if not math.isfinite(position):
                 raise RuntimeError(f"Nonfinite Tiger {axis} transition position")
             if abs(position - target) > 0.3 + 1e-9:
+                if self.fixed_axes:
+                    raise ValueError(f"Fixed {axis} differs from the current position")
                 self._move_transition(axis, target, start=position)
         self.evidence["armed_positions_um"] = {
             axis: self.tiger.get_axis_position_um(axis)
@@ -522,7 +526,9 @@ class ASISlabMotion(SlabMotionSession):
         # can cause premature SYNC and a missing first ENC_INT_2 pulse.
         distance = 0.0
         if self.backend.encoder_output == "ENC_INT_2" and self.backend.settling_time_ms:
-            distance = self.backend._run_in_um(sweep)
+            if not 0 <= self.approach_lead_um <= self.motion["extra_margin_um"]:
+                raise ValueError("Scan approach lead exceeds the reserved margin")
+            distance = self.backend._run_in_um(sweep) + self.approach_lead_um
         target = sweep.fast_start_um - math.copysign(distance, sweep.signed_step_um)
         self.backend.check_position(self.fast, target)
         lo, hi = self.backend._limits(self.backend.plan, self.backend.logical["fast"])
@@ -993,6 +999,30 @@ class ASISlabMotion(SlabMotionSession):
             <= self.backend.height_window_um[1]
         ):
             raise RuntimeError("Height exceeded the preflight window")
+        if self.fixed_axes:
+            slow = self.tiger.get_axis_position_um(self.slow)
+            self.backend.check_position(self.slow, slow)
+            lower, upper = self.backend._limits(
+                self.backend.plan, self.backend.logical["slow"]
+            )
+            if not lower <= slow <= upper:
+                raise RuntimeError(
+                    f"Fixed {self.slow} exceeded the calibrated stage limits"
+                )
+            # X turnaround produced transient Y readbacks up to 0.9 µm
+            # on the paired Tiger. Keep the settled 0.3 µm checks before
+            # and after the sweep, and keep checking configured limits.
+            observed = self.evidence.setdefault("fixed_axis_readback_um", {})
+            for axis, pos, target, tolerance in (
+                (self.slow, slow, self.spec.sweep.slow_um, 1.0),
+                (self.height, height, self.spec.sweep.height_um, 0.3),
+            ):
+                lo, hi = observed.get(axis, (pos, pos))
+                observed[axis] = [min(lo, pos), max(hi, pos)]
+                if not math.isclose(pos, target, rel_tol=0, abs_tol=tolerance + 1e-6):
+                    raise RuntimeError(
+                        f"Fixed {axis} read {pos:g} µm during scan, expected {target:g} ± {tolerance:g} µm"
+                    )
         if self.backend.native:
             slow = self.tiger.get_axis_position_um(self.slow)
             self.backend.check_position(self.slow, slow)

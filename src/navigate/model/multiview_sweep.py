@@ -131,6 +131,8 @@ def validate_group(
     specs: tuple[SweepSpec, ...],
     capabilities: tuple[SweepCapabilities, ...],
     options: CoordinatorOptions,
+    *,
+    physical_pair: bool = False,
 ) -> None:
     """Reject incompatible resources, offsets or aggregate image allocations.
 
@@ -196,7 +198,7 @@ def validate_group(
     for spec, caps in zip(specs, capabilities):
         dtype = np.dtype(caps.dtype)
         if (
-            not caps.simulation
+            caps.simulation == physical_pair
             or not caps.stable_copy
             or spec.timing_mode not in caps.timing_modes
             or spec.stream.camera_id != caps.camera_id
@@ -247,6 +249,7 @@ def run_group_attempt(
     sweep_indices: tuple[int, ...] | None = None,
     total_sweeps: int | None = None,
     native_raster: bool = False,
+    physical_pair: bool = False,
     preview_publisher: SlabPreviewPublisher | None = None,
 ) -> tuple[SweepAttemptResult, ...]:
     """Run one shared trajectory; return separate, jointly valid attempt results.
@@ -262,7 +265,9 @@ def run_group_attempt(
 
         validate_native_group(specs, capabilities, options)
     else:
-        validate_group(specs, capabilities, options)
+        if physical_pair and not getattr(backend, "physical_interleaved", False):
+            raise ValueError("Physical camera grouping requires a paired backend")
+        validate_group(specs, capabilities, options, physical_pair=physical_pair)
     paths = tuple(Path(path).expanduser().resolve() for path in paths)
     if len(paths) != len(specs) or len(set(paths)) != len(paths):
         raise ValueError("A group requires separate member output paths")
@@ -623,7 +628,7 @@ def run_group_attempt(
             cleanup("restore_camera", capture)
         for name in (
             ("restore_daq", "restore_stage")
-            if native_raster
+            if native_raster or physical_pair
             else ("restore_daq", "restore_stage", "restore_polling")
         ):
             cleanup(name)
@@ -657,7 +662,7 @@ def run_group_attempt(
                 detail = f"writer.close ({capture.spec.stream.camera_id}): {exc}"
                 cleanup_errors.append(detail)
                 issue_all("cleanup_failed", detail)
-        if native_raster and session is not None:
+        if (native_raster or physical_pair) and session is not None:
             try:
                 session.finalize_position(
                     success=(

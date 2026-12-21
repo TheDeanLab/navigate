@@ -527,6 +527,18 @@ class SlabInstrument:
             raise ValueError("Select path_a, path_b or interleaved")
         return tuple(data["paths"][key] for key in names)
 
+    def require_quest_pair(self) -> None:
+        """Restrict physical pairing to the commissioned wiring and timing."""
+        from importlib.resources import files
+        import yaml
+
+        source = files("navigate.config").joinpath("slab_instrument_quest_pair.yml")
+        template = yaml.safe_load(source.read_text(encoding="utf-8"))
+        if self.to_dict() != template:
+            raise ValueError(
+                "Other dual-path profiles are synthetic only. Install the qualified Quest pair profile."
+            )
+
     def require_physical(self) -> None:
         """Keep synthetic-only wiring out of the physical execution pipeline."""
         if self.to_dict()["schema_version"] != 1:
@@ -577,8 +589,11 @@ class SlabInstrument:
 
     def resolved(self, inventory: list[dict[str, Any]]) -> SlabInstrument:
         """Resolve NI names by serial/model, rejecting simulated or ambiguous matches."""
-        self.require_physical()
         data = self.to_dict()
+        if data["schema_version"] == 2:
+            self.require_quest_pair()
+        else:
+            self.require_physical()
         for identity in data["daq"]["devices"].values():
             matches = [
                 d

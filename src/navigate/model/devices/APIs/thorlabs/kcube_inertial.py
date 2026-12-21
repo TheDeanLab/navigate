@@ -9,6 +9,8 @@ import ctypes
 import ctypes.wintypes
 from enum import IntEnum
 
+from navigate.model.devices.APIs.thorlabs.kcube_requests import request_update
+
 CODING = "ascii"
 
 __dll = ctypes.WinDLL(
@@ -578,8 +580,10 @@ def KIM_GetDriveOPParameters(serial_no: str, channel: int) -> tuple[int, int, in
     request, get = __dll.KIM_RequestDriveOPParameters, __dll.KIM_GetDriveOPParameters
     request.restype = get.restype = ctypes.c_short
     request.errcheck = get.errcheck = errcheck
-    request(serial, channel)
+    request_update(__dll, "KIM", request, serial, channel)
     get(serial, channel, ctypes.byref(voltage), ctypes.byref(rate), ctypes.byref(accel))
+    if min(voltage.value, rate.value, accel.value) <= 0:
+        raise RuntimeError("Invalid KIM drive parameters")
     return voltage.value, rate.value, accel.value
 
 
@@ -592,7 +596,7 @@ def KIM_SetVelocityParams(
     request, write = __dll.KIM_RequestStatusBits, __dll.KIM_SetDriveOPParameters
     request.restype = write.restype = ctypes.c_short
     request.errcheck = write.errcheck = errcheck
-    request(serial)
+    request_update(__dll, "KIM", request, serial)
     if __dll.KIM_GetStatusBits(serial, channel) & 0x2F0:
         raise RuntimeError("Wait for the KIM motor to stop")
     write(serial, channel, voltage, velocity, acceleration)

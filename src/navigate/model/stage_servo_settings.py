@@ -6,6 +6,22 @@ from navigate.model.devices.stage.servo import StageServoSettings
 from navigate.tools.common_dict_tools import update_stage_dict
 
 
+def require_idle_stages(model: Any) -> None:
+    """Exclude active acquisition and retained slab ownership from stage settings."""
+    model._require_slab_idle()
+    scopes = (
+        *model.microscopes.values(),
+        *getattr(model, "virtual_microscopes", {}).values(),
+    )
+    if model.is_acquiring or any(
+        getattr(getattr(scope, "camera", None), "is_acquiring", False)
+        for scope in scopes
+    ):
+        raise RuntimeError(
+            "Stop acquisition before inspecting or changing stage settings"
+        )
+
+
 def stage_servo_settings(model: Any, request: dict[str, Any]) -> dict[str, Any]:
     """Resolve only existing devices and return detached readbacks or errors.
 
@@ -62,18 +78,7 @@ def stage_servo_settings(model: Any, request: dict[str, Any]) -> dict[str, Any]:
                         )
                     )
             return result
-        model._require_slab_idle()
-        scopes = (
-            *model.microscopes.values(),
-            *getattr(model, "virtual_microscopes", {}).values(),
-        )
-        if model.is_acquiring or any(
-            getattr(getattr(scope, "camera", None), "is_acquiring", False)
-            for scope in scopes
-        ):
-            raise RuntimeError(
-                "Stop acquisition before inspecting or changing stage servo settings"
-            )
+        require_idle_stages(model)
         axis = request.get("axis")
         if axis not in result["available_axes"]:
             raise ValueError("Selected stage does not provide servo preset controls")

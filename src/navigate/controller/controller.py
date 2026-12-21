@@ -494,8 +494,10 @@ class Controller:
             self.data_buffer = data
             self.img_height, self.img_width = data[0].shape
 
-    def dispatch_stage_servo_settings(self, request: dict, callback: Callable) -> None:
-        """Serialize servo I/O on the model worker and deliver results on Tk.
+    def dispatch_stage_servo_settings(
+        self, request: dict, callback: Callable, *, motion: bool = False
+    ) -> None:
+        """Serialize stage settings I/O on the model worker and deliver results on Tk.
 
         Parameters
         ----------
@@ -503,11 +505,22 @@ class Controller:
             Explicit operation and reviewed settings revision.
         callback : callable
             Main-thread completion handler, including errors.
+        motion : bool
+            Use the motion endpoint with the same acquisition exclusion as servo I/O.
         """
         request = dict(request)
-        busy = self.acquire_bar_controller.is_acquiring or bool(
-            getattr(getattr(self, "slab_command_bridge", None), "busy", False)
+        busy = (
+            self.acquire_bar_controller.is_acquiring
+            or bool(getattr(getattr(self, "slab_command_bridge", None), "busy", False))
+            or bool(
+                getattr(
+                    getattr(self, "pixel_size_calibration_controller", None),
+                    "busy",
+                    False,
+                )
+            )
         )
+        homing = getattr(self, "_stage_home_active", False)
         self._stage_servo_pending = getattr(self, "_stage_servo_pending", 0) + 1
 
         def finish(result: dict) -> None:
@@ -518,16 +531,28 @@ class Controller:
 
         def worker() -> None:
             try:
-                if busy and request.get("operation") not in {
-                    "discover",
-                    "home_status",
-                    "home_stop",
-                    "home_recover",
-                }:
+                if busy and (
+                    motion
+                    or request.get("operation")
+                    not in {
+                        "discover",
+                        "home_status",
+                        "home_stop",
+                        "home_recover",
+                    }
+                ):
                     raise RuntimeError(
-                        "Stop acquisition before accessing servo settings"
+                        "Stop acquisition before accessing stage settings"
                     )
-                result = self.model.stage_servo_settings(request)
+                if motion and homing:
+                    raise RuntimeError(
+                        "Finish hardware homing before accessing stage settings"
+                    )
+                result = (
+                    self.model.stage_motion_settings(request)
+                    if motion
+                    else self.model.stage_servo_settings(request)
+                )
             except Exception as error:
                 result = dict(request, error=str(error))
             self._run_on_main_thread(finish, result, wait=False)
@@ -1462,8 +1487,10 @@ class Controller:
         """
 
         # Settings requests always need a completion, even if acquisition blocks I/O.
-        if command == "stage_servo_settings":
-            self.dispatch_stage_servo_settings(*args)
+        if command in ("stage_servo_settings", "stage_motion_settings"):
+            self.dispatch_stage_servo_settings(
+                *args, motion=command == "stage_motion_settings"
+            )
             return
         calibration = getattr(self, "pixel_size_calibration_controller", None)
         if calibration is not None and calibration.block_command(command):
@@ -1496,7 +1523,7 @@ class Controller:
             if command in ("acquire", "acquire_and_save"):
                 self.acquire_bar_controller.stop_acquire()
             messagebox.showinfo(
-                "Stage servo settings", "Wait for the servo settings request to finish."
+                "Stage settings", "Wait for the stage settings request to finish."
             )
             return
         if command == "camera_advanced_settings":

@@ -569,3 +569,30 @@ def KIM_MoveStop(serial_no, channel):
     """
 
     return __dll.KIM_MoveStop(serial_no.encode(CODING), channel)
+
+
+def KIM_GetDriveOPParameters(serial_no: str, channel: int) -> tuple[int, int, int]:
+    """Read peak voltage, step rate and acceleration for a KIM channel."""
+    serial = serial_no.encode(CODING)
+    voltage, rate, accel = ctypes.c_int16(), ctypes.c_int32(), ctypes.c_int32()
+    request, get = __dll.KIM_RequestDriveOPParameters, __dll.KIM_GetDriveOPParameters
+    request.restype = get.restype = ctypes.c_short
+    request.errcheck = get.errcheck = errcheck
+    request(serial, channel)
+    get(serial, channel, ctypes.byref(voltage), ctypes.byref(rate), ctypes.byref(accel))
+    return voltage.value, rate.value, accel.value
+
+
+def KIM_SetVelocityParams(
+    serial_no: str, channel: int, velocity: int, acceleration: int
+) -> None:
+    """Preserve peak voltage while changing step rate or acceleration."""
+    serial = serial_no.encode(CODING)
+    voltage, _, _ = KIM_GetDriveOPParameters(serial_no, channel)
+    request, write = __dll.KIM_RequestStatusBits, __dll.KIM_SetDriveOPParameters
+    request.restype = write.restype = ctypes.c_short
+    request.errcheck = write.errcheck = errcheck
+    request(serial)
+    if __dll.KIM_GetStatusBits(serial, channel) & 0x2F0:
+        raise RuntimeError("Wait for the KIM motor to stop")
+    write(serial, channel, voltage, velocity, acceleration)

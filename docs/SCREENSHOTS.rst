@@ -13,6 +13,11 @@ multicamera, and ilastik examples. Use ``--group``, ``--capture``, or ``--manife
 for a smaller refresh. Outputs belong in ``docs/source/images/``; tutorial pages
 should reference these shared images instead of keeping local copies.
 
+To refresh both Advanced Stage Parameters tabs, allow the simulated
+velocity readback to finish before capture::
+
+    python docs/capture_gui.py --capture popup-advanced-stage-parameters --capture popup-stage-velocity --passes 9 --delay-ms 175
+
 For a complete unattended capture, use Linux with an X11 virtual display::
 
     xvfb-run -a -s "-screen 0 3200x2200x24" \

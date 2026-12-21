@@ -138,6 +138,8 @@ class ScanSerial:
             return [f":A {axis}={1 if axis == 'Y' else 0}\r\n".encode("ascii")]
         if operation == "CNTS":
             return [f":A {arguments[0]}=100000\r\n".encode("ascii")]
+        if operation == "INFO":
+            return [b":N-1\r\n"]
         if operation == "RS":
             return [
                 f":A {arguments[0]}={'B' if arguments[0] in self.motor_busy else 'N'}\r\n".encode(

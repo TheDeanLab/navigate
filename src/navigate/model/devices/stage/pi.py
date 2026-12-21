@@ -31,9 +31,11 @@
 
 
 # Standard Imports
+from contextlib import contextmanager
 import logging
+from threading import RLock
 import time
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 # Third Party Imports
 from pipython import GCSDevice, pitools
@@ -44,6 +46,12 @@ except ImportError:  # pragma: no cover - older pipython fallback
     from pipython import GCSError
 
 # Local Imports
+from navigate.model.devices.stage.motion import (
+    MotionSetting,
+    StageMotionSettings,
+    command_fields,
+    motion_units,
+)
 from navigate.model.devices.stage.base import StageBase
 from navigate.model.devices.device_types import IntegratedDevice
 from navigate.tools.decorators import log_initialization
@@ -54,7 +62,7 @@ logger = logging.getLogger(p)
 
 
 @log_initialization
-class PIStage(StageBase, IntegratedDevice):
+class PIStage(StageBase, IntegratedDevice, StageMotionSettings):
     """Physik Instrumente (PI) Stage Class"""
 
     def __init__(
@@ -90,6 +98,7 @@ class PIStage(StageBase, IntegratedDevice):
 
             #: object: Physik Instrumente (PI) device
             self.pi_device = device_connection["pi_device"]
+            self._motion_lock = device_connection.setdefault("motion_lock", RLock())
 
             # Non-default axes_mapping
             axes_mapping = {x: y for x, y in zip(self.axes, self.pi_device.axes)}
@@ -176,6 +185,29 @@ class PIStage(StageBase, IntegratedDevice):
 
         stage_connection = {"pi_tools": pi_tools, "pi_device": pi_device}
         return stage_connection
+
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Expose only GCS commands supported by this PI controller."""
+        device = self.pi_device
+        motor = str(self.axes_mapping[axis])
+
+        def write(command: str, value: float) -> None:
+            if device.IsMoving(motor)[motor]:
+                raise RuntimeError("Wait for the PI axis to stop")
+            getattr(device, command)(motor, value)
+
+        with self._motion_lock:
+            fields = command_fields(
+                ("VEL", "ACC"),
+                motion_units(axis),
+                lambda cmd: getattr(device, "q" + cmd)(motor)[motor],
+                write,
+            )
+            for name, command in (("velocity", "VEL"), ("acceleration", "ACC")):
+                if command not in device.funcs or "q" + command not in device.funcs:
+                    del fields[name]
+            yield fields
 
     def report_position(self) -> dict[str, float]:
         """Reports the position for all axes, and create position dictionary.

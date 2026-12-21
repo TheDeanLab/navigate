@@ -4,15 +4,14 @@ See Thorlabs.MotionControl.KCube.StepperMotor.h for more functions to implement.
 
 TODO:
 Tested on Thorlabs KST101.
-"""
 
-"""
 2024/04/11 Sheppard: Initialized to load StepperMotor device driver
 """
 
 import ctypes
 import ctypes.wintypes
 from enum import IntEnum
+from typing import Optional
 
 # from System import Decimal  # necessary for real world units
 
@@ -623,10 +622,29 @@ def KST_HomeDevice(serial_no):
     return __dll.SCC_Home(serial_no.encode(CODING))
 
 
-def KST_SetVelocityParams(serial_no, velocity):
-    """Set velocity profile required for move"""
-    current_velocity = 0
-    current_accel = 0
+def KST_GetVelocityParams(serial_no: str) -> tuple[int, int]:
+    """Request fresh SCC move parameters in velocity, acceleration order."""
+    serial = serial_no.encode(CODING)
+    acceleration, velocity = ctypes.c_int(), ctypes.c_int()
+    request, get = __dll.SCC_RequestVelParams, __dll.SCC_GetVelParams
+    request.restype = get.restype = ctypes.c_short
+    request.errcheck = get.errcheck = errcheck
+    request(serial)
+    get(serial, ctypes.byref(acceleration), ctypes.byref(velocity))
+    return velocity.value, acceleration.value
 
-    __dll.SCC_GetVelParams(serial_no.encode(CODING), current_velocity, current_accel)
-    __dll.SCC_SetVelParams(serial_no.encode(CODING), current_accel, velocity)
+
+def KST_SetVelocityParams(
+    serial_no: str, velocity: int, acceleration: Optional[int] = None
+) -> None:
+    """Write SCC move parameters in the DLL's acceleration, velocity order."""
+    serial = serial_no.encode(CODING)
+    if acceleration is None:
+        _, acceleration = KST_GetVelocityParams(serial_no)
+    request, write = __dll.SCC_RequestStatusBits, __dll.SCC_SetVelParams
+    request.restype = write.restype = ctypes.c_short
+    request.errcheck = write.errcheck = errcheck
+    request(serial)
+    if __dll.SCC_GetStatusBits(serial) & 0x2F0:
+        raise RuntimeError("Wait for the KST motor to stop")
+    write(serial, acceleration, velocity)

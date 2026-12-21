@@ -18,6 +18,83 @@ multiple manufacturers can be combined in a single system.
         axes: [x, y, z, f]
         axes_mapping: [M, Y, X, Z]
 
+.. _stage_motion_units:
+
+Velocity and acceleration by controller
+---------------------------------------
+
+Use :ref:`Stage Velocity <stage_velocity_settings>` to change motion settings
+for ordinary moves. Check the units in each row. Controller support depends
+on the connected model and firmware.
+
+To restrict the speeds an operator can apply, enter an :guilabel:`Allowed
+Velocity Range` for each axis and select :guilabel:`Save Limits`. Choose
+values for the specific stage and mounted load. Changes take effect
+immediately in the popup. **navigate** stores these ranges under the
+microscope's ``stage`` section in ``configuration.yaml``. The following
+numbers illustrate the format only.
+
+.. code-block:: yaml
+
+   stage:
+     x_velocity_min: 0.25
+     x_velocity_max: 1.5
+     y_velocity_min: 0.25
+     y_velocity_max: 1.5
+
+Use positive numbers with the minimum no greater than the maximum. Repeat
+for each microscope that shares a controller. Leave out a key to remove
+that bound. Choose keys by :ref:`logical axis <software_configuration_stages>`.
+For a shared speed, use the axis with the editable field. These limits apply
+to the popup. They do not reprogram hardware limits or change scan routines.
+The popup uses the tighter of the configured and known device bounds.
+If either configured bound is missing, a confirmation is required for
+physical speed changes. A controller may accept speeds beyond the mechanical
+capability of the loaded stage.
+
+* **ASI Tiger, MS2000 and MFC2000** use
+  `SPEED <https://docs.asiimaging.com/commands/speed>`_ for maximum velocity
+  and `ACCEL <https://docs.asiimaging.com/commands/accel>`_ for the time in
+  whole milliseconds to reach that speed. A longer ramp gives gentler starts and
+  stops. Changing speed with the same ramp time changes the acceleration
+  rate. Joystick speed is separate. When available, the
+  `INFO report <https://docs.asiimaging.com/commands/info>`_ provides
+  the speed increment and active limit switches. The popup uses a maximum
+  already measured at startup when available. It never writes an excessive
+  speed to discover a maximum. If the controller reports a busy motor,
+  wait for it to stop before trying again. To preserve current tuning on
+  connection, set ``apply_default_settings: false`` in the ASI hardware entry.
+* **Zaber** uses mm/s and mm/s² for linear axes and degrees/s and degrees/s²
+  for Theta. The driver uses ``maxspeed`` and ``motion.accelonly`` in the
+  `ASCII protocol <https://www.zaber.com/protocol-manual>`_. Older controllers
+  with only ``accel`` change deceleration too. Changing acceleration can
+  invalidate an :ref:`approved servo profile <zaber_servo_profiles>` and block
+  motion and acquisition. Record the original value first. Restore it to
+  recover the profile, or validate the new settings before approving a new one.
+* **Physik Instrumente** uses the
+  `GCS commands <https://www.physikinstrumente.com/en/?downloadEnded=1&downloadFileUid=1309&downloadUid=1445&type=5600>`_
+  ``VEL`` and ``ACC`` where supported.
+  Linear axes use mm/s and mm/s². Rotary axes use degrees/s and degrees/s².
+* **Newport**
+  `ESP302 <https://www.newport.com/medias/sys_master/images/images/h22/hae/9540544725022/EDH0414En1012-ESP302-Programmer-s-Manual-.pdf>`_
+  and `CONEX-CC <https://www.newport.com/medias/sys_master/npresources/h42/h17/9954514534430/CONEX-CC%20-%20Controller%20Documentation/CONEX-CC-Controller-Documentation.pdf>`_
+  use the active ``VA`` and ``AC`` settings.
+  ESP302 units depend on the axis configuration. **navigate** leaves the
+  controller's configured ceilings unchanged.
+* **Sutter** `MP-285 <https://www.sutter.com/hubfs/WEB%20-%20Manuals/MP-285_RefMan.pdf>`_
+  has one speed in µm/s for all mapped axes. Edit it on
+  the row labeled with the shared axes. Enter a whole number. The current
+  resolution is preserved. Acceleration is unavailable.
+* **Thorlabs** controllers require whole numbers. KIM001 uses steps/s and
+  steps/s². KST101 and serial Kinesis
+  use the controller's native velocity and acceleration units. See the
+  `Thorlabs protocol guide <https://punchout.thorlabs.com/Software/Motion%20Control/APT_Communications_Protocol.pdf>`_
+  for device-specific conversions. The position scale alone does not
+  convert these units.
+* **NI analog outputs and Mad City Labs Nano-Drive** use position commands
+  without adjustable velocity or acceleration in these drivers. Virtual
+  stages keep simulated settings in memory and move instantaneously.
+
 ------------------
 
 Applied Scientific Instrumentation
@@ -870,7 +947,7 @@ not save LIVE tuning into a controller preset. See the vendor's
 <https://www.zaber.com/protocol-manual?protocol=ASCII#servo>`_.
 
 Open :guilabel:`Advanced Stage Parameters` and select the microscope. The
-:guilabel:`Servo profiles` section is available for connected stage adapters that
+:guilabel:`Servo Profiles` tab is available for connected stage adapters that
 provide this capability. It uses the existing connection; close other serial
 clients first. Virtual Devices mode does not open the physical controller.
 

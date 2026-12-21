@@ -47,6 +47,11 @@ channel_settings:
     step: 1
     min: -100
     max: 100
+# Editable range in micrometers for linear coordinates in Stage Limits.
+# Each microscope's travel limits are stored separately in configuration.yaml.
+stage_limits:
+  min: -1000000
+  max: 1000000
 # Step size spinbox settings; maximum values come from stage travel limits.
 # Additional axes can be configured with the same <axis>_step structure.
 stage_movement:

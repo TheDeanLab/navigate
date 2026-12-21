@@ -203,8 +203,8 @@ class StageControlTab(tk.Frame):
         )
         self.advanced_settings_button.grid(row=0, column=0, sticky="ew")
         self.advanced_settings_button.hover.setdescription(
-            "Open Advanced Stage Parameters to configure limits, polling, "
-            "home positions, offsets, and axis directions."
+            "Open Advanced Stage Parameters to configure limits, velocity, "
+            "acceleration, polling, home positions, offsets, and axis directions."
         )
 
         #: XYFrame: XY frame.

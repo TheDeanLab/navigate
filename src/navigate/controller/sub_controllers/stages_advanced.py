@@ -30,6 +30,8 @@
 
 # Standard Library Imports
 import logging
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import time
 from tkinter import messagebox
 from typing import Optional, TYPE_CHECKING
@@ -38,11 +40,16 @@ from typing import Optional, TYPE_CHECKING
 
 # Local Imports
 from navigate.config.config import update_config_dict
-from navigate.config.stage_settings import stage_position_polling_supported
+from navigate.config.stage_settings import (
+    stage_editor_bounds,
+    stage_position_polling_supported,
+)
+from navigate.tools.common_functions import copy_proxy_object
 from navigate.tools.file_functions import write_to_yaml
 from navigate.view.popups.stages_advanced_popup import AdvancedStageParametersPopup
 from navigate.controller.configuration_controller import ConfigurationController
 from navigate.controller.sub_controllers.stage_servo import StageServoController
+from navigate.controller.sub_controllers.stage_motion import StageMotionController
 
 if TYPE_CHECKING:
     from navigate.controller.controller import Controller
@@ -103,13 +110,12 @@ class AdvancedStageParametersController:
 
         #: StageServoController: Optional servo-profile popup controls.
         self.servo_controller = StageServoController(self)
+        #: StageMotionController: Per-axis velocity and acceleration controls.
+        self.motion_controller = StageMotionController(self)
         self.update_microscope(in_initialization=True)
 
         # Add a trace to the microscope dropdown to detect microscope changes.
         self.view.microscope.variable.trace_add("write", self.update_microscope)
-
-        # Configure traces for the widgets in the popup.
-        self._configure_widget_traces()
 
         # Configure traces for closing the window or pressing escape.
         self.view.popup.protocol("WM_DELETE_WINDOW", self.close_popup)
@@ -148,6 +154,36 @@ class AdvancedStageParametersController:
 
         # Reinitialize the stage controller with the new configuration and update the stage device.
         self.parent_controller.execute("update_stage_limits", self.current_microscope)
+
+    def save_velocity_limits(self, changes: dict[str, Optional[float]]) -> None:
+        """Persist the selected microscope's ranges without applying live settings.
+
+        A blank bound removes the corresponding key. Publish the changes to the
+        shared stage mapping only after the entire file has been written.
+        """
+        parent = self.parent_controller
+        configuration = parent.configuration["configuration"]
+        draft = copy_proxy_object(configuration)
+        name = self.current_microscope
+
+        def update(stage: dict) -> None:
+            for key, value in changes.items():
+                if value is None:
+                    stage.pop(key, None)
+                else:
+                    stage[key] = value
+
+        update(draft["microscopes"][name]["stage"])
+        path = Path(parent.configuration_path)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+            pending = Path(temp.name)
+        try:
+            write_to_yaml(content_dict=draft, filename=str(pending))
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+        update(configuration["microscopes"][name]["stage"])
+        update(self.stage_dict)
 
     def toggle_limits(self, *args) -> None:
         """Toggle the stage limits on or off."""
@@ -227,44 +263,47 @@ class AdvancedStageParametersController:
         )
 
     def update_axis(self, axis: str) -> None:
-        """Get the current stage position, and update the stage limits in the
-        configuration. Only applied when someone presses the "update" button.
+        """Copy a measured coordinate into the requested Stage Limits field.
 
-        axis: str
-            The stage limit to update, e.g., 'x_min', 'y_max', 'f_home', etc.
+        Parameters
+        ----------
+        axis : str
+            The field to update, e.g., 'x_min', 'y_max', or 'f_home'.
         """
-        # Identify the axis and whether it's a min, max, or home update.
-        axis, min_max_or_home = axis.split("_")
+        coordinate, _ = axis.rsplit("_", 1)
 
         # Contact the model in a thread-blocking format, request the current stage
         # positions, and then have the controller inject the updated values into the
         # Advanced Stage Parameters popup as self.positions.
+        self.positions = None
         self.parent_controller.execute(
             "query_select_microscope", self.current_microscope
         )
 
-        if self.positions is not None:
-            position = self.positions[f"{axis}_pos"]
-
-            # Update the popup window.
-            self.view.spinboxes[f"{axis}_{min_max_or_home}"].set(position)
-
-            # Update the loaded configuration.
-            self.parent_controller.configuration["configuration"]["microscopes"][
-                self.current_microscope
-            ]["stage"][f"{axis}_{min_max_or_home}"] = position
-
-            # Update the stage dictionary with the new value.
-            self.stage_dict[f"{axis}_{min_max_or_home}"] = position
-
-            logger.debug(
-                f"Updated {axis} {min_max_or_home} limits to {position} for {self.current_microscope}."
-            )
-        else:
+        if self.positions is None or self.positions.get(f"{coordinate}_pos") is None:
             logger.error("Updated positions not received from the controller.")
+            return
+
+        position = self.positions[f"{coordinate}_pos"]
+        widget = self.view.spinboxes[axis]
+        if not widget.cget("from") <= position <= widget.cget("to"):
+            messagebox.showwarning(
+                "Stage Limits",
+                f"{coordinate.upper()} position {position} is outside the editable "
+                f"range {widget.cget('from')} to {widget.cget('to')}.",
+                parent=self.view.popup,
+            )
+            return
+        widget.set(position)
+        self.update_spinboxes(axis)
 
     def close_popup(self) -> None:
         """Close the popup window."""
+        if getattr(self, "motion_controller", None) and self.motion_controller.busy:
+            messagebox.showinfo(
+                "Stage velocity", "Wait for the stage settings request to finish."
+            )
+            return
         if getattr(self, "servo_controller", None) and (
             self.servo_controller.busy or self.servo_controller.homing
         ):
@@ -337,12 +376,17 @@ class AdvancedStageParametersController:
             current_flip_flags,
             offsets,
             home_positions,
+            editor_bounds=stage_editor_bounds(
+                self.parent_controller.configuration.get("gui", {})
+            ),
         )
 
         # Reconfigure traces for the new widgets
         self._configure_widget_traces()
         if getattr(self, "servo_controller", None):
             self.servo_controller.populate()
+        if getattr(self, "motion_controller", None):
+            self.motion_controller.populate()
 
     def update_spinboxes(self, axis: str) -> None:
         """Update the spinboxes for the stage limits.
@@ -353,14 +397,17 @@ class AdvancedStageParametersController:
             The axis to update, e.g., 'x', 'y', or 'z'.
         """
         # Get the current value from the spinbox.
-        value = self.view.spinboxes[axis].get()
+        widget = self.view.spinboxes[axis]
+        if not widget.trigger_focusout_validation():
+            return
+        value = widget.get()
 
         if value == "" and "_home" in axis:
             if axis in self.stage_dict.keys():
                 del self.stage_dict[axis]
             return
 
-        value = int(float(value))
+        value = float(value)
 
         # Update our local stage dictionary with the new value.
         self.stage_dict[axis] = value

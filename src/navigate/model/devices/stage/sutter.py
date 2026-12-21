@@ -30,16 +30,17 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 # Standard Imports
+from contextlib import contextmanager
 import logging
 import time
 
-# from idlelib.debugger_r import DictProxy
-from typing import Any
+from typing import Any, Iterator
 
 # Third-Party Imports
 from serial import SerialException
 
 # Local Imports
+from navigate.model.devices.stage.motion import MotionSetting, StageMotionSettings
 from navigate.model.devices.stage.base import StageBase
 from navigate.model.devices.APIs.sutter.MP285 import MP285
 from navigate.model.devices.device_types import SerialDevice
@@ -51,7 +52,7 @@ logger = logging.getLogger(p)
 
 
 @log_initialization
-class MP285Stage(StageBase, SerialDevice):
+class MP285Stage(StageBase, SerialDevice, StageMotionSettings):
     """MP285Stage Class for MP-285."""
 
     def __init__(
@@ -165,6 +166,36 @@ class MP285Stage(StageBase, SerialDevice):
             raise UserWarning(
                 "Could not communicate with Sutter MP-285 via COMPORT", port
             )
+
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Expose the shared MP-285 speed once, preserving the resolution bit."""
+        if axis != self.axes[0]:
+            yield {}
+            return
+        device = self.stage
+        with device.settings_lock:
+            if device.is_moving:
+                raise RuntimeError("Wait for the MP-285 to stop")
+            self.speed, self.resolution = device.get_velocity()
+
+            def write(value: float) -> None:
+                if not device.set_resolution_and_velocity(int(value), self.resolution):
+                    raise RuntimeError("MP-285 did not acknowledge velocity")
+                self.speed, resolution = device.get_velocity()
+                if resolution != self.resolution:
+                    raise RuntimeError("MP-285 resolution changed")
+
+            yield {
+                "velocity": MotionSetting(
+                    "µm/s",
+                    lambda: self.speed,
+                    write,
+                    integer=True,
+                    maximum=1310 if self.resolution == "high" else 3000,
+                    note="Shared by " + ", ".join(self.axes).upper(),
+                )
+            }
 
     def report_position(self) -> dict[str, float]:
         """Reports the position for all axes, and creates a position dictionary.

@@ -31,12 +31,15 @@
 
 # Standard Library imports
 import importlib
+from contextlib import contextmanager
+from threading import RLock
 import logging
 import time
 from multiprocessing.managers import ListProxy
-from typing import Any
+from typing import Any, Callable, Iterator
 
 # Local Imports
+from navigate.model.devices.stage.motion import MotionSetting, StageMotionSettings
 from navigate.model.devices.stage.base import StageBase
 from navigate.model.devices.device_types import IntegratedDevice
 from navigate.config.configuration_schema import SettingSpec
@@ -54,7 +57,7 @@ def _get_stage_device_entry(
     stage_hardware = configuration["configuration"]["microscopes"][microscope_name][
         "stage"
     ]["hardware"]
-    if isinstance(stage_hardware, ListProxy):
+    if isinstance(stage_hardware, (list, ListProxy)):
         return stage_hardware[device_id]
     return stage_hardware
 
@@ -73,8 +76,39 @@ def _get_device_unit_scale(device_entry: dict[str, Any]) -> float:
     return 1000.0
 
 
+# Kinesis DLLs are process-wide. Serialize settings across shared wrappers.
+_motion_lock = RLock()
+
+
+def _motor_fields(
+    read: Callable[[], tuple[int, int]],
+    write: Callable[[int, int], None],
+    units: tuple[str, str] = ("device units", "device units"),
+) -> dict[str, MotionSetting]:
+    """Preserve the other parameter whenever a controller requires a pair."""
+
+    def update(index: int, value: float) -> None:
+        velocity, acceleration = read()
+        if index == 0:
+            velocity = int(value)
+        else:
+            acceleration = int(value)
+        write(velocity, acceleration)
+
+    return {
+        name: MotionSetting(
+            units[i],
+            lambda i=i: read()[i],
+            lambda value, i=i: update(i, value),
+            integer=True,
+            maximum=2**31 - 1,
+        )
+        for i, name in enumerate(("velocity", "acceleration"))
+    }
+
+
 @log_initialization
-class KIM001Stage(StageBase, IntegratedDevice):
+class KIM001Stage(StageBase, IntegratedDevice, StageMotionSettings):
     """Thorlabs KIM Stage"""
 
     def __init__(
@@ -119,11 +153,23 @@ class KIM001Stage(StageBase, IntegratedDevice):
         device_config = configuration["configuration"]["microscopes"][microscope_name][
             "stage"
         ]["hardware"]
-        if isinstance(device_config, ListProxy):
+        if isinstance(device_config, (list, ListProxy)):
             #: str: Serial number of the stage.
             self.serial_number = str(device_config[device_id]["serial_number"])
         else:
             self.serial_number = device_config["serial_number"]
+
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Expose KIM inertial step rate and step acceleration per channel."""
+        device = self.kim_controller
+        serial, channel = str(self.serial_number), int(self.axes_mapping[axis])
+        with _motion_lock:
+            yield _motor_fields(
+                lambda: device.KIM_GetDriveOPParameters(serial, channel)[1:],
+                lambda v, a: device.KIM_SetVelocityParams(serial, channel, v, a),
+                ("steps/s", "steps/s²"),
+            )
 
     def __del__(self) -> None:
         """Delete the KIM Connection"""
@@ -291,7 +337,7 @@ class KIM001Stage(StageBase, IntegratedDevice):
 
 
 @log_initialization
-class KST101Stage(StageBase):
+class KST101Stage(StageBase, StageMotionSettings):
     """Thorlabs KST Stage"""
 
     configuration_schema = {
@@ -350,6 +396,20 @@ class KST101Stage(StageBase):
             self.kst_controller = device_connection
         # else:
         #     self.kst_controller = self.connect(self.serial_number)
+
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Use native KST velocity units, independent of the position scale."""
+        device = self.kst_controller
+        with _motion_lock:
+            yield (
+                _motor_fields(
+                    lambda: device.KST_GetVelocityParams(self.serial_number),
+                    lambda v, a: device.KST_SetVelocityParams(self.serial_number, v, a),
+                )
+                if axis == self.axes[0]
+                else {}
+            )
 
     def __del__(self):
         """Delete the KST Connection"""
@@ -550,7 +610,7 @@ class KST101Stage(StageBase):
 
 
 @log_initialization
-class KINESISStage(StageBase):
+class KINESISStage(StageBase, StageMotionSettings):
     """Thorlabs Kinesis stage via pylablib (serial backend)."""
 
     configuration_schema = {
@@ -591,6 +651,25 @@ class KINESISStage(StageBase):
         self.steps_per_um = float(steps_per_um)
 
         self.kinesis_controller = device_connection
+
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Use channel one and the same unscaled pylablib device as moves."""
+        motor = self.kinesis_controller.stage
+
+        def read() -> tuple[int, int]:
+            params = motor.get_velocity_parameters(channel=1, scale=False)
+            return params.max_velocity, params.acceleration
+
+        def write(velocity: int, acceleration: int) -> None:
+            if motor.is_moving(channel=1):
+                raise RuntimeError("Wait for the Kinesis motor to stop")
+            motor.setup_velocity(
+                max_velocity=velocity, acceleration=acceleration, channel=1, scale=False
+            )
+
+        with _motion_lock:
+            yield _motor_fields(read, write) if axis == self.axes[0] else {}
 
     def __del__(self) -> None:
         kinesis = getattr(self, "kinesis_controller", None)

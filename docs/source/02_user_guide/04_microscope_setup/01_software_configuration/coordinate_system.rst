@@ -79,9 +79,10 @@ Changes to flip flags take effect after restarting **navigate**.
 Option 2 (recommended): Configure through the GUI.
 
 1. Launch **navigate**.
-2. Go to :menuselection:`Settings --> Stage Control --> Advanced Stage Parameters`.
-3. Toggle the axis flip checkboxes as needed.
-4. Click :guilabel:`Apply` or :guilabel:`Save`.
+2. Go to :menuselection:`Stage Control --> Advanced Stage Parameters`.
+3. Select the microscope and open :guilabel:`Stage Limits`.
+4. Toggle :guilabel:`Reverse Direction` for the appropriate axes and select
+   :guilabel:`Save`.
 
 Each ``flip_<axis>`` flag reverses stage direction for that axis.
 

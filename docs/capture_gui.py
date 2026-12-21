@@ -1790,33 +1790,24 @@ def _capture_popup_plugins(ctx: Dict[str, object], cli_args: argparse.Namespace)
 def _capture_popup_stage_advanced_parameters(
     ctx: Dict[str, object], cli_args: argparse.Namespace
 ) -> str:
+    return _capture_stage_tab(
+        ctx, cli_args, "Stage Limits", "advanced_stage_parameters"
+    )
+
+
+def _capture_stage_tab(
+    ctx: Dict[str, object], cli_args: argparse.Namespace, tab: str, name: str
+) -> str:
+    """Render current settings through the normal Virtual Devices controller."""
+    from navigate.controller.sub_controllers.stages_advanced import (
+        AdvancedStageParametersController,
+    )
     from navigate.view.popups.stages_advanced_popup import AdvancedStageParametersPopup
 
     controller = ctx["controller"]
-    microscope_name = controller.configuration["experiment"]["MicroscopeState"][
-        "microscope_name"
-    ]
-    stage_axes = [axis for axis in controller.configuration_controller.stage_axes]
-    stage_cfg = controller.configuration["configuration"]["microscopes"][
-        microscope_name
-    ]["stage"]
-
-    min_dict = {axis: stage_cfg.get(f"{axis}_min", -10000.0) for axis in stage_axes}
-    max_dict = {axis: stage_cfg.get(f"{axis}_max", 10000.0) for axis in stage_axes}
-    flip_axes = {axis: stage_cfg.get(f"flip_{axis}", False) for axis in stage_axes}
-    offsets = {axis: stage_cfg.get(f"{axis}_offset", 0.0) for axis in stage_axes}
-    home_dict = {axis: stage_cfg.get(f"{axis}_home", 0.0) for axis in stage_axes}
-
-    popup_obj = AdvancedStageParametersPopup(controller.view)
-    popup_obj.populate_view(
-        stages=stage_axes,
-        min_dict=min_dict,
-        max_dict=max_dict,
-        flip_axes=flip_axes,
-        offsets=offsets,
-        home_dict=home_dict,
-    )
-    return _capture_popup_obj(ctx, cli_args, popup_obj, "advanced_stage_parameters")
+    popup = AdvancedStageParametersPopup(controller.view)
+    AdvancedStageParametersController(popup, controller)
+    return _capture_popup_obj(ctx, cli_args, popup, name, tab_text=tab)
 
 
 def _capture_popup_tiling_wizard(
@@ -2304,6 +2295,15 @@ CAPTURES: List[CaptureSpec] = [
         description="Advanced stage parameters popup",
         context="controller",
         runner=_capture_popup_stage_advanced_parameters,
+    ),
+    CaptureSpec(
+        name="popup-stage-velocity",
+        group="popups",
+        description="Stage velocity and acceleration",
+        context="controller",
+        runner=lambda ctx, args: _capture_stage_tab(
+            ctx, args, "Stage Velocity", "stage_velocity"
+        ),
     ),
     CaptureSpec(
         name="popup-tiling-wizard",

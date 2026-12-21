@@ -4,11 +4,74 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 
 from navigate.config.config import get_navigate_path
 from navigate.controller.sub_controllers.stages_advanced import (
     AdvancedStageParametersController,
 )
+from navigate.view.popups.stages_advanced_popup import AdvancedStageParametersPopup
+
+
+def test_long_travel_stage_limit_update_and_save(tk_root, tmp_path) -> None:
+    """Typed and measured coordinates retain fractions through a YAML save."""
+    stage = {"f_min": -100000, "f_max": 100000}
+    config = {
+        "configuration": {"microscopes": {"scope": {"stage": stage}}},
+        "gui": {"stage_limits": {"min": -450000, "max": 550000}},
+    }
+    controller = AdvancedStageParametersController.__new__(
+        AdvancedStageParametersController
+    )
+    view = controller.view = AdvancedStageParametersPopup(tk_root)
+    path = tmp_path / "configuration.yaml"
+    parent = controller.parent_controller = SimpleNamespace(
+        manager=SimpleNamespace(dict=dict, list=list),
+        configuration=config,
+        configuration_path=str(path),
+        configuration_controller=MagicMock(microscope_name="scope"),
+        stage_controller=SimpleNamespace(stage_limits=True),
+        execute=MagicMock(),
+    )
+    controller.local_config_controller = MagicMock(
+        microscope_config={"stage": stage},
+        stage_axes=["f"],
+        stage_flip_flags={},
+        stage_offsets={},
+        stage_home_position={},
+    )
+    controller.local_config_controller.get_stage_position_limits.side_effect = [
+        {"f": -100000},
+        {"f": 100000},
+    ]
+    try:
+        view.microscope.set("scope")
+        controller.update_microscope(in_initialization=True)
+        entry = view.spinboxes["f_min"]
+        assert entry.cget("from") == -450000
+        assert entry.cget("to") == 550000
+        assert stage == {"f_min": -100000, "f_max": 100000}
+        entry.delete(0, "end")
+        entry.insert(0, "-250000.5")
+        controller.update_spinboxes("f_min")
+        assert stage["f_min"] == -250000.5
+        parent.execute.side_effect = lambda *args: setattr(
+            controller, "positions", {"f_pos": -320000.25}
+        )
+        view.buttons["f_min"].invoke()
+        assert float(entry.get()) == -320000.25
+        view.save_button.invoke()
+        saved = yaml.safe_load(path.read_text())["microscopes"]["scope"]["stage"]
+        assert saved == {"f_min": -320000.25, "f_max": 100000}
+        parent.execute.side_effect = lambda *args: setattr(
+            controller, "positions", {"f_pos": -500000}
+        )
+        with patch("tkinter.messagebox.showwarning") as warning:
+            view.buttons["f_min"].invoke()
+            warning.assert_called_once()
+        assert float(entry.get()) == stage["f_min"] == -320000.25
+    finally:
+        view.popup.destroy()
 
 
 @pytest.mark.parametrize("qualification", ["nominal", "measured"])
@@ -116,8 +179,8 @@ def test_limit_edit_immediately_refreshes_open_autofocus_popup(
 
     controller.update_spinboxes("f_max")
 
-    assert controller.stage_dict["f_max"] == 1234
-    assert stage_configuration["f_max"] == 1234
+    assert controller.stage_dict["f_max"] == 1234.5
+    assert stage_configuration["f_max"] == 1234.5
     refresh_bounds.assert_called_once_with()
 
 

@@ -491,14 +491,19 @@ class ASIStage(
             controller._scan_ack(message)
 
         with controller.scan_transaction():
-            minimum, maximum, note = controller.velocity_limits(motor)
+            step, maximum, note = controller.velocity_limits(motor)
+
+            def normalize_speed(value: float) -> float:
+                """Snap to a whole encoder increment before checking user limits."""
+                return round(round(value / step) * step, 6)
+
             yield {
                 "velocity": MotionSetting(
                     motion_units(axis)[0],
                     lambda: read("SPEED"),
                     lambda v: write("SPEED", f"{v:.6f}"),
-                    normalize=lambda v: round(v, 6),
-                    minimum=minimum,
+                    normalize=normalize_speed,
+                    minimum=max(0.000001, round(step, 6)),
                     maximum=maximum,
                     note=note,
                 ),

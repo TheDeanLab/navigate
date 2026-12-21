@@ -761,7 +761,7 @@ class TigerController(ASIScanMixin):
         The ASI maximum-speed probe changes settings. Only use results already
         obtained at startup. MFC's legacy cache uses a different scale.
         """
-        minimum, maximum, note = 0.000001, None, ""
+        step, maximum, note = 0.000001, None, ""
         if self._max_speeds and self.scan_family != "mfc":
             axes = [a for a in self.default_axes_sequence if a != "P"]
             if len(axes) == len(self._max_speeds) and motor in axes:
@@ -771,18 +771,28 @@ class TigerController(ASIScanMixin):
         except ScanError as error:
             if not str(error).startswith(":N"):
                 raise
-            return minimum, maximum, note
-        # INFO shows the same run speed in display units and native counts.
+            return step, maximum, note
+        # Keep the full increment until the final SPEED command. Rounding each
+        # step to six places accumulates error over thousands of encoder counts.
         speed = re.search(r"Run Speed\s*:\s*(\d+(?:\.\d+)?)\s*\[S\]", info)
-        counts = re.search(r"vmax_enc\*\d+\s*:\s*(\d+)", info)
-        if speed and counts and int(counts[1]):
-            step = float(speed[1]) / int(counts[1])
-            minimum = max(minimum, round(step, 6))
+        counts = re.search(r"vmax_enc\*(\d+)\s*:\s*(\d+)", info)
+        if speed and counts and int(counts[2]) and float(speed[1]) > 0:
+            run_speed, ticks = float(speed[1]), int(counts[2])
+            step = run_speed / ticks
+            # INFO often prints fewer digits than SPEED?. Prefer the servo
+            # timing and encoder scale when they agree with that display.
+            loop = re.search(r"Servo Lp Time\s*:\s*(\d+(?:\.\d+)?)\s*ms", info)
+            encoder = re.search(r"Enc Cnts/mm\s*:\s*(\d+(?:\.\d+)?)", info)
+            if loop and encoder:
+                scale = float(loop[1]) * float(encoder[1]) * int(counts[1])
+                decimals = len(speed[1].partition(".")[2])
+                if scale > 0 and round(1000 * ticks / scale, decimals) == run_speed:
+                    step = 1000 / scale
         limit = re.search(r"Limits Status:\s*([UL])\b", info)
         if limit:
             side = "upper" if limit[1] == "U" else "lower"
             note = f"{motor} {side} limit active."
-        return minimum, maximum, note
+        return step, maximum, note
 
     def set_speed(self, speed_dict: dict) -> None:
         """Set speed

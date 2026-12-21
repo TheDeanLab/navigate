@@ -135,8 +135,49 @@ def test_asi_alternate_encoder_scale_and_no_cached_maximum(tiger):
     tiger.serial.overrides["INFO Z"] = (
         b"Run Speed : 1.28638 [S]mm/s vmax_enc*64 : 7475\r\n"
     )
-    assert tiger.velocity_limits("Z") == (0.000172, None, "")
+    assert tiger.velocity_limits("Z") == (1.28638 / 7475, None, "")
     assert tiger.serial.commands == ["INFO Z"]
+
+
+def emulate_asi_speed(tiger, step: float) -> None:
+    """Emulate the encoder grid and six-place SPEED response."""
+
+    def quantize(command: str) -> None:
+        if command.startswith("SPEED Z="):
+            ticks = round(float(command.split("=")[1]) / step)
+            tiger.serial.overrides["SPEED Z?"] = f":A Z={ticks * step:.6f}\r\n".encode()
+
+    tiger.serial.on_write = quantize
+
+
+def test_asi_snaps_velocity_before_writing_and_verifying(tiger) -> None:
+    tiger.serial.overrides["INFO Z"] = (
+        b"Run Speed : 1.28625 [S]mm/s vmax_enc*16 : 1029\r\n"
+    )
+    emulate_asi_speed(tiger, 0.00125)
+    model = model_for(ASIStage("scope", tiger, configuration()))
+    changed = apply(model, read(model), velocity=0.7213)
+    assert changed["error"] is None
+    assert changed["axes"]["x"]["velocity"]["value"] == 0.72125
+    assert tiger.serial.mutations == ["SPEED Z=0.721250"]
+
+
+def test_asi_uses_encoder_scale_for_rounded_info_and_rechecks_bounds(tiger) -> None:
+    tiger.serial.overrides["INFO Z"] = (
+        b"Run Speed : 1.28638 [S]mm/s vmax_enc*64 : 7475\r"
+        b"Servo Lp Time: 0.50 ms\rEnc Cnts/mm : 181590.40 [C]\r\n"
+    )
+    emulate_asi_speed(tiger, 0.0001720905950975382)
+    device = ASIStage("scope", tiger, configuration())
+    model = model_for(device)
+    device.stage_configuration["x_velocity_max"] = 1.28636
+    before = read(model)
+    assert before["axes"]["x"]["velocity"]["minimum"] == 0.000172
+    assert apply(model, before, velocity=1.28635, acceleration=20)["error"]
+    assert not tiger.serial.mutations
+    device.stage_configuration["x_velocity_max"] = 1.5
+    assert apply(model, read(model), velocity=1.28635)["error"] is None
+    assert tiger.serial.mutations == ["SPEED Z=1.286377"]
 
 
 def test_installation_bounds_are_checked_before_any_write_and_after_rounding(tiger):

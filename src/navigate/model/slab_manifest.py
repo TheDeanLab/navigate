@@ -32,6 +32,7 @@ from navigate.model.sweep_contract import (
 )
 from navigate.tools.slab_calibration import SlabCalibration
 from navigate.tools.slab_geometry import Bounds3D, SlabPlan, SlabRequest, plan_slab
+from navigate.tools.slab_reconstruction import SweepTiming
 
 _SCHEMA = "navigate.slab_acquisition"
 _MAX_JSON_BYTES = 128 * 1024 * 1024
@@ -131,6 +132,13 @@ def plan_to_dict(plan: SlabPlan) -> dict[str, Any]:
     geometry = asdict(plan)
     del geometry["calibration"]
     del geometry["request"]
+    # Keep pre-interleaving plan hashes stable, including cancelled runs.
+    if plan.view_timings:
+        geometry["view_timings"] = {
+            name: timing.to_dict() for name, timing in plan.view_timings
+        }
+    else:
+        del geometry["view_timings"]
     request = asdict(plan.request)
     # Preserve phase-7/8 manifest identities for the original default schedule.
     # Optional phase-9 fields have exactly one canonical representation.
@@ -158,7 +166,18 @@ def plan_from_dict(value: Mapping[str, Any]) -> SlabPlan:
     calibration = SlabCalibration.from_dict(fields["calibration"])
     request_fields = dict(fields["request"])
     request_fields["bounds"] = Bounds3D(**request_fields["bounds"])
-    plan = plan_slab(calibration, SlabRequest(**request_fields))
+    geometry = fields["geometry"]
+    if not isinstance(geometry, Mapping) or not isinstance(
+        geometry.get("view_timings", {}), Mapping
+    ):
+        raise ValueError("Invalid slab geometry or camera timings")
+    timings = {
+        view: SweepTiming.from_dict(raw)
+        for view, raw in geometry.get("view_timings", {}).items()
+    }
+    plan = plan_slab(
+        calibration, SlabRequest(**request_fields), view_timings=timings or None
+    )
     if _canonical(plan_to_dict(plan)) != _canonical(fields):
         raise ValueError("Stored slab geometry differs from its calibration/request")
     return plan

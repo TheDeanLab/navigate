@@ -33,7 +33,11 @@ import numpy as np
 from navigate.model.data_sources.slab_bdv_export import _atomic_bytes
 from navigate.model.metadata_sources.slab_bdv_metadata import BdvSetup, slab_bdv_xml
 from navigate.model.slab_neuroglancer import _optical_snapshot
-from navigate.model.slab_profiles import default_reconstruction_profile
+from navigate.model.slab_profiles import (
+    check_derived_cameras,
+    default_reconstruction_profile,
+    viewer_timing_warnings,
+)
 from navigate.model.slab_reader import open_saved_slab
 from navigate.model.slab_export import ReconstructionProfile
 from navigate.tools.slab_reconstruction import SweepTransform
@@ -193,6 +197,8 @@ def export_bigstitcher_project(
         warnings: list[str] = []
         if profile is None:
             profile, warnings = default_reconstruction_profile(source)
+        elif isinstance(profile, ReconstructionProfile):
+            warnings = viewer_timing_warnings(source, profile)
         if not isinstance(profile, ReconstructionProfile):
             raise TypeError("BigStitcher requires a ReconstructionProfile")
         if profile.source_manifest_identity != source.manifest.identity_hash:
@@ -221,16 +227,7 @@ def export_bigstitcher_project(
             ):
                 raise ValueError("Derived optics require identity profile registration")
             optics = derived_optics.geometry.to_dict()
-            serial = source.manifest.confirmed_context.get("camera_serial")
-            if (
-                len(optics["views"]) == 1
-                and serial is not None
-                and optics["views"][0]["camera_identity"]
-                and optics["views"][0]["camera_identity"] != str(serial)
-            ):
-                raise ValueError(
-                    "Derived optical camera identity differs from acquired camera"
-                )
+            check_derived_cameras(source, optics)
             warnings.append(
                 "Derived optical geometry changes camera vectors only; acquired stage positions and raw pixels are preserved. Re-evaluate overlap under this geometry."
             )

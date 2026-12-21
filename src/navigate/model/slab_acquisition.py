@@ -46,6 +46,18 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _simulated_settings(config: SyntheticSweepConfig) -> dict[str, Any]:
+    """Preserve the exact legacy context when optional path bindings are absent."""
+    fields = asdict(config)
+    if config.timing is None:
+        fields.pop("timing")
+    else:
+        fields["timing"] = config.timing.to_dict()
+    if config.camera_id is None:
+        fields.pop("camera_id")
+    return fields
+
+
 def _bind_stage_limits(value: dict[str, Any], current: dict[str, Any]) -> None:
     """Snapshot current instrument bounds into a physical planning calibration.
 
@@ -170,9 +182,34 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         raise ValueError("Explicit height list must not be empty")
     request_data["bounds"] = Bounds3D(**request_data["bounds"])
     request = SlabRequest(**request_data)
-    plan = plan_slab(calibration, request)
+    path_settings = {}
+    if "path_mode" in value:
+        from navigate.config.slab_instrument import SlabInstrument
+        from navigate.model.slab_interleaving import compile_path_plan
+
+        if value["backend"] != "synthetic":
+            raise ValueError("Named camera paths are synthetic only")
+        instrument = SlabInstrument.from_dict(value.get("instrument", {}))
+        plan, point = compile_path_plan(
+            calibration,
+            request,
+            instrument,
+            value["path_mode"],
+            exposure,
+            optical_geometry,
+        )
+        request = plan.request
+        path_settings = {
+            "path_mode": value["path_mode"],
+            "instrument": instrument.to_dict(),
+            "instrument_fingerprint": instrument.fingerprint,
+            "operating_point": point,
+        }
+    else:
+        plan = plan_slab(calibration, request)
     output = value.get("output_directory", "").strip()
     normalized: dict[str, Any] = {
+        **path_settings,
         "schema_version": 1,
         "calibration_path": path,
         "calibration": calibration.to_dict(),
@@ -221,13 +258,18 @@ def _summary(plan: SlabPlan) -> dict[str, Any]:
     from navigate.model.devices.APIs.asi.native_raster import native_raster_candidates
 
     groups = plan_sweep_groups(plan)
-    native = native_raster_candidates(plan)
+    # The installed native raster executor has only one physical camera clock.
+    native = () if plan.view_timings else native_raster_candidates(plan)
     return _snapshot(
         {
             "sweep_count": len(plan.sweeps),
             "pass_count": len(groups),
-            "simultaneous_group_count": sum(len(group) > 1 for group in groups),
-            "max_simultaneous_cameras": max(map(len, groups)),
+            "simultaneous_group_count": (
+                0 if plan.view_timings else sum(len(group) > 1 for group in groups)
+            ),
+            "max_simultaneous_cameras": (
+                1 if plan.view_timings else max(map(len, groups))
+            ),
             "traversal": plan.request.traversal,
             "sweep_order": plan.request.sweep_order,
             "view_groups": plan.request.view_groups,
@@ -517,6 +559,20 @@ class SlabAcquisitionService:
             self._plan = None
             self._execution_allowed = False
             requested = _snapshot(dict(settings))
+            if "path_mode" in requested:
+                if requested.get("backend") != "synthetic":
+                    raise ValueError("Named camera paths are synthetic only")
+                if "instrument" not in requested:
+                    if self._instrument_configuration is None:
+                        raise ValueError("Select a version-2 camera path profile")
+                    requested["instrument"] = self._instrument_configuration()[
+                        "profile"
+                    ]
+            elif (
+                isinstance(requested.get("instrument"), dict)
+                and requested["instrument"].get("schema_version") == 2
+            ):
+                raise ValueError("A dual-path profile requires an explicit path_mode")
             configured_profile = (
                 requested.get("backend") == "physical"
                 and self._physical_backend_factory is not None
@@ -533,6 +589,7 @@ class SlabAcquisitionService:
                 current = self._instrument_configuration()
                 owner = current["microscope"]
                 instrument = SlabInstrument.from_dict(current["profile"])
+                instrument.require_physical()
                 _bind_stage_limits(requested, current)
                 # Resolve normal-distance requests and encoder-grid rounding
                 # before selecting a qualified mechanical operating point.
@@ -615,6 +672,20 @@ class SlabAcquisitionService:
             self._settings = normalized
             self._plan = plan
             preview = _summary(plan)
+            if plan.view_timings:
+                from navigate.config.slab_instrument import SlabInstrument
+                from navigate.model.slab_interleaving import timing_report
+
+                preview["camera_schedule"] = timing_report(
+                    plan,
+                    normalized["path_mode"],
+                    SlabInstrument.from_dict(normalized["instrument"]),
+                )
+                preview["interleaved_pass_count"] = (
+                    preview["pass_count"]
+                    if normalized["path_mode"] == "interleaved"
+                    else 0
+                )
             if normalized.get("scan_execution") == "native":
                 preview["native_raster_execution_enabled"] = not blockers
                 if not blockers:
@@ -704,7 +775,30 @@ class SlabAcquisitionService:
         config = SyntheticSweepConfig(
             exposure_ns=round(settings["exposure_time_ms"] * 1e6)
         )
-        if plan.request.view_groups and self._backend_factory is SyntheticSweepBackend:
+        if plan.view_timings:
+            from navigate.config.slab_instrument import SlabInstrument
+            from navigate.model.synthetic_multiview import SyntheticMultiViewBackend
+
+            if self._backend_factory is not SyntheticSweepBackend:
+                raise ValueError("Timed camera paths require the multiview simulator")
+            instrument = SlabInstrument.from_dict(settings["instrument"])
+            timings = dict(plan.view_timings)
+            backend = SyntheticMultiViewBackend(
+                config,
+                view_configs={
+                    path["view_id"]: replace(
+                        config,
+                        timing=timings[path["view_id"]],
+                        camera_id=path["camera"]["serial_number"],
+                    )
+                    for path in instrument.paths_for(settings["path_mode"])
+                },
+                retain_stage_position=True,
+                retain_diagnostics=False,
+            )
+        elif (
+            plan.request.view_groups and self._backend_factory is SyntheticSweepBackend
+        ):
             from navigate.model.synthetic_multiview import SyntheticMultiViewBackend
 
             backend = SyntheticMultiViewBackend(config, retain_stage_position=True)
@@ -723,6 +817,12 @@ class SlabAcquisitionService:
         options = CoordinatorOptions(
             sweep_timeout_ns=max(60_000_000_000, ceil((duration + 10) * 1e9))
         )
+        if plan.view_timings:
+            # Two 4096 x 2304 uint16 cameras fit the shared budget with
+            # four ring and four staging slots each. Virtual writes are synchronous.
+            options = replace(
+                options, ring_capacity=4, pool_capacity=4, writer_capacity=4
+            )
         return backend, SweepCoordinator(backend, options)
 
     def start(self, settings: Mapping[str, Any]) -> dict[str, Any]:
@@ -845,6 +945,14 @@ class SlabAcquisitionService:
             requested["optical_geometry"] = _snapshot(settings["optical_geometry"])
         if settings.get("scan_execution") == "native":
             requested["scan_execution"] = "native"
+        if plan.view_timings:
+            for key in (
+                "path_mode",
+                "instrument",
+                "instrument_fingerprint",
+                "operating_point",
+            ):
+                requested[key] = settings[key]
         if settings["backend"] == "physical":
             # Absent/zero retains the identity of earlier zero-settling runs.
             if settings.get("settling_time_ms", 0):
@@ -866,7 +974,7 @@ class SlabAcquisitionService:
         try:
             confirmed.update(
                 {
-                    "synthetic_config": asdict(backend.config),
+                    "synthetic_config": _simulated_settings(backend.config),
                     "physical_camera_settings_confirmed": False,
                 }
                 if simulation
@@ -882,7 +990,9 @@ class SlabAcquisitionService:
                     backend, "configuration_for", lambda _view: backend.config
                 )
                 confirmed["synthetic_view_configs"] = {
-                    sweep.view.view_id: asdict(configuration_for(sweep.view.view_id))
+                    sweep.view.view_id: _simulated_settings(
+                        configuration_for(sweep.view.view_id)
+                    )
                     for sweep in plan.sweeps
                 }
             result = coordinator.run_slab(

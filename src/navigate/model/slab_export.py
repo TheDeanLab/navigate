@@ -181,12 +181,25 @@ def synthetic_reconstruction_profile(source: SavedSlab) -> ReconstructionProfile
             raise ValueError(
                 "Confirmed synthetic timing must cover every selected view"
             )
-    elif source.manifest.plan.request.view_groups:
+    elif source.manifest.plan.request.view_groups or source.manifest.plan.view_timings:
         raise ValueError(
             "Grouped acquisition requires confirmed per-view timing "
             "or an explicit profile"
         )
     timings = {}
+    planned = dict(source.manifest.plan.view_timings)
+    if planned:
+        for sweep, capability in zip(
+            source.manifest.plan.sweeps, source.manifest.capabilities
+        ):
+            settings = view_configs[sweep.view.view_id]
+            if (
+                not isinstance(settings, dict)
+                or settings.get("camera_id") != capability.camera_id
+            ):
+                raise ValueError(
+                    "Confirmed camera identity differs from the saved stream"
+                )
     for view, _ in keys:
         settings = config if view_configs is None else view_configs[view]
         if not isinstance(settings, dict) or not {
@@ -196,6 +209,17 @@ def synthetic_reconstruction_profile(source: SavedSlab) -> ReconstructionProfile
             raise ValueError(
                 "An explicit reconstruction profile is required for this source"
             )
+        if planned:
+            timing = SweepTiming.from_dict(settings.get("timing"))
+            if (
+                timing != planned[view]
+                or timing.provenance != "synthetic"
+                or timing.exposure_ns != settings["exposure_ns"]
+                or timing.row_interval_ns != settings["row_interval_ns"]
+            ):
+                raise ValueError("Confirmed camera timing differs from the saved plan")
+            timings[view] = timing
+            continue
         timings[view] = SweepTiming(
             exposure_ns=settings["exposure_ns"],
             row_interval_ns=settings["row_interval_ns"],

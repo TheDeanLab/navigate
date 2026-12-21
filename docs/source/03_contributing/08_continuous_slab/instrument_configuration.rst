@@ -59,6 +59,71 @@ or import it through the configuration assistant. Back up an existing
 configuration before a manual edit. Do not replace the entire microscope
 configuration with this profile.
 
+Simulate two interleaved cameras
+--------------------------------
+
+Use this example to test the two optical paths, saved pixels and tile positions
+without connecting devices. It runs the **navigate** acquisition service from
+the command line. The desktop controls and physical camera driver still use
+the single-camera workflow.
+
+1. Activate the development environment. From a writable folder, run one or
+   more of these commands. Each run needs a new output directory.
+
+   .. code-block:: console
+
+      python -m navigate.tools.simulate_dual_slab pair
+      python -m navigate.tools.simulate_dual_slab reverse --reverse
+      python -m navigate.tools.simulate_dual_slab left-illumination --mode path_a
+      python -m navigate.tools.simulate_dual_slab right-illumination --mode path_b
+
+2. Check the printed camera schedule. The example uses 1 ms exposure,
+   1.4 µm per encoder pulse and 37.5 frames per second per camera.
+   Use :code:`--rate 10` or :code:`--rate 25` for slower virtual motion.
+   These are simulated operating points. They do not establish camera or
+   disk throughput.
+3. Check the final status and :file:`slab_manifest.json`. Two rows at two
+   heights give four stage passes. Interleaving saves eight camera sweeps,
+   with one indexed Zarr image stream per camera per pass. Each camera has
+   its own trigger, exposure, transfer and saved-frame counts. A failed member
+   invalidates the pair for that pass. A resume retries both together.
+4. Inspect :file:`visualization/neuroglancer` or open
+   :file:`visualization/bigstitcher/dataset.xml` in BigStitcher. Both projects
+   read the same saved pixels. Each records the error bound from approximating
+   grouped sensor rows with a straight line. Exact row-group timing remains in
+   the source for reconstruction.
+
+The example reads :file:`src/navigate/config/slab_instrument_dual_example.yml`.
+Keep this version-2 example separate from the installed microscope profile.
+Its camera identifiers, timing, signal routes and reduced image dimensions
+are for simulation. No NI tasks, laser commands or stage motion are issued.
+Path A illuminates from the left and detects from the right. Path B uses the
+opposite arms. Their nominal row angles are +135° and +45° respectively.
+Measure each arm's pixel vectors, center, orientation and sensor timing before
+using these assumptions for physical reconstruction.
+
+For a custom simulation, start with :func:`navigate.tools.simulate_dual_slab.example_settings`.
+Set :code:`path_mode` to :code:`path_a`, :code:`path_b` or :code:`interleaved`,
+then pass the settings to :code:`SlabAcquisitionService.preview`. Start the
+service with the returned :code:`preview["normalized_settings"]`. The mode
+selects the views and shared motion automatically. For normal pitch, specify
+the reference view in :code:`request.spacing_view`. If the arms have different
+inclinations, the same mechanical step can give different plane spacings.
+
+One encoder event starts a pair. The second trigger follows by the configured
+fraction of the realized encoder period. Each camera also has its own trigger
+delay and latency. A single active camera retains its intrinsic delay and
+receives no second-camera phase. The planner checks the last rolling row of
+each exposure against the next window, including the next encoder period,
+and reserves travel until the final integration ends.
+
+Each sensor row's position uses the signed scan velocity multiplied by the
+time from the encoder edge to the row exposure midpoint. With equal camera
+timings and half-period separation, the second path moves +0.7 µm along X
+in a forward pass and −0.7 µm in reverse. The original encoder positions
+remain unchanged. Each optical transform uses its own calibrated row and
+column vectors, independent of the scan direction.
+
 Configuration ownership
 -----------------------
 

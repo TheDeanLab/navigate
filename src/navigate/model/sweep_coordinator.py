@@ -148,7 +148,16 @@ class SweepCoordinator:
         """Validate the entire immutable plan and all views before moving anything."""
         if not isinstance(plan, SlabPlan) or not plan.sweeps:
             raise ValueError("A nonempty immutable slab plan is required")
-        if plan_slab(plan.calibration, plan.request) != plan:
+        if plan.view_timings and self.allow_physical:
+            raise ValueError("Per-view encoder timing is qualified for simulation only")
+        if (
+            plan_slab(
+                plan.calibration,
+                plan.request,
+                view_timings=dict(plan.view_timings) or None,
+            )
+            != plan
+        ):
             raise ValueError("Slab plan differs from its validated calibration/request")
         period_ns = round(1_000_000_000 / plan.sampling.frame_rate_hz)
         if period_ns < 1:

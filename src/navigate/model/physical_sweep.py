@@ -102,6 +102,7 @@ class PhysicalEncoderBackend:
 
         self.camera, self.stage, self.daq = camera, stage, daq
         self.requested_instrument = SlabInstrument.from_dict(instrument)
+        self.requested_instrument.require_physical()
         capture_method = (
             "create_native_encoder_sweep"
             if self.native_raster
@@ -160,6 +161,8 @@ class PhysicalEncoderBackend:
 
     def preflight(self, plan: SlabPlan) -> None:
         """Read connected identities and capabilities without arming or motion."""
+        if plan.view_timings:
+            raise ValueError("Per-view encoder timing is qualified for simulation only")
         if self.scope_only is not True or self.controller_exclusive is not True:
             raise ValueError(
                 "Scope-only wiring and exclusive device ownership required"

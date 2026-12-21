@@ -249,7 +249,7 @@ def run_group_attempt(
     native_raster: bool = False,
     preview_publisher: SlabPreviewPublisher | None = None,
 ) -> tuple[SweepAttemptResult, ...]:
-    """Run one simultaneous group; return separate, jointly valid attempt results.
+    """Run one shared trajectory; return separate, jointly valid attempt results.
 
     Writers and receipt ledgers are independent. Every camera is armed before
     the shared start, and every camera drains before shared restoration. A fault
@@ -464,6 +464,31 @@ def run_group_attempt(
         if callable(bind_cancel):
             bind_cancel(check_cancel)
         started = now()
+        group = {
+            "schema_version": 1,
+            "group_token": token,
+            "members": streams,
+            "mode": "native_raster" if native_raster else "simultaneous",
+            "shared_start_ns": None,
+            "trigger_offsets_ns": None,
+            "native_global_sequence_offsets": (
+                [i * s.sweep.frame_count for i, s in enumerate(specs)]
+                if native_raster
+                else None
+            ),
+        }
+        if not native_raster:
+            offsets = list(getattr(session, "trigger_offsets_ns", (0,) * len(specs)))
+            if len(offsets) != len(specs) or any(
+                type(offset) is not int or not 0 <= offset < specs[0].period_ns
+                for offset in offsets
+            ):
+                raise ValueError(
+                    "Each camera trigger offset must be within the encoder period"
+                )
+            group["trigger_offsets_ns"] = offsets
+            if len(set(offsets)) > 1:
+                group["mode"] = "interleaved"
         for capture in captures:
             report(capture, "preparing")
             capture.writer = writer_factory(
@@ -478,22 +503,7 @@ def run_group_attempt(
                     "options": asdict(options),
                 },
             )
-            _atomic_json(
-                capture.path / "group.json",
-                {
-                    "schema_version": 1,
-                    "group_token": token,
-                    "members": streams,
-                    "mode": "native_raster" if native_raster else "simultaneous",
-                    "shared_start_ns": None,
-                    "trigger_offsets_ns": None if native_raster else [0] * len(specs),
-                    "native_global_sequence_offsets": (
-                        [i * s.sweep.frame_count for i, s in enumerate(specs)]
-                        if native_raster
-                        else None
-                    ),
-                },
-            )
+            _atomic_json(capture.path / "group.json", group)
         check_cancel()
         session.prepare()
         for capture in captures:
@@ -508,24 +518,9 @@ def run_group_attempt(
         if session.is_ready() is not True:
             raise RuntimeError("Not every grouped camera or shared resource is ready")
         check_cancel()
-        shared_start = now()
+        group["shared_start_ns"] = now()
         for capture in captures:
-            _atomic_json(
-                capture.path / "group.json",
-                {
-                    "schema_version": 1,
-                    "group_token": token,
-                    "members": streams,
-                    "mode": "native_raster" if native_raster else "simultaneous",
-                    "shared_start_ns": shared_start,
-                    "trigger_offsets_ns": None if native_raster else [0] * len(specs),
-                    "native_global_sequence_offsets": (
-                        [i * s.sweep.frame_count for i, s in enumerate(specs)]
-                        if native_raster
-                        else None
-                    ),
-                },
-            )
+            _atomic_json(capture.path / "group.json", group)
         check_cancel()
         session.start_scan()
         deadline = now() + options.sweep_timeout_ns

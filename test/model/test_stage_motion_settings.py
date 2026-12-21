@@ -1,5 +1,7 @@
 """Axis capabilities, readback checks and device transaction tests."""
 
+from __future__ import annotations
+
 from threading import RLock
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock
@@ -178,6 +180,52 @@ def test_asi_uses_encoder_scale_for_rounded_info_and_rechecks_bounds(tiger) -> N
     device.stage_configuration["x_velocity_max"] = 1.5
     assert apply(model, read(model), velocity=1.28635)["error"] is None
     assert tiger.serial.mutations == ["SPEED Z=1.286377"]
+
+
+@pytest.mark.parametrize(
+    "reported,minimum,error",
+    [
+        (1.285172, 1, None),
+        (1.285172, 1.285173, "Minimum"),
+        (1.285171, 1, "Controller reported"),
+        (1.285861, 1, "Controller reported"),
+    ],
+)
+def test_asi_speed_readback_precision(
+    tiger, reported: float, minimum: float, error: str | None
+) -> None:
+    """The physical Y motor reports 1.285172 at tick 1867 of this scale."""
+    tiger.serial.overrides["INFO Z"] = (
+        b"Run Speed : 1.28655 [S]mm/s vmax_enc*16 : 1869\r"
+        b"Servo Lp Time: 0.50 ms\rEnc Cnts/mm : 181590.40 [C]\r\n"
+    )
+    device = ASIStage("scope", tiger, configuration())
+    device.stage_configuration["x_velocity_min"] = minimum
+    model = model_for(device)
+    before = read(model)
+
+    def report_speed(command: str) -> None:
+        if command.startswith("SPEED Z="):
+            tiger.serial.overrides["SPEED Z?"] = f":A Z={reported:.6f}\r\n".encode()
+
+    tiger.serial.on_write = report_speed
+    result = apply(model, before, velocity=1.2855)
+    assert tiger.serial.mutations == ["SPEED Z=1.285173"]
+    assert result["axes"]["x"]["velocity"]["value"] == reported
+    if error:
+        assert error in result["error"]
+    else:
+        assert result["error"] is None
+
+
+def test_asi_speed_readback_must_match_the_encoder_tick(tiger) -> None:
+    """Without encoder information, each six-place increment is distinct."""
+    tiger.serial.overrides["INFO Z"] = b":N-1\r\n"
+    model = model_for(ASIStage("scope", tiger, configuration()))
+    before = read(model)
+    tiger.serial.overrides["SPEED Z?"] = b":A Z=0.500000\r\n"
+    result = apply(model, before, velocity=0.500001)
+    assert "Controller reported" in result["error"]
 
 
 def test_installation_bounds_are_checked_before_any_write_and_after_rounding(tiger):

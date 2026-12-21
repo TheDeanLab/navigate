@@ -497,12 +497,20 @@ class ASIStage(
                 """Snap to a whole encoder increment before checking user limits."""
                 return round(round(value / step) * step, 6)
 
+            def speed_matches(target: float, actual: float) -> bool:
+                """Allow one last-place difference in SPEED? for the same tick."""
+                return (
+                    abs(round(target * 1e6) - round(actual * 1e6)) <= 1
+                    and normalize_speed(actual) == target
+                )
+
             yield {
                 "velocity": MotionSetting(
                     motion_units(axis)[0],
                     lambda: read("SPEED"),
                     lambda v: write("SPEED", f"{v:.6f}"),
                     normalize=normalize_speed,
+                    readback_matches=speed_matches,
                     minimum=max(0.000001, round(step, 6)),
                     maximum=maximum,
                     note=note,

@@ -29,6 +29,7 @@ class MotionSetting:
     minimum: float | None = None
     maximum: float | None = None
     normalize: Callable[[float], float] = float
+    readback_matches: Callable[[float, float], bool] | None = None
 
     def validate(self, value: float) -> None:
         """Reject invalid input before any field in the row is written."""

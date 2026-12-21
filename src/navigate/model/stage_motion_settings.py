@@ -73,7 +73,10 @@ def _validate_changes(
 
 
 def _verify(
-    changes: dict[str, float], before: dict[str, Any], after: dict[str, Any]
+    fields: dict[str, MotionSetting],
+    changes: dict[str, float],
+    before: dict[str, Any],
+    after: dict[str, Any],
 ) -> None:
     """Check edited values and detect unexpected changes to other settings."""
     for name, prior in before.items():
@@ -83,6 +86,14 @@ def _verify(
         actual = after[name].get("value")
         if actual is None:
             raise RuntimeError(f"Could not verify {name}.")
+        if name in changes:
+            field = fields[name]
+            if field.readback_matches and field.readback_matches(value, actual):
+                # Device display precision must never relax configured bounds.
+                replace(
+                    field, minimum=prior["minimum"], maximum=prior["maximum"]
+                ).validate(actual)
+                continue
         if not math.isclose(value, actual, rel_tol=1e-12):
             if name not in changes:
                 raise RuntimeError(
@@ -145,7 +156,7 @@ def stage_motion_settings(model: Any, request: dict[str, Any]) -> dict[str, Any]
                     finally:
                         # Even a failed second write can leave the first one applied.
                         result["axes"][axis] = _read_fields(fields, axis, config)
-                    _verify(changes, before, result["axes"][axis])
+                    _verify(fields, changes, before, result["axes"][axis])
             except Exception as error:
                 if applying:
                     raise

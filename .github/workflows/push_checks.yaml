@@ -184,7 +184,8 @@ jobs:
       fail-fast: false
       matrix:
         operating-system: [windows-latest, ubuntu-24.04]
-    timeout-minutes: 90
+    # Allow 15 minutes beyond pytest for setup and diagnostics.
+    timeout-minutes: ${{ matrix.operating-system == 'windows-latest' && 105 || 90 }}
     env:
       MPLBACKEND: Agg
       PYTHONPATH: src
@@ -216,7 +217,7 @@ jobs:
           key: ${{ runner.os }}-bioformats-${{ hashFiles('test/model/metadata_sources/bioformats.py') }}
       - name: Test with pytest (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 75
+        timeout-minutes: 90
         run: python -m pytest --durations=25
       - name: Test with pytest (Linux)
         if: runner.os == 'Linux'

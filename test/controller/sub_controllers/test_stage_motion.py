@@ -1,6 +1,9 @@
 """Real Tk controls with detached, asynchronous model replies."""
 
 from multiprocessing import Manager
+import os
+from pathlib import Path
+from stat import S_IMODE
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -195,6 +198,76 @@ def test_invalid_range_blocks_entire_save(popup, low, high):
     view.save_velocity_limits.invoke()
     popup.save_velocity_limits.assert_not_called()
     assert popup.stage_dict == {}
+
+
+def test_save_velocity_limits_preserves_shared_file_access(popup, tmp_path) -> None:
+    path = tmp_path / "scope.yaml"
+    path.write_text("previous: true\n")
+    path.chmod(0o664)
+    original = path.stat()
+    popup.parent_controller.configuration_path = path
+    popup.parent_controller.configuration = {
+        "configuration": {"microscopes": {"other": {"stage": popup.stage_dict}}}
+    }
+    popup.save_velocity_limits({"x_velocity_max": 1.5})
+    saved = path.stat()
+    assert S_IMODE(saved.st_mode) == S_IMODE(original.st_mode)
+    assert (saved.st_uid, saved.st_gid) == (original.st_uid, original.st_gid)
+
+
+def test_save_velocity_limits_follows_relative_symlink(popup, tmp_path) -> None:
+    folder = tmp_path / "shared"
+    folder.mkdir()
+    target = folder / "scope.yaml"
+    target.write_text("previous: true\n")
+    link = tmp_path / "config.yaml"
+    try:
+        link.symlink_to(target.relative_to(tmp_path))
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("This Windows account cannot create symbolic links")
+        raise
+    popup.parent_controller.configuration_path = link
+    popup.parent_controller.configuration = {
+        "configuration": {"microscopes": {"other": {"stage": popup.stage_dict}}}
+    }
+    popup.save_velocity_limits({"x_velocity_max": 1.5})
+    assert link.is_symlink()
+    assert yaml.safe_load(target.read_text())["microscopes"]["other"]["stage"] == {
+        "x_velocity_max": 1.5
+    }
+
+
+def test_group_member_save_keeps_resolved_target_and_group(
+    popup, tmp_path, monkeypatch
+) -> None:
+    """Exercise the unprivileged POSIX save path even on Windows."""
+    target = tmp_path / "shared.yaml"
+    target.write_text("previous: true\n")
+    original = target.stat()
+    alias = tmp_path / "linked.yaml"
+    resolve = Path.resolve
+    monkeypatch.setattr(
+        Path,
+        "resolve",
+        lambda path, *a, **kw: target if path == alias else resolve(path, *a, **kw),
+    )
+    chown = Mock(side_effect=[PermissionError(), None])
+    monkeypatch.setattr(os, "chown", chown, raising=False)
+    popup.parent_controller.configuration_path = alias
+    popup.parent_controller.configuration = {
+        "configuration": {"microscopes": {"other": {"stage": popup.stage_dict}}}
+    }
+    popup.save_velocity_limits({"x_velocity_max": 1.5})
+    assert not alias.exists()
+    assert (
+        yaml.safe_load(target.read_text())["microscopes"]["other"]["stage"]
+        == popup.stage_dict
+    )
+    assert [call.args[1:] for call in chown.call_args_list] == [
+        (original.st_uid, original.st_gid),
+        (-1, original.st_gid),
+    ]
 
 
 def test_failed_save_keeps_previous_limits_and_pending_edits(

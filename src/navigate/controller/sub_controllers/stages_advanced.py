@@ -30,7 +30,9 @@
 
 # Standard Library Imports
 import logging
+import os
 from pathlib import Path
+from stat import S_IMODE
 from tempfile import NamedTemporaryFile
 import time
 from tkinter import messagebox
@@ -174,11 +176,22 @@ class AdvancedStageParametersController:
                     stage[key] = value
 
         update(draft["microscopes"][name]["stage"])
-        path = Path(parent.configuration_path)
+        # Replace the target atomically, leaving a linked configuration in place.
+        path = Path(parent.configuration_path).resolve()
         with NamedTemporaryFile(dir=path.parent, delete=False) as temp:
             pending = Path(temp.name)
         try:
             write_to_yaml(content_dict=draft, filename=str(pending))
+            if path.exists():
+                original = path.stat()
+                if hasattr(os, "chown"):
+                    try:
+                        os.chown(pending, original.st_uid, original.st_gid)
+                    except PermissionError:
+                        # A group member can keep the shared group but may not
+                        # be allowed to assign the previous owner's user ID.
+                        os.chown(pending, -1, original.st_gid)
+                pending.chmod(S_IMODE(original.st_mode))
             pending.replace(path)
         finally:
             pending.unlink(missing_ok=True)

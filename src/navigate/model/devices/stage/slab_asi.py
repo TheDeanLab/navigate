@@ -186,6 +186,14 @@ class ASISlabStageAdapter(SlabStageAdapter):
         self._validate_axis_spans(plan)
         self.plan = plan
 
+    def _run_in_um(self, sweep: SweepPlan) -> float:
+        """Return the reserved acceleration and velocity-settling distance."""
+        return (
+            sweep.speed_um_s
+            / 1000
+            * (self.motion["acceleration_ms"] + self.settling_time_ms)
+        )
+
     def _validate_axis_spans(self, plan: SlabPlan) -> None:
         """Bind excursion limits to physical motors, independently of role names."""
         for axis, span in self.motion["axis_max_span_um"].items():
@@ -198,12 +206,7 @@ class ASISlabStageAdapter(SlabStageAdapter):
                         (sweep.frame_count - 0.5) * abs(sweep.signed_step_um),
                         sweep.signed_step_um,
                     )
-                    margin = (
-                        sweep.speed_um_s
-                        / 1000
-                        * (self.motion["acceleration_ms"] + self.settling_time_ms)
-                        + self.motion["extra_margin_um"]
-                    )
+                    margin = self._run_in_um(sweep) + self.motion["extra_margin_um"]
                     values.extend(
                         (
                             min(sweep.fast_start_um, end) - margin,
@@ -320,12 +323,7 @@ class ASISlabStageAdapter(SlabStageAdapter):
             (sweep.frame_count - 0.5) * abs(sweep.signed_step_um), sweep.signed_step_um
         )
         lo, hi = self._limits(plan, roles.fast)
-        margin = (
-            sweep.speed_um_s
-            / 1000
-            * (self.motion["acceleration_ms"] + self.settling_time_ms)
-            + self.motion["extra_margin_um"]
-        )
+        margin = self._run_in_um(sweep) + self.motion["extra_margin_um"]
         if not all(math.isfinite(v) for v in (sweep.fast_start_um, end)) or (
             min(sweep.fast_start_um, end) - margin < lo
             or max(sweep.fast_start_um, end) + margin > hi
@@ -503,17 +501,11 @@ class ASISlabMotion(SlabMotionSession):
             extra_margin_mm=self.motion["extra_margin_um"] / 1000,
             expected_encoder_pulses=sweep.frame_count,
         )
-        margin_um = (
-            sweep.speed_um_s
-            / 1000
-            * (self.motion["acceleration_ms"] + b.settling_time_ms)
-            + self.motion["extra_margin_um"]
-        )
+        margin_um = b._run_in_um(sweep) + self.motion["extra_margin_um"]
         low, high = sorted((sweep.fast_start_um, end))
         if low - margin_um < limits[0] or high + margin_um > limits[1]:
             raise ValueError("Physical scan envelope exceeds configured limits")
-        if abs(self.origin_um - sweep.fast_start_um) > 0.3:
-            self._move_position(sweep.fast_start_um, start=self.origin_um)
+        self._position_for_scan()
         try:
             self.scan = self.tiger.prepare_scan(caps, program)
         except BaseException:
@@ -521,6 +513,40 @@ class ASISlabMotion(SlabMotionSession):
             if candidate is not None and candidate.program is program:
                 self.scan = candidate
             raise
+
+    def _position_for_scan(self) -> None:
+        """Approach from the settling side before enabling encoder receivers."""
+        sweep = self.spec.sweep
+        # Pre-position at the start of the full ramp and settling travel.
+        # Omitting the ramp still leaves a reversal just after arming, which
+        # can cause premature SYNC and a missing first ENC_INT_2 pulse.
+        distance = 0.0
+        if self.backend.encoder_output == "ENC_INT_2" and self.backend.settling_time_ms:
+            distance = self.backend._run_in_um(sweep)
+        target = sweep.fast_start_um - math.copysign(distance, sweep.signed_step_um)
+        self.backend.check_position(self.fast, target)
+        lo, hi = self.backend._limits(self.backend.plan, self.backend.logical["fast"])
+        if not lo <= target <= hi:
+            raise ValueError("Tiger scan approach exceeds fast-axis limits")
+        start = self.tiger.get_axis_position_um(self.fast)
+        self.backend.check_position(self.fast, start)
+        self.evidence["fast_approach"] = {
+            "start_um": start,
+            "target_um": target,
+            "imaging_start_um": sweep.fast_start_um,
+        }
+        if abs(start - target) > 0.300001:
+            self._move_position(target, start=start)
+        self._verify_approach()
+
+    def _verify_approach(self) -> None:
+        """Reject drift back toward the scan boundary before triggering."""
+        approach = self.evidence["fast_approach"]
+        position = self.tiger.get_axis_position_um(self.fast)
+        self.backend.check_position(self.fast, position)
+        approach["readback_um"] = position
+        if abs(position - approach["target_um"]) > 0.300001:
+            raise RuntimeError("Tiger fast axis is outside its scan approach tolerance")
 
     def _verify_stationary(self, timeout: float = 5) -> None:
         deadline, stable, previous = time.monotonic() + timeout, None, None
@@ -893,8 +919,7 @@ class ASISlabMotion(SlabMotionSession):
         # The outer session restores the original value with the verified Tiger
         # decimal-rounding workaround after all motion settings are restored.
         self.tiger._scan_ack(f"{self.backend.card}SCANV T=0")
-        if abs(self.origin_um - self.spec.sweep.fast_start_um) > 0.3:
-            self._move_position(self.spec.sweep.fast_start_um, start=self.origin_um)
+        self._position_for_scan()
         saved = {
             k: number_assignment(
                 self.tiger._scan_exchange(f"{k} {self.slow}?"), self.slow
@@ -939,8 +964,10 @@ class ASISlabMotion(SlabMotionSession):
     def verify_ready(self) -> None:
         self.backend._manual_inputs_disabled()
         self.backend._all_axes_idle()
+        self._verify_approach()
 
     def start(self) -> None:
+        self._verify_approach()
         self._stage_stopped = False
         if self.backend.native:
             self.scan.start(receivers_ready=True)

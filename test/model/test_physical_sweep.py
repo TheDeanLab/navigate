@@ -250,6 +250,54 @@ def test_additional_settling_reaches_scan_and_evidence(setup) -> None:
     cleanup(setup.session)
 
 
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+@pytest.mark.parametrize("direction", (1, -1))
+def test_encoder_approach_preserves_first_plane_and_count(
+    setup, direction: int
+) -> None:
+    session = setup.session
+    sweep = replace(
+        session.spec.sweep,
+        fast_start_um=12.0,
+        fast_end_um=12.0 + direction * 12.6,
+        speed_um_s=52.5,
+        signed_step_um=direction * 1.4,
+    )
+    session.motion.spec = session.spec = replace(session.spec, sweep=sweep)
+    session.motion.motion["acceleration_ms"] = 84
+    setup.positions["X"] = 12.0
+    session.prepare()
+    target = 12.0 - direction * 109.41
+    setup.tiger.move_axis.assert_called_once_with("X", target * 10)
+    assert session.motion.origin_um == 12.0
+    assert session.evidence["fast_approach"]["readback_um"] == target
+    program = setup.tiger.prepare_scan.call_args.args[1]
+    assert program.start_mm == 0.012
+    assert program.stop_mm == pytest.approx((12 + direction * 13.3) / 1000)
+    assert program.expected_encoder_pulses == 10
+    assert program.settling_ms == 2000
+    session.arm_camera()
+    session.arm_daq()
+    session.arm_receiver()
+    setup.positions["X"] = sweep.fast_start_um
+    with pytest.raises(RuntimeError, match="approach tolerance"):
+        session.start_scan()
+    setup.scan.start.assert_not_called()
+    cleanup(session)
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+def test_already_at_approach_rechecks_before_camera_arm(setup) -> None:
+    setup.positions["X"] = -27.8025
+    setup.session.prepare()
+    setup.tiger.move_axis.assert_not_called()
+    setup.positions["X"] += 0.4
+    with pytest.raises(RuntimeError, match="approach tolerance"):
+        setup.session.arm_camera()
+    setup.dcam.start_acquisition.assert_not_called()
+    cleanup(setup.session)
+
+
 def test_settling_travel_is_checked_before_motion(setup) -> None:
     adapter = setup.backend.motion_adapter
     sweep = setup.plan.sweeps[0]

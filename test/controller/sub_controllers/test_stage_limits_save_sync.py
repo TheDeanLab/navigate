@@ -75,11 +75,17 @@ def test_checkbox_driver_and_saved_bounds_agree_after_save(
     popup = AdvancedStageParametersController.__new__(AdvancedStageParametersController)
     popup.parent_controller = parent
     popup.current_microscope = "test"
-    popup.stage_dict = {**stage.stage_configuration, "z_min": -5, "z_max": 5}
+    popup.stage_dict = {
+        **stage.stage_configuration,
+        "z_min": -5,
+        "z_max": 5,
+        "z_home": -10,
+    }
     popup.view = SimpleNamespace(
         spinboxes={
             "z_min": Mock(get=Mock(return_value="-5")),
             "z_max": Mock(get=Mock(return_value="5.9")),
+            "z_home": Mock(get=Mock(return_value="5.9" if enabled else "")),
         },
         enable_stage_limits_var=tk.BooleanVar(master=tk.Tcl(), value=enabled),
     )
@@ -95,8 +101,33 @@ def test_checkbox_driver_and_saved_bounds_agree_after_save(
     assert stage.stage_limits is enabled
     assert configuration["experiment"]["StageParameters"]["limits"] is enabled
     assert (stage.z_min, stage.z_max) == (-5, 5.9)
+    if enabled:
+        assert stage.stage_configuration["z_home"] == 5.9
+    else:
+        assert "z_home" not in stage.stage_configuration
     assert stage.get_abs_position("z", 6) == (-1e50 if enabled else 6)
     assert Path(parent.configuration_path).exists()
+
+
+def test_out_of_range_home_requires_explicit_correction(monkeypatch):
+    popup = AdvancedStageParametersController.__new__(AdvancedStageParametersController)
+    popup.stage_dict = {"z_min": -24807.8, "z_max": -6707.7, "z_home": -6707.7}
+    popup.view = SimpleNamespace(
+        spinboxes={
+            "z_min": Mock(get=Mock(return_value="-24807.8")),
+            "z_max": Mock(get=Mock(return_value="-15806.7")),
+            "z_home": Mock(get=Mock(return_value="-6707.7")),
+        }
+    )
+    warning = Mock()
+    monkeypatch.setattr(
+        "navigate.controller.sub_controllers.stages_advanced.messagebox.showerror",
+        warning,
+    )
+    assert not popup.save_stage_parameters()
+    assert "-6707.7" in warning.call_args.args[1]
+    assert "[-24807.8, -15806.7]" in warning.call_args.args[1]
+    assert popup.stage_dict["z_max"] == -6707.7
 
 
 @pytest.mark.parametrize("bad_min", ["nan", "-", "8.5"])

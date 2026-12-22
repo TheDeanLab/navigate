@@ -158,6 +158,10 @@ class ContinuousSlabController:
         self._populate(settings)
         for variable in self.view.variables.values():
             self._traces.append((variable, variable.trace_add("write", self._changed)))
+        backend = self.view.variables["backend"]
+        self._traces.append(
+            (backend, backend.trace_add("write", lambda *_: self._show_axis_summary()))
+        )
         for name, variable in self.view.optical_variables.items():
             callback = lambda *_args, name=name: self._optical_changed(name)
             self._traces.append((variable, variable.trace_add("write", callback)))
@@ -396,21 +400,52 @@ class ContinuousSlabController:
             if self._optical_view_id in views
             else (views[0] if views else "")
         )
+        self._show_axis_summary()
+
+    def _show_axis_summary(self) -> None:
+        """Distinguish historical calibration bounds from live travel limits."""
+        calibration = self._calibration
         if not calibration:
             self.view.calibration_summary.set(
                 "No calibration loaded. Load measured axes and views first."
             )
             return
+        physical = self.view.variables["backend"].get() == "physical"
+        stage = {}
+        if physical:
+            microscope = self.parent_controller.configuration["configuration"][
+                "microscopes"
+            ].get(self._microscope_name(), {})
+            stage = microscope.get("stage", {})
         details = [f"Calibration: {calibration.get('calibration_id', '')}"]
-        for axis in axes:
+        details.append(
+            "Travel limits from Advanced Stage parameters"
+            if physical
+            else "Simulation limits from the calibration snapshot"
+        )
+        for axis in calibration.get("axes", ()):
+            name = axis["name"]
+            bounds = axis["limits_um"]
+            if physical:
+                bounds = [stage.get(name + suffix) for suffix in ("_min", "_max")]
+            limits = "not configured" if None in bounds else f"{bounds} µm"
             details.append(
-                f"{axis['name']}: {axis.get('controller', '')}/"
-                f"{axis.get('hardware_axis', '')}; limits {axis['limits_um']} µm; "
+                f"{name}: {axis.get('controller', '')}/"
+                f"{axis.get('hardware_axis', '')}; limits {limits}; "
                 f"reference {axis.get('reference_um', 0):g} µm; "
                 f"specimen direction {axis['direction']}"
             )
-        details.append("Views: " + ", ".join(views))
+        details.append(
+            "Views: " + ", ".join(v["view_id"] for v in calibration["views"])
+        )
         self.view.calibration_summary.set("\n".join(details))
+
+    def refresh_stage_limits(self) -> None:
+        """Invalidate a physical preview after saving Advanced Stage parameters."""
+        if self._closed or self.view.variables["backend"].get() != "physical":
+            return
+        self._show_axis_summary()
+        self._changed()
 
     def _show_optical_view(self, view_id: str) -> None:
         """Populate one view without changing its geometry or other views."""
@@ -1452,6 +1487,9 @@ class ContinuousSlabController:
                 **frozen,
                 "acquisition_id": self.view.variables["acquisition_id"].get(),
             }
+            # Hardware bindings belong to the frozen run and its provenance.
+            # Never persist a second stage configuration as editable settings.
+            editable.pop("instrument_bindings", None)
             self._populate(editable)
             self._persist(editable)
             self._render_preview(preview)

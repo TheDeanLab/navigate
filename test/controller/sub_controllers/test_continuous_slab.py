@@ -141,6 +141,32 @@ def make_controller(settings=None, microscope_optics=None, microscope_name=""):
     return controller, parent, view, queued
 
 
+def test_physical_summary_uses_advanced_stage_before_preview_and_after_save():
+    calibration = make_calibration().to_dict()
+    ctrl, parent, view, _ = make_controller({"calibration": calibration})
+    stage = {"depth_min": -24807.8, "depth_max": -15806.7}
+    parent.configuration["configuration"]["microscopes"][""]["stage"] = stage
+    assert "Simulation limits" in view.calibration_summary.get()
+    view.variables["backend"].set("physical")
+    summary = view.calibration_summary.get()
+    assert "Advanced Stage" in summary
+    assert "[-24807.8, -15806.7]" in summary
+    assert "not configured" in summary
+    assert "1000" not in summary
+    ctrl._preview_settings = {"output_directory": "frozen"}
+    ctrl._execution_allowed = True
+    ctrl._request_id = "pending"
+    stage["depth_max"] = -14000.5
+    ctrl.refresh_stage_limits()
+    assert "[-24807.8, -14000.5]" in view.calibration_summary.get()
+    assert not ctrl._execution_allowed
+    assert ctrl._request_id is None and ctrl._preview_settings is None
+    assert view.buttons["acquire"].options["state"] == "disabled"
+    view.variables["backend"].set("synthetic")
+    assert "Simulation limits" in view.calibration_summary.get()
+    assert ctrl._calibration == calibration
+
+
 def test_scope_pair_needs_fresh_confirmation_on_open() -> None:
     _, parent, view, _ = make_controller({"scope_only": True})
     assert view.variables["scope_only"].get() == "yes"
@@ -456,8 +482,15 @@ def test_mode_selection_persists_and_reopens_as_plain_data(ui, timing):
 
 def test_acquire_uses_exact_detached_normalized_preview_not_tk_state(ui):
     controller, parent, view, _ = ui
-    response = ready(ui)
+    response = ready(
+        ui, backend="physical", instrument_bindings={"stage": {"depth_max": 5}}
+    )
+    assert (
+        "instrument_bindings"
+        not in parent.configuration["experiment"]["ContinuousSlab"]
+    )
     frozen = copy.deepcopy(response["preview"]["normalized_settings"])
+    assert frozen["instrument_bindings"]["stage"]["depth_max"] == 5
     assert controller.acquire()
     command, payload = parent.execute.call_args.args
     assert command == "slab_acquire" and payload == frozen

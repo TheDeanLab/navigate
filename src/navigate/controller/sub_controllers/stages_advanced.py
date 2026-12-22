@@ -128,11 +128,16 @@ class AdvancedStageParametersController:
         # Clicking a ttk button may leave keyboard focus in the edited field.
         # Read all limits before publishing any of the pending values.
         pending = {}
+        cleared_homes = []
         for key, box in self.view.spinboxes.items():
-            if not key.endswith(("_min", "_max")):
+            if not key.endswith(("_min", "_max", "_home")):
+                continue
+            raw = box.get()
+            if key.endswith("_home") and raw == "":
+                cleared_homes.append(key)
                 continue
             try:
-                value = float(box.get())
+                value = float(raw)
                 if not math.isfinite(value) or not box.refresh_validation():
                     raise ValueError
             except ValueError:
@@ -142,12 +147,26 @@ class AdvancedStageParametersController:
                 return False
             pending[key] = value
         for key, low in pending.items():
-            if key.endswith("_min") and low > pending[key[:-4] + "_max"]:
+            if not key.endswith("_min"):
+                continue
+            axis = key[:-4]
+            high = pending[axis + "_max"]
+            if low > high:
                 messagebox.showerror(
                     "Invalid stage limits",
-                    f"The minimum for {key[:-4]} exceeds its maximum.",
+                    f"The minimum for {axis} exceeds its maximum.",
                 )
                 return False
+            home = pending.get(axis + "_home")
+            if home is not None and not low <= home <= high:
+                messagebox.showerror(
+                    "Home outside stage limits",
+                    f"{axis} home {home:g} is outside [{low:g}, {high:g}]. "
+                    "Set an in-range home or clear the home field before saving.",
+                )
+                return False
+        for key in cleared_homes:
+            self.stage_dict.pop(key, None)
         self.stage_dict.update(pending)
 
         # Update the stage dictionary.

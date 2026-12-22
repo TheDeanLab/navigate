@@ -104,7 +104,9 @@ def setup(monkeypatch, request):
         return ":A X=0"
 
     tiger._scan_exchange.side_effect = exchange
-    caps = SimpleNamespace(card_address="1", encoder_counts_per_mm=100000)
+    caps = SimpleNamespace(
+        card_address="1", encoder_counts_per_mm=100000, firmware_version="v3.60"
+    )
     tiger.discover_scan_capabilities.return_value = caps
     scan = MagicMock(closed=False, capabilities=caps, travel_envelope_mm=(-0.1, 0.1))
     scan.restore.side_effect = lambda: setattr(scan, "closed", True)
@@ -1418,6 +1420,15 @@ def test_pair_run_in_readback_and_encoder_boundary(setup, direction: int) -> Non
     program = setup.tiger.prepare_scan.call_args.args[1]
     assert program.start_mm == pytest.approx(0.000037)
     assert program.stop_mm == pytest.approx((0.037 + direction * 13.3) / 1000)
+    events = setup.tiger.mock_calls
+    resets = [
+        i
+        for i, (name, args, _) in enumerate(events)
+        if name == "_scan_ack" and args == ("ES X-",)
+    ]
+    first_move = next(i for i, (name, _, _) in enumerate(events) if name == "move_axis")
+    assert len(resets) == 1 and resets[0] < first_move
+    assert motion.evidence["fast_sync_reset_before_approach"]
     assert program.expected_encoder_pulses == 10
     assert program.settling_ms == 2000
     approach = motion.evidence["fast_approach"]
@@ -1432,6 +1443,48 @@ def test_pair_run_in_readback_and_encoder_boundary(setup, direction: int) -> Non
     with pytest.raises(RuntimeError, match="reserved approach margin"):
         motion.start()
     setup.scan.start.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["version", "busy", "ack"])
+def test_pair_sync_reset_failure_blocks_preposition(setup, failure: str) -> None:
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    tiger = setup.tiger
+    if failure == "version":
+        tiger.discover_scan_capabilities.return_value.firmware_version = "v3.45"
+    elif failure == "busy":
+        tiger.scan_state.return_value = "b"
+    else:
+        original = tiger._scan_ack.side_effect
+
+        def reject_reset(command: str) -> None:
+            if command == "ES X-":
+                raise RuntimeError("SYNC reset not acknowledged")
+            original(command)
+
+        tiger._scan_ack.side_effect = reject_reset
+    with pytest.raises(RuntimeError, match="SYNC reset"):
+        motion.prepare()
+    tiger.move_axis.assert_not_called()
+    tiger.prepare_scan.assert_not_called()
+    assert "fast_sync_reset_before_approach" not in motion.evidence
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+def test_pair_records_only_first_position_polled_after_sync(setup) -> None:
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    motion.approach_lead_um = 2.0
+    motion.motion["extra_margin_um"] = 10
+    setup.session.prepare()
+    sweep = setup.session.spec.sweep
+    assert motion.poll_idle()
+    assert "first_sync_poll_fast_um" not in motion.evidence
+    first = setup.positions["X"]
+    assert motion.poll_idle(sync_observed=True)
+    setup.positions["X"] = sweep.fast_start_um
+    assert motion.poll_idle(sync_observed=True)
+    assert motion.evidence["first_sync_poll_fast_um"] == first
 
 
 @pytest.mark.parametrize("setup", [2000.0], indirect=True)

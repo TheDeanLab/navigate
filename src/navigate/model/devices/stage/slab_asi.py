@@ -11,7 +11,11 @@ import time
 from typing import Any, Callable
 from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.slab_device_interfaces import SlabStageAdapter, SlabMotionSession
-from navigate.model.devices.APIs.asi.scan_protocol import ScanProgram, number_assignment
+from navigate.model.devices.APIs.asi.scan_protocol import (
+    ScanProgram,
+    number_assignment,
+    parse_version,
+)
 from navigate.model.devices.APIs.asi.native_raster import (
     compile_native_raster,
     stage_native_raster,
@@ -485,6 +489,22 @@ class ASISlabMotion(SlabMotionSession):
         )
         if getattr(self.tiger, "_scan_sessions", {}):
             raise RuntimeError("Tiger has another prepared scan owner")
+        if self.fixed_axes:
+            # Crossing the previous ENSYNC position on the way to the
+            # approach can produce early SYNC and suppress the first pulse.
+            # Reset before *any* fast move, while the NI tasks are unarmed.
+            version = parse_version(caps.firmware_version)
+            if version is None or version < (3, 46):
+                raise RuntimeError(
+                    "Paired SYNC reset requires Tiger firmware 3.46 or newer"
+                )
+            with self.tiger.scan_transaction():
+                if self.tiger.scan_state(caps) != "I" or self._busy():
+                    raise RuntimeError(
+                        "Tiger must be idle before the paired SYNC reset"
+                    )
+                self.tiger._scan_ack(f"ES {self.fast}-")
+                self.evidence["fast_sync_reset_before_approach"] = True
         self.saved_t = number_assignment(
             self.tiger._scan_exchange(f"{self.backend.card}SCANV T?"), "T"
         )
@@ -1122,7 +1142,13 @@ class ASISlabMotion(SlabMotionSession):
         else:
             self.scan.start()
 
-    def poll_idle(self, *, imaging: bool = False, retracing: bool = False) -> bool:
+    def poll_idle(
+        self,
+        *,
+        imaging: bool = False,
+        retracing: bool = False,
+        sync_observed: bool = False,
+    ) -> bool:
         position = self.tiger.get_axis_position_um(self.fast)
         self.backend.check_position(self.fast, position)
         lo, hi = self.scan.travel_envelope_mm
@@ -1141,6 +1167,10 @@ class ASISlabMotion(SlabMotionSession):
         ):
             raise RuntimeError("Height exceeded the preflight window")
         if self.fixed_axes:
+            # This serial read follows the NI poll. It distinguishes a SYNC at
+            # takeoff from one near the image boundary, not an encoder latch.
+            if sync_observed:
+                self.evidence.setdefault("first_sync_poll_fast_um", position)
             slow = self.tiger.get_axis_position_um(self.slow)
             self.backend.check_position(self.slow, slow)
             lower, upper = self.backend._limits(

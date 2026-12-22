@@ -423,6 +423,7 @@ def test_pair_timestamp_needs_verified_chassis_reference(
 def pair_task() -> Mock:
     """Reflect the pulse and trigger settings committed by the executor."""
     t = Mock()
+    t.read.return_value = False
     t.write.side_effect = lambda data, **kwargs: 1 if data is False else data.shape[-1]
     start = t.triggers.start_trigger
     start.cfg_dig_edge_start_trig.side_effect = lambda terminal: setattr(
@@ -470,6 +471,26 @@ def test_scope_gate_cannot_alias_inhibit(scope_pair: SlabInstrument) -> None:
     data["daq"]["inhibit_line"] = "waveform/port1/line5"
     with pytest.raises(ValueError, match="conflicts"):
         SlabInstrument.from_dict(data)
+
+
+@pytest.mark.parametrize("level", [True, None])
+def test_pair_requires_low_sync_before_arming(
+    instrument: SlabInstrument, level: bool | None
+) -> None:
+    ni = executor(instrument)
+    baseline = pair_task()
+    baseline.read.return_value = level
+    ni.ni.Task.return_value = baseline
+    ni._low = Mock()
+    ni._arm_outputs = Mock()
+    with pytest.raises(RuntimeError, match="SYNC must be low"):
+        ni.arm()
+    baseline.di_channels.add_di_chan.assert_called_once_with("PXI1Slot2/port0/line0")
+    baseline.close.assert_called_once()
+    ni._arm_outputs.assert_not_called()
+    assert not ni.armed and not ni.tasks
+    ni.close()
+    ni.release_owner.assert_called_once()
 
 
 def test_scope_pair_program(

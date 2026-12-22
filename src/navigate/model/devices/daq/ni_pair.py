@@ -244,6 +244,17 @@ class NIPairExecutor:
         enc = "/" + self._route(cfg["encoder_terminal"])
         self.touched = True
         self._low()
+        # Change detection cannot distinguish an idle low from an already
+        # asserted SYNC until the next transition. Check before arming.
+        native = self.config["native"]
+        line = self._route(native["sync_input"])
+        baseline = self._task("sync_baseline")
+        try:
+            baseline.di_channels.add_di_chan(line)
+            if baseline.read(timeout=0.3) is not False:
+                raise RuntimeError(f"Tiger SYNC must be low before arming on {line}")
+        finally:
+            self._clear("sync_baseline")
         monitors = {
             "enc": cfg["position"],
             "filtered": {
@@ -272,9 +283,7 @@ class NIPairExecutor:
                     task, self._route(route["counter"]).split("/")[0]
                 )
             self.monitors[key] = task
-        native = self.config["native"]
         sync = self._task("row")
-        line = self._route(native["sync_input"])
         sync.di_channels.add_di_chan(line)
         sync.timing.cfg_change_detection_timing(
             rising_edge_chan=line,

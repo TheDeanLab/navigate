@@ -491,7 +491,9 @@ class PairSession:
             retracing = self.ni.exposures_finished(counts)
             if (
                 self.motion.poll_idle(
-                    imaging=counts["enc"] > 0 and not retracing, retracing=retracing
+                    imaging=counts["enc"] > 0 and not retracing,
+                    retracing=retracing,
+                    sync_observed=counts["sync"] > 0,
                 )
                 and counts == self.counts
             ):

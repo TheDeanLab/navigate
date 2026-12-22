@@ -19,7 +19,11 @@ from navigate.model.devices.daq.ni_pair import (
     PairProgram,
     verify_pair_timing,
 )
-from navigate.model.physical_pair import PhysicalPairBackend, PairSession
+from navigate.model.physical_pair import (
+    PhysicalPairBackend,
+    PairSession,
+    _secondary_dcam,
+)
 from navigate.model.slab_acquisition import SlabAcquisitionService
 
 
@@ -664,3 +668,110 @@ def test_profile_delay_matches_daq_and_signed_placement(
     assert paths[1]["first_group_relative_motion_um"][str(direction)] == pytest.approx(
         direction * 0.54705
     )
+
+
+@pytest.fixture
+def discovery(monkeypatch):
+    """Model the two possible DCAM discovery orders without loading an SDK."""
+    import sys
+    from navigate.model.device_startup_functions import SequenceDeviceFactory
+    from navigate.model.devices.camera.frame_receipts import CameraReceiptState
+
+    opened = []
+
+    class Camera:
+        def __init__(self, index, *, preserve_subarray=False):
+            self.device_index = index
+            self._serial_number = "PHX2"
+            self.dev_close = Mock()
+            self.get_camera_handler = Mock(return_value=object())
+            self._slab_allocated = False
+            self._receipt_state = Mock(return_value=CameraReceiptState())
+            opened.append((self, preserve_subarray))
+
+    registry = SimpleNamespace(maxCameras=2, numCameras=2)
+    monkeypatch.setitem(
+        sys.modules,
+        "navigate.model.devices.APIs.hamamatsu.HamamatsuAPI",
+        SimpleNamespace(DCAM=Camera, camReg=registry),
+    )
+    a = Camera(1)
+    a._serial_number = "PHX3"
+    b = Camera(0)
+    cache = {"PHX2": b, "PHX3": a}
+    monkeypatch.setattr(SequenceDeviceFactory, "_connections", {"camera": cache})
+    opened.clear()
+    return a, b, registry, cache, opened
+
+
+def test_discovered_camera_b_borrowed_across_failures(discovery):
+    a, b, _, _, opened = discovery
+    with pytest.raises(ValueError, match="later preflight failed"):
+        with _secondary_dcam(a, "PHX2") as other:
+            assert other is b
+            raise ValueError("later preflight failed")
+    with _secondary_dcam(a, "PHX2") as other:
+        assert other is b
+    assert not opened
+    b.dev_close.assert_not_called()
+    a.dev_close.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "active",
+        "stale",
+        "wrong_serial",
+        "closed",
+        "wrong_index",
+        "missing",
+        "registry",
+        "enabled",
+        "running",
+        "legacy_cleanup_unconfirmed",
+        "blocked_reason",
+        "allocated",
+    ],
+)
+def test_refuse_unverified_discovery_handles(discovery, fault):
+    a, b, registry, cache, opened = discovery
+    if fault == "active":
+        cache["PHX2"] = a
+    elif fault == "stale":
+        cache["PHX3"] = object()
+    elif fault == "wrong_serial":
+        b._serial_number = "PHX9"
+    elif fault == "closed":
+        b.get_camera_handler.return_value = None
+    elif fault == "wrong_index":
+        b.device_index = a.device_index
+    elif fault == "missing":
+        del cache["PHX2"]
+    elif fault == "registry":
+        registry.numCameras = 1
+    elif fault == "allocated":
+        b._slab_allocated = True
+    else:
+        setattr(b._receipt_state(), fault, True)
+    with pytest.raises(RuntimeError, match="Camera B|second DCAM"):
+        with _secondary_dcam(a, "PHX2"):
+            pytest.fail("borrowed invalid handle")
+    assert not opened
+    b.dev_close.assert_not_called()
+    a.dev_close.assert_not_called()
+
+
+def test_session_owned_camera_released_on_failure(discovery):
+    a, _, registry, cache, opened = discovery
+    a.device_index = 0
+    del cache["PHX2"]
+    registry.numCameras = 1
+    with pytest.raises(ValueError, match="later preflight failed"):
+        with _secondary_dcam(a, "PHX2") as other:
+            assert opened == [(other, True)]
+            assert other.device_index == 1
+            raise ValueError("later preflight failed")
+    other.dev_close.assert_called_once_with()
+    a.dev_close.assert_not_called()
+    assert "PHX2" not in cache

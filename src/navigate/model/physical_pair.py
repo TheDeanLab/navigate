@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterator
 import numpy as np
 
 from navigate.config.slab_instrument import SlabInstrument
+from navigate.model.device_startup_functions import SequenceDeviceFactory
 from navigate.model.devices.camera.hamamatsu_outputs import HamamatsuOutputTriggers
 from navigate.model.devices.camera.slab_hamamatsu import HamamatsuSlabAdapter
 from navigate.model.devices.daq.ni_pair import PAIR_SYNC_LIMIT_TICKS, PairProgram
@@ -24,8 +25,56 @@ from navigate.model.sweep_contract import SweepCapabilities, SweepObservation, S
 from navigate.tools.slab_geometry import SlabPlan, SweepPlan, plan_sweep_groups
 
 
+@contextmanager
+def _secondary_dcam(active: Any, serial: str) -> Iterator[Any]:
+    """Borrow Camera B from discovery or temporarily open the unused index."""
+    from navigate.model.devices.APIs.hamamatsu.HamamatsuAPI import DCAM, camReg
+
+    if camReg.maxCameras != 2 or active.device_index not in (0, 1):
+        raise RuntimeError("Cannot identify the free second DCAM camera")
+    # Discovery opens lower indices on its way to A. B may already be open
+    # even when only A has a microscope wrapper.
+    dcam = SequenceDeviceFactory.get_existing_connection("camera", serial)
+    if dcam is None:
+        if camReg.numCameras != 1:
+            raise RuntimeError("Cannot identify the free second DCAM camera")
+        dcam = DCAM(1 - active.device_index, preserve_subarray=True)
+        try:
+            if not dcam.get_camera_handler() or dcam._serial_number != serial:
+                raise RuntimeError("Cannot verify the newly opened Camera B handle")
+            yield dcam
+        finally:
+            dcam.dev_close()
+        return
+
+    if (
+        camReg.numCameras != 2
+        or SequenceDeviceFactory.get_existing_connection(
+            "camera", active._serial_number
+        )
+        is not active
+        or not isinstance(dcam, DCAM)
+        or dcam is active
+        or dcam._serial_number != serial
+        or not dcam.get_camera_handler()
+        or dcam.device_index != 1 - active.device_index
+    ):
+        raise RuntimeError("Cannot verify the discovered Camera B handle")
+    receipts = dcam._receipt_state()
+    with receipts.lock:
+        if (
+            receipts.running
+            or receipts.enabled
+            or receipts.blocked_reason
+            or receipts.legacy_cleanup_unconfirmed
+            or dcam._slab_allocated
+        ):
+            raise RuntimeError("Discovered Camera B is busy or requires cleanup")
+    yield dcam
+
+
 class _SecondaryCamera:
-    """Expose the stable receipt API on a temporary DCAM handle."""
+    """Expose the stable receipt API on a borrowed or session-owned DCAM handle."""
 
     def __init__(self, dcam: Any) -> None:
         self.camera_controller = dcam
@@ -122,19 +171,8 @@ class PhysicalPairBackend:
                 == self.paths[1]["camera"]["serial_number"]
             ]
             if not candidates:
-                from navigate.model.devices.APIs.hamamatsu.HamamatsuAPI import (
-                    DCAM,
-                    camReg,
-                )
-
-                if (
-                    camReg.maxCameras != 2
-                    or camReg.numCameras != 1
-                    or active.device_index not in (0, 1)
-                ):
-                    raise RuntimeError("Cannot identify the free second DCAM camera")
-                dcam = DCAM(1 - active.device_index, preserve_subarray=True)
-                stack.callback(dcam.dev_close)
+                serial = self.paths[1]["camera"]["serial_number"]
+                dcam = stack.enter_context(_secondary_dcam(active, serial))
                 candidates.append(_SecondaryCamera(dcam))
             if len(candidates) != 1:
                 raise ValueError("Camera B must have a unique DCAM handle")
@@ -155,7 +193,10 @@ class PhysicalPairBackend:
                 sdk = camera.camera_controller
                 if sdk.get_string_value(c_int32(0x04000101)) != board:
                     raise ValueError(f"Incorrect frame grabber on {name}")
-                if HamamatsuOutputTriggers(sdk).field("kind", 2)["current"] != "low":
+                if (
+                    HamamatsuOutputTriggers(sdk).field("kind", 2).get("current")
+                    != "low"
+                ):
                     raise ValueError(f"{name} Timing Output 2 must already be low")
                 adapters.append(adapter)
             yield adapters

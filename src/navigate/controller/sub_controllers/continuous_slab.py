@@ -145,6 +145,16 @@ class ContinuousSlabController:
         settings = _plain(
             parent_controller.configuration["experiment"].get("ContinuousSlab", {})
         )
+        # A saved acknowledgement can predate the second wired output.
+        # Require a fresh check on open, retaining it across Preview.
+        microscope = (
+            parent_controller.configuration.get("configuration", {})
+            .get("microscopes", {})
+            .get(self._microscope_name(), {})
+        )
+        pair = microscope.get("continuous_slab_pair") or {}
+        if "scope_illumination" in pair.get("daq", {}):
+            settings = {**settings, "scope_only": False}
         self._populate(settings)
         for variable in self.view.variables.values():
             self._traces.append((variable, variable.trace_add("write", self._changed)))

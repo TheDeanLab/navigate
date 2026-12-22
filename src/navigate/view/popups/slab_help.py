@@ -44,7 +44,7 @@ HELP = {
     "output_directory": "Choose a new folder for each acquisition. Both camera streams share the run folder and retain separate images.",
     "resume": "New requires an unused run folder. Resume checks the saved geometry and identity. Physical resume is unavailable.",
     "acquisition_id": "Leave blank to generate a unique ID. An existing run keeps its original ID.",
-    "scope_only": "Confirm the NI illumination line is isolated from the laser. Paired operation also requires both camera Timing Out 2 signals low.",
+    "scope_only": "Disconnect both lasers. For the optional paired scope test, use CH1 for A (P0.1), CH2 for A Timing Out 3, CH3 for B (PFI5), and CH4 for B Timing Out 3. Keep both Timing Out 2 signals low.",
     "save_neuroglancer": "Save a local viewer package with per-view placement and timing after a complete acquisition.",
     "create_bigstitcher_project": "Create a relative-path XML project using the existing Zarr pixels. Keep the project and the raw data together.",
     "scan_execution": "Independent rows start separately. Native raster batches rows on one camera. Use independent rows for the physical pair.",

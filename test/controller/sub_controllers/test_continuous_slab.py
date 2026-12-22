@@ -141,6 +141,18 @@ def make_controller(settings=None, microscope_optics=None, microscope_name=""):
     return controller, parent, view, queued
 
 
+def test_scope_pair_needs_fresh_confirmation_on_open() -> None:
+    _, parent, view, _ = make_controller({"scope_only": True})
+    assert view.variables["scope_only"].get() == "yes"
+    parent.configuration["configuration"]["microscopes"][""]["continuous_slab_pair"] = {
+        "daq": {"scope_illumination": {}}
+    }
+    controller = ContinuousSlabController(view, parent)
+    assert view.variables["scope_only"].get() == "no"
+    controller._populate({"scope_only": True})
+    assert view.variables["scope_only"].get() == "yes"
+
+
 @pytest.fixture
 def ui():
     return make_controller()

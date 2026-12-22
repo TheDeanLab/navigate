@@ -22,6 +22,13 @@ class HamamatsuSlabAdapter(SlabCameraAdapter):
         self.global_reset = path is not None
         data = profile.to_dict()
         self.config = (data if path is None else data["paths"][path])["camera"]
+        if self.global_reset and "scope_illumination" in data["daq"]:
+            # Keep the any-row counter monitor on output 1. The scope needs
+            # the common integration window, not the entire rolling readout.
+            self.config["exposure_output"]["connectors"]["3"] = {
+                "kind": "global_exposure",
+                "polarity": "positive",
+            }
         self.exposure_ms = self.interval_ms = None
         if self.config["transport"] != "dcam":
             raise ValueError("Hamamatsu slab adapter requires the DCAM transport")

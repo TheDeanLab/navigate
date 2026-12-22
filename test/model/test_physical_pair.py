@@ -8,10 +8,12 @@ from importlib.resources import files
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import yaml
 
-from navigate.config.slab_instrument import SlabInstrument
+from navigate.config.slab_instrument import SlabInstrument, QUEST_SCOPE_ILLUMINATION
+from navigate.model.devices.camera.slab_hamamatsu import HamamatsuSlabAdapter
 from navigate.model.devices.daq.ni_pair import (
     NIPairExecutor,
     PairProgram,
@@ -384,25 +386,192 @@ def test_pair_timestamp_needs_verified_chassis_reference(
         assert not ni.references
 
 
+def pair_task() -> Mock:
+    """Reflect the pulse and trigger settings committed by the executor."""
+    t = Mock()
+    t.write.side_effect = lambda data, **kwargs: 1 if data is False else data.shape[-1]
+    start = t.triggers.start_trigger
+    start.cfg_dig_edge_start_trig.side_effect = lambda terminal: setattr(
+        start, "dig_edge_src", terminal
+    )
+
+    def pulse(counter: str, **kwargs) -> Mock:
+        return Mock(
+            co_pulse_time_initial_delay=kwargs["initial_delay"],
+            co_pulse_high_time=kwargs["high_time"],
+            co_pulse_idle_state=kwargs["idle_state"],
+        )
+
+    t.co_channels.add_co_pulse_chan_time.side_effect = pulse
+    return t
+
+
+@pytest.fixture
+def scope_pair(instrument: SlabInstrument) -> SlabInstrument:
+    data = instrument.to_dict()
+    data["daq"]["scope_illumination"] = dict(QUEST_SCOPE_ILLUMINATION)
+    return SlabInstrument.from_dict(data)
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("width_us", 1000),
+        ("delay_from_trigger_us", 80.0),
+        ("path_b_counter", "waveform/ctr1"),
+        ("path_b_terminal", "/waveform/PFI2"),
+    ],
+)
+def test_reject_unqualified_scope_pair(
+    scope_pair: SlabInstrument, key: str, value: object
+) -> None:
+    data = scope_pair.to_dict()
+    data["daq"]["scope_illumination"][key] = value
+    with pytest.raises(ValueError, match="scope illumination"):
+        SlabInstrument.from_dict(data)
+
+
+def test_scope_gate_cannot_alias_inhibit(scope_pair: SlabInstrument) -> None:
+    data = scope_pair.to_dict()
+    data["daq"]["inhibit_line"] = "waveform/port1/line5"
+    with pytest.raises(ValueError, match="conflicts"):
+        SlabInstrument.from_dict(data)
+
+
+def test_scope_pair_program(
+    scope_pair: SlabInstrument, instrument: SlabInstrument, ticks: dict
+) -> None:
+    assert scope_pair.fingerprint != instrument.fingerprint
+    for path in ("path_a", "path_b"):
+        camera = HamamatsuSlabAdapter(camera=Mock(), profile=scope_pair, path=path)
+        assert camera.config["exposure_output"]["connectors"] == {
+            "1": {"kind": "any_row_exposure", "polarity": "positive"},
+            "3": {"kind": "global_exposure", "polarity": "positive"},
+        }
+        assert list(
+            HamamatsuSlabAdapter(camera=Mock(), profile=instrument, path=path).config[
+                "exposure_output"
+            ]["connectors"]
+        ) == ["1"]
+    ni = executor(scope_pair)
+    ni.ni.Task.side_effect = pair_task
+    ni.arm()
+    a = ni.tasks["out_a"]
+    assert [c.args[0] for c in a.do_channels.add_do_chan.call_args_list] == [
+        "PXI1Slot4/port0/line0",
+        "PXI1Slot4/port0/line1",
+    ]
+    wave = a.write.call_args.args[0]
+    assert wave.shape == (2, 200)
+    np.testing.assert_array_equal(np.flatnonzero(wave[0]), np.arange(1, 11))
+    np.testing.assert_array_equal(np.flatnonzero(wave[1]), np.arange(9, 99))
+    for name, ctr, delay, width in (
+        ("out_b", 1, 10430, 100),
+        ("gate_b", 3, 10510, 900),
+    ):
+        task = ni.tasks[name]
+        task.start.assert_called_once()
+        start = task.triggers.start_trigger
+        assert start.dig_edge_src == "/PXI1Slot4/PFI0" and start.retriggerable
+        assert start.dig_edge_dig_fltr_enable
+        pulse = task.co_channels.add_co_pulse_chan_time.call_args
+        assert pulse.args[0] == f"PXI1Slot4/ctr{ctr}"
+        assert pulse.kwargs["initial_delay"] == pytest.approx(delay * 1e-6)
+        assert pulse.kwargs["high_time"] == pytest.approx(width * 1e-6)
+    ni.counts = Mock(
+        return_value=dict(enc=3, filtered=3, At=3, Ax=3, Bt=3, Bx=3, sync=2)
+    )
+    ni.tasks["row"].read.return_value = [True, False]
+    for key, task in ni.clocks.items():
+        task.in_stream.avail_samp_per_chan = len(ticks[key])
+        task.read.return_value = ticks[key]
+    evidence = {}
+    ni.finish(evidence)
+    gates = evidence["programmed_scope_gates"]
+    assert [gate["delay_from_encoder_us"] for gate in gates.values()] == [90, 10510]
+    assert gates["path_b"]["terminal"] == "PXI1Slot4/PFI5"
+    assert not ni.armed
+    ni.close()
+    ni.release_owner.assert_called_once()
+
+
+def test_scope_pair_rejects_bad_counter_before_start_and_drives_low(
+    scope_pair: SlabInstrument,
+) -> None:
+    ni = executor(scope_pair)
+    tasks = []
+
+    def factory() -> Mock:
+        task = pair_task()
+        tasks.append(task)
+        pulse = task.co_channels.add_co_pulse_chan_time
+        normal = pulse.side_effect
+
+        def changed(counter: str, **kwargs) -> Mock:
+            ch = normal(counter, **kwargs)
+            if counter.endswith("ctr3"):
+                ch.co_pulse_high_time = 0.001
+            return ch
+
+        pulse.side_effect = changed
+        return task
+
+    ni.ni.Task.side_effect = factory
+    with pytest.raises(RuntimeError, match="gate_b"):
+        ni.arm()
+    for key in ("out_a", "out_b", "gate_b"):
+        ni.tasks[key].start.assert_not_called()
+    ni.close()
+    for task in tasks:
+        task.close.assert_called_once()
+    for task, line in zip(tasks[-3:], ("port0/line0", "port0/line1", "port1/line5")):
+        assert task.do_channels.add_do_chan.call_args.args[0] == "PXI1Slot4/" + line
+        task.write.assert_called_once_with(False, timeout=1)
+
+
+@pytest.mark.parametrize(
+    "failed,available",
+    [
+        ("gate_b", ["port0/line0", "port0/line1"]),
+        ("out_a", ["port1/line5"]),
+    ],
+)
+def test_gate_clear_failure_keeps_ownership_but_resets_other_lines(
+    scope_pair: SlabInstrument, failed: str, available: list[str]
+) -> None:
+    ni = executor(scope_pair)
+    ni.ni.Task.side_effect = pair_task
+    ni.arm()
+    stuck = ni.tasks[failed]
+    stuck.close.side_effect = RuntimeError("uncertain clear")
+    for _ in range(2):
+        writes = []
+
+        def low_task() -> Mock:
+            task = pair_task()
+            writes.append(task)
+            return task
+
+        ni.ni.Task.side_effect = low_task
+        with pytest.raises(RuntimeError, match="cleanup failed"):
+            ni.close()
+        assert [task.do_channels.add_do_chan.call_args.args[0] for task in writes] == [
+            "PXI1Slot4/" + pin for pin in available
+        ]
+        for task in writes:
+            task.write.assert_called_once_with(False, timeout=1)
+    stuck.close.assert_called_once()
+    ni.release_owner.assert_not_called()
+
+
 def test_all_tasks_on_timestamp_boards_reserve_same_reference(instrument) -> None:
     """Even on-demand edge monitors reserve their board's clock in DAQmx."""
     ni = executor(instrument)
-
-    def task() -> Mock:
-        t = Mock()
-        t.write.side_effect = lambda data, **kwargs: 1 if data is False else len(data)
-        start = t.triggers.start_trigger
-        start.cfg_dig_edge_start_trig.side_effect = lambda terminal: setattr(
-            start, "dig_edge_src", terminal
-        )
-        t.co_channels.add_co_pulse_chan_time.return_value.co_pulse_time_initial_delay = (
-            0.01043
-        )
-        return t
-
-    ni.ni.Task.side_effect = task
+    ni.ni.Task.side_effect = pair_task
     ni.arm()
     try:
+        assert "gate_b" not in ni.tasks
+        assert ni.tasks["out_a"].write.call_args.args[0].shape == (200,)
         assert len(ni.references) == 2
         for key in (
             "row",

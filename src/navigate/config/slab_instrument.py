@@ -148,6 +148,15 @@ def _validate_paths(data: dict[str, Any]) -> None:
         raise ValueError("Dual paths require distinct camera serial numbers")
 
 
+#: Explicit opt-in for two isolated timing traces at the Quest operating point.
+QUEST_SCOPE_ILLUMINATION = {
+    "path_b_counter": "waveform/ctr3",
+    "path_b_terminal": "/waveform/PFI5",
+    "delay_from_trigger_us": 80,
+    "width_us": 900,
+}
+
+
 def _dual_wiring(data: dict[str, Any]) -> list[dict[str, str]]:
     """Validate and render the proposed wiring without building executable tasks."""
     daq = data["daq"]
@@ -203,13 +212,40 @@ def _dual_wiring(data: dict[str, Any]) -> list[dict[str, str]]:
     rows.extend(
         [
             {"signal": "Encoder waveform input", "terminal": encoder},
-            {"signal": "Illumination output (scope only)", "terminal": illumination},
+            {
+                "signal": (
+                    "Laser A (scope only)"
+                    if "scope_illumination" in daq
+                    else "Illumination output (scope only)"
+                ),
+                "terminal": illumination,
+            },
             {
                 "signal": "Inhibit request (not an independent qualified gate)",
                 "terminal": inhibit,
             },
         ]
     )
+    if "scope_illumination" in daq:
+        scope = daq["scope_illumination"]
+        if scope != QUEST_SCOPE_ILLUMINATION or any(
+            type(scope[key]) is not int for key in ("delay_from_trigger_us", "width_us")
+        ):
+            raise ValueError("Unqualified paired scope illumination routing or timing")
+        counter = reserve(scope["path_b_counter"], "ctr", "Laser B")
+        pin = reserve(scope["path_b_terminal"], "PFI", "Laser B")
+        if board(counter) != board(encoder) or board(pin) != board(encoder):
+            raise ValueError("Both scope outputs must share the encoder device")
+        rows.append(
+            {"signal": "Laser B (scope only)", "terminal": f"{counter} → {pin}"}
+        )
+        for camera in ("A", "B"):
+            rows.append(
+                {
+                    "signal": f"Camera {camera} global exposure (scope only)",
+                    "terminal": "Timing Out 3",
+                }
+            )
     if native is not None:
         _fields(
             native,
@@ -421,21 +457,18 @@ class SlabInstrument:
                 ):
                     raise ValueError("Indistinguishable timing operating points")
         daq = data["daq"]
-        _fields(
-            daq,
-            (
-                {"devices", "program"}
-                if version == 1
-                else {
-                    "devices",
-                    "encoder_terminal",
-                    "position",
-                    "illumination_line",
-                    "inhibit_line",
-                }
-            ),
-            "daq",
-        )
+        daq_fields = {"devices", "program"}
+        if version == 2:
+            daq_fields = {
+                "devices",
+                "encoder_terminal",
+                "position",
+                "illumination_line",
+                "inhibit_line",
+            }
+            if isinstance(daq, dict) and "scope_illumination" in daq:
+                daq_fields.add("scope_illumination")
+        _fields(daq, daq_fields, "daq")
         if not isinstance(daq["devices"], dict) or not daq["devices"]:
             raise ValueError("NI device identities are required")
         for alias, identity in daq["devices"].items():
@@ -542,6 +575,8 @@ class SlabInstrument:
         source = files("navigate.config").joinpath("slab_instrument_quest_pair.yml")
         template = yaml.safe_load(source.read_text(encoding="utf-8"))
         data = self.to_dict()
+        if "scope_illumination" in data["daq"]:
+            template["daq"]["scope_illumination"] = QUEST_SCOPE_ILLUMINATION
         # Names are installation-specific. Serial/model matching is mandatory
         # in resolved(), and all routing and identity fields remain pinned.
         for alias, identity in template["daq"]["devices"].items():

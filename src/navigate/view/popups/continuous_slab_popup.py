@@ -301,7 +301,7 @@ class ContinuousSlabPopup:
         self.variables["scope_only"] = tk.StringVar(master=frame, value="no")
         self.inputs["scope_only"] = ttk.Checkbutton(
             acquisition,
-            text="I confirm illumination TTL is connected only to the oscilloscope",
+            text="I confirm all illumination outputs are isolated from lasers and wired only to the scope",
             variable=self.variables["scope_only"],
             onvalue="yes",
             offvalue="no",

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil
+from math import ceil, isclose
 from typing import Any, Callable
 
 import numpy as np
@@ -153,6 +153,7 @@ class NIPairExecutor:
         self.armed = False
         self.touched = False
         self.config = program.instrument.to_dict()
+        self.scope = self.config["daq"].get("scope_illumination")
         self.a = self.config["paths"]["path_a"]
         self.b = self.config["paths"]["path_b"]
 
@@ -168,14 +169,31 @@ class NIPairExecutor:
     def _low(self) -> None:
         from nidaqmx.constants import LineGrouping
 
-        task = self._task("low")
-        task.do_channels.add_do_chan(
-            self._route(self.a["trigger"]["line"]),
-            line_grouping=LineGrouping.CHAN_PER_LINE,
-        )
-        if task.write(False, timeout=1) != 1:
-            raise RuntimeError("Camera A trigger low write unconfirmed")
-        self._clear("low")
+        lines = {"low": ("out_a", self.a["trigger"]["line"])}
+        if self.scope:
+            lines.update(
+                low_gate_a=("out_a", self.config["daq"]["illumination_line"]),
+                low_gate_b=(
+                    "gate_b",
+                    self.scope["path_b_terminal"].replace("/PFI", "/port1/line"),
+                ),
+            )
+        errors = []
+        for name, (owner, line) in lines.items():
+            try:
+                if name in self.tasks or owner in self.tasks:
+                    raise RuntimeError("Previous task still reserved")
+                task = self._task(name)
+                task.do_channels.add_do_chan(
+                    self._route(line), line_grouping=LineGrouping.CHAN_PER_LINE
+                )
+                if task.write(False, timeout=1) != 1:
+                    raise RuntimeError("Low write unconfirmed")
+                self._clear(name)
+            except Exception as error:
+                errors.append(f"{line}: {error}")
+        if errors:
+            raise RuntimeError("Cannot set pair lines low: " + ", ".join(errors))
 
     def _clear(self, name: str) -> None:
         """A failed DAQmx clear can lose its handle. Never retry it as proof."""
@@ -210,10 +228,7 @@ class NIPairExecutor:
         from nidaqmx.constants import (
             AcquisitionType,
             Edge,
-            Level,
-            LineGrouping,
             Signal,
-            TaskMode,
             TriggerType,
         )
 
@@ -296,52 +311,99 @@ class NIPairExecutor:
                 arm.dig_edge_edge = Edge.RISING
             self._start_synchronized(task, board)
             self.clocks[key] = task
+        self._arm_outputs(enc)
+        self.armed = True
+
+    def _arm_outputs(self, enc: str) -> None:
+        """Commit every output before starting the encoder-retriggered tasks."""
+        from nidaqmx.constants import AcquisitionType, Level, LineGrouping, TaskMode
+
         a = self._task("out_a")
         a.do_channels.add_do_chan(
             self._route(self.a["trigger"]["line"]),
             line_grouping=LineGrouping.CHAN_PER_LINE,
         )
-        a.timing.cfg_samp_clk_timing(
-            100000, sample_mode=AcquisitionType.FINITE, samps_per_chan=200
-        )
-        wave = np.zeros(200, dtype=np.bool_)
+        samples = 200
+        wave = np.zeros(samples, dtype=np.bool_)
         wave[1:11] = True
-        b = self._task("out_b")
-        ch = b.co_channels.add_co_pulse_chan_time(
-            self._route(self.b["trigger"]["counter"]),
-            idle_state=Level.LOW,
-            initial_delay=self.program.delays_ns[1] * 1e-9,
-            low_time=0.0001,
-            high_time=0.0001,
+        counters = [
+            (
+                "out_b",
+                self.b["trigger"]["counter"],
+                self.b["trigger"]["terminal"],
+                self.program.delays_ns[1] // 1000,
+                100,
+            )
+        ]
+        if self.scope:
+            offset = self.scope["delay_from_trigger_us"]
+            width = self.scope["width_us"]
+            a.do_channels.add_do_chan(
+                self._route(self.config["daq"]["illumination_line"]),
+                line_grouping=LineGrouping.CHAN_PER_LINE,
+            )
+            # One sample clock for camera A and its gate. The counter for B
+            # has its own delay from the same filtered encoder edge.
+            gate = np.zeros_like(wave)
+            first = (self.program.delays_ns[0] // 1000 + offset) // 10
+            gate[first : first + width // 10] = True
+            wave = np.stack((wave, gate))
+            counters.append(
+                (
+                    "gate_b",
+                    self.scope["path_b_counter"],
+                    self.scope["path_b_terminal"],
+                    self.program.delays_ns[1] // 1000 + offset,
+                    width,
+                )
+            )
+        a.timing.cfg_samp_clk_timing(
+            100000, sample_mode=AcquisitionType.FINITE, samps_per_chan=samples
         )
-        ch.co_pulse_term = "/" + self._route(self.b["trigger"]["terminal"])
-        ch.co_enable_initial_delay_on_retrigger = True
-        b.timing.cfg_implicit_timing(
-            sample_mode=AcquisitionType.FINITE, samps_per_chan=1
-        )
-        for task in (a, b):
+
+        def commit(task: Any) -> None:
             start = task.triggers.start_trigger
             start.cfg_dig_edge_start_trig(enc)
             start.retriggerable = True
             start.dig_edge_dig_fltr_min_pulse_width = 5.12e-6
             start.dig_edge_dig_fltr_enable = True
-            if task is a and a.write(wave, auto_start=False) != len(wave):
+            if task is a and a.write(wave, auto_start=False) != samples:
                 raise RuntimeError("Incomplete camera A trigger waveform")
             task.control(TaskMode.TASK_COMMIT)
             if not start.retriggerable or start.dig_edge_src.strip("/") != enc.strip(
                 "/"
             ):
                 raise RuntimeError("Incorrect camera retrigger configuration")
-        if (
-            not ch.co_enable_initial_delay_on_retrigger
-            or abs(ch.co_pulse_time_initial_delay - self.program.delays_ns[1] * 1e-9)
-            > 1e-7
-            or ch.co_pulse_term.strip("/") != self._route(self.b["trigger"]["terminal"])
-        ):
-            raise RuntimeError("Incorrect camera B counter delay or route")
-        b.start()
+
+        commit(a)
+        for name, counter, pin, delay_us, width_us in counters:
+            task = self._task(name)
+            ch = task.co_channels.add_co_pulse_chan_time(
+                self._route(counter),
+                idle_state=Level.LOW,
+                initial_delay=delay_us * 1e-6,
+                low_time=0.0001,
+                high_time=width_us * 1e-6,
+            )
+            ch.co_pulse_term = "/" + self._route(pin)
+            ch.co_enable_initial_delay_on_retrigger = True
+            task.timing.cfg_implicit_timing(
+                sample_mode=AcquisitionType.FINITE, samps_per_chan=1
+            )
+            commit(task)
+            if (
+                not ch.co_enable_initial_delay_on_retrigger
+                or not isclose(
+                    ch.co_pulse_time_initial_delay, delay_us * 1e-6, abs_tol=1e-7
+                )
+                or not isclose(ch.co_pulse_high_time, width_us * 1e-6, abs_tol=1e-7)
+                or ch.co_pulse_idle_state != Level.LOW
+                or ch.co_pulse_term.strip("/") != self._route(pin)
+            ):
+                raise RuntimeError(f"Incorrect {name} counter timing or route")
+        for name, *_ in counters:
+            self.tasks[name].start()
         a.start()
-        self.armed = True
 
     def counts(self) -> dict[str, int]:
         values = {k: int(t.read(timeout=0.1)) for k, t in self.monitors.items()}
@@ -369,6 +431,26 @@ class NIPairExecutor:
         counts = self.counts()
         evidence["timestamp_references"] = dict(self.references)
         evidence["counts"] = counts
+        if self.scope:
+            # These are commanded waveforms. Only an external scope can verify
+            # the delivered gates against the two common integration windows.
+            evidence["programmed_scope_gates"] = {
+                path: dict(
+                    terminal=self._route(line),
+                    delay_from_encoder_us=delay // 1000
+                    + self.scope["delay_from_trigger_us"],
+                    width_us=self.scope["width_us"],
+                    global_exposure_connector=3,
+                )
+                for path, delay, line in zip(
+                    ("path_a", "path_b"),
+                    self.program.delays_ns,
+                    (
+                        self.config["daq"]["illumination_line"],
+                        self.scope["path_b_terminal"],
+                    ),
+                )
+            }
         ticks = {}
         for key, task in self.clocks.items():
             n = task.in_stream.avail_samp_per_chan
@@ -408,7 +490,7 @@ class NIPairExecutor:
 
     def _stop_outputs(self) -> None:
         errors = []
-        for name in ("out_a", "out_b"):
+        for name in ("gate_b", "out_a", "out_b"):
             if name in self.tasks:
                 try:
                     self._clear(name)
@@ -422,14 +504,14 @@ class NIPairExecutor:
         if self.closed:
             return
         errors = []
-        for key in dict.fromkeys(("out_a", "out_b", *reversed(self.tasks))):
+        for key in dict.fromkeys(("gate_b", "out_a", "out_b", *reversed(self.tasks))):
             if key in self.tasks:
                 try:
                     self._clear(key)
                 except Exception as error:
                     errors.append(f"{key}: {error}")
         self.armed = False
-        if self.touched and "out_a" not in self.tasks and "low" not in self.tasks:
+        if self.touched:
             try:
                 self._low()
             except Exception as error:

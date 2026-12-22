@@ -83,6 +83,15 @@ daq:
   encoder_terminal: /waveform/PFI0
   position: {terminal: /counter/PFI39, counter: counter/ctr0, latched_counter: counter/ctr3}
   illumination_line: waveform/port0/line1
+  # Optional scope test only. Disconnect both lasers before enabling.
+  # CH1 = P0.1 (3/36), CH2 = A Timing Out 3 (global exposure).
+  # CH3 = PFI5 (7/41), CH4 = B Timing Out 3 (global exposure).
+  # Both Timing Out 1 monitors stay connected. Both Timing Out 2 stay low.
+  # scope_illumination:
+  #   path_b_counter: waveform/ctr3
+  #   path_b_terminal: /waveform/PFI5
+  #   delay_from_trigger_us: 80
+  #   width_us: 900
   inhibit_line: waveform/port1/line7
 native:
   sync_input: sync/port0/line0

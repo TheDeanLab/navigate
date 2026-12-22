@@ -15,6 +15,9 @@ from navigate.config.slab_instrument import SlabInstrument
 #: Qualified separation in 10 µs NI ticks, relative to camera A's first tick.
 PAIR_PHASE_TICKS = 1042
 
+#: Maximum SYNC lead at the commissioned speed, in 10 µs timestamp ticks.
+PAIR_SYNC_LIMIT_TICKS = 10_000
+
 
 @dataclass(frozen=True)
 class PairProgram:
@@ -91,7 +94,10 @@ def verify_pair_timing(ticks: dict[str, list[int]], frames: int) -> dict[str, An
     # up to the 100 kHz timebase. Early closure gets only one timestamp tick.
     max_lag_ticks = ceil(100_000 * (1000 / 100_000) / 52.5)
     lag_ticks = width - int(t["enc"][-1])
-    if not 0 < t["enc"][0] < 10000 or not -1 <= lag_ticks <= max_lag_ticks:
+    if (
+        not 0 < t["enc"][0] < PAIR_SYNC_LIMIT_TICKS
+        or not -1 <= lag_ticks <= max_lag_ticks
+    ):
         raise RuntimeError(
             "SYNC does not bracket the encoder train at the qualified cadence: "
             f"first edge {t['enc'][0] * 10} µs, trailing lag {lag_ticks * 10} µs "

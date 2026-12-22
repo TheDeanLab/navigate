@@ -1397,6 +1397,44 @@ def test_transition_allows_finite_slow_axis_settling(setup, monkeypatch):
 
 
 @pytest.mark.parametrize("setup", [2000.0], indirect=True)
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_pair_run_in_readback_and_encoder_boundary(setup, direction: int) -> None:
+    """Allow for Tiger rounding and settling without changing the first frame."""
+    from navigate.model.physical_pair import PAIR_APPROACH_LEAD_UM
+
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    motion.approach_lead_um = PAIR_APPROACH_LEAD_UM
+    motion.motion.update(extra_margin_um=10, acceleration_ms=84)
+    sweep = replace(
+        motion.spec.sweep,
+        fast_start_um=0.037,
+        fast_end_um=0.037 + direction * 12.6,
+        speed_um_s=52.5,
+        signed_step_um=direction * 1.4,
+    )
+    motion.spec = replace(motion.spec, sweep=sweep)
+    motion.prepare()
+    program = setup.tiger.prepare_scan.call_args.args[1]
+    assert program.start_mm == pytest.approx(0.000037)
+    assert program.stop_mm == pytest.approx((0.037 + direction * 13.3) / 1000)
+    assert program.expected_encoder_pulses == 10
+    assert program.settling_ms == 2000
+    approach = motion.evidence["fast_approach"]
+    assert approach["run_in_um"] == pytest.approx(109.41)
+    assert approach["requested_lead_um"] == 8
+    assert 8 <= approach["measured_lead_um"] < 8.1
+    assert (sweep.fast_start_um - setup.positions["X"]) * direction > 117.4
+    setup.positions["X"] += direction * 0.3
+    motion.verify_ready()
+    assert 7.7 <= approach["measured_lead_um"] < 7.8
+    motion.motion["extra_margin_um"] = 7.5
+    with pytest.raises(RuntimeError, match="reserved approach margin"):
+        motion.start()
+    setup.scan.start.assert_not_called()
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
 def test_pair_approach_lead_is_bounded_and_preserves_imaging_start(setup):
     motion = setup.session.motion
     motion.approach_lead_um = 2.0

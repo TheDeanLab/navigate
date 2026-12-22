@@ -580,6 +580,10 @@ class ASISlabMotion(SlabMotionSession):
             self._move_position(target, start=start)
         if self.fixed_axes:
             self._settle_pair_approach(target)
+            self.evidence["fast_approach"].update(
+                run_in_um=self.backend._run_in_um(sweep),
+                requested_lead_um=self.approach_lead_um,
+            )
         self._verify_approach()
 
     def _settle_pair_approach(self, target: float) -> None:
@@ -630,6 +634,15 @@ class ASISlabMotion(SlabMotionSession):
                 f"Tiger fast axis is outside its scan approach tolerance: "
                 f"read {position:g} µm, expected {approach['target_um']:g} ± 0.3 µm"
             )
+        if self.fixed_axes and self.approach_lead_um:
+            direction = math.copysign(1, self.spec.sweep.signed_step_um)
+            lead = (
+                direction * (approach["imaging_start_um"] - position)
+                - approach["run_in_um"]
+            )
+            approach["measured_lead_um"] = lead
+            if not 0 < lead <= self.motion["extra_margin_um"]:
+                raise RuntimeError("Tiger readback outside reserved approach margin")
 
     def _verify_stationary(self, timeout: float = 5) -> None:
         deadline, stable, previous = time.monotonic() + timeout, None, None

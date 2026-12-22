@@ -16,7 +16,7 @@ import numpy as np
 from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.devices.camera.hamamatsu_outputs import HamamatsuOutputTriggers
 from navigate.model.devices.camera.slab_hamamatsu import HamamatsuSlabAdapter
-from navigate.model.devices.daq.ni_pair import PairProgram
+from navigate.model.devices.daq.ni_pair import PAIR_SYNC_LIMIT_TICKS, PairProgram
 from navigate.model.devices.stage.slab_asi import ASISlabStageAdapter
 from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 from navigate.model.physical_sweep import MonotonicSweepClock, PhysicalCameraEpoch
@@ -315,6 +315,11 @@ class _Member(PhysicalCameraEpoch):
         return batch
 
 
+#: Additional approach before the Tiger's own ramp. Keep 2 µm of the
+#: qualified 10 µm margin for rounding, settling error and drift.
+PAIR_APPROACH_LEAD_UM = 8.0
+
+
 class PairSession:
     """One common stage/DAQ owner, two separate receipt and disk streams."""
 
@@ -330,10 +335,10 @@ class PairSession:
         self.evidence = {"return_samples": [], "host_stop_issued": False, "cameras": {}}
         self.motion = backend.motion_adapter.create_session(specs, self.evidence)
         self.motion.fixed_axes = True
-        # Leave more than the 0.3 µm positioning tolerance on the run-in
-        # side. Even a small residual correction then follows the scan direction.
-        # The extra travel is inside the existing 10 µm reserved margin.
-        self.motion.approach_lead_um = 2.0
+        # Approach the controller's run-in point in the scan direction.
+        # Keep the encoder boundary and the SCANV settling time unchanged.
+        self.motion.approach_lead_um = PAIR_APPROACH_LEAD_UM
+        self._waiting_for_encoder_since: float | None = None
         # Fast retrace on the loaded Tiger disturbed the fixed Y axis.
         self.motion.retrace_percent = 10.0
         self._check_cancel: Callable[[], None] = lambda: None
@@ -399,6 +404,33 @@ class PairSession:
         self.motion.start()
         self.started = True
 
+    def _check_encoder_start(self, counts: dict[str, int]) -> dict[str, int]:
+        """Stop early if SYNC rises during run-in and no encoder edge follows.
+
+        The first poll after SYNC only starts a lower bound on elapsed time.
+        Require a fresh counter read before aborting. The NI timestamps remain
+        authoritative for validation even if polling misses the entire window.
+        """
+        if not counts["sync"] or counts["enc"]:
+            return counts
+        now = time.monotonic()
+        if self._waiting_for_encoder_since is None:
+            self._waiting_for_encoder_since = now
+            return counts
+        elapsed = now - self._waiting_for_encoder_since
+        if elapsed < PAIR_SYNC_LIMIT_TICKS / 100_000:
+            return counts
+        fresh = self.ni.counts()
+        if fresh["enc"]:
+            return fresh
+        self.counts = fresh
+        self.evidence["counts"] = fresh
+        self.evidence["sync_without_encoder_ms"] = elapsed * 1000
+        raise RuntimeError(
+            f"Tiger SYNC detected at least {elapsed * 1000:.1f} ms ago without "
+            "a first encoder pulse. Check the X approach and ENC_INT_2 signal."
+        )
+
     def collect_status(self, stream: FrameStream, max_frames: int) -> SweepObservation:
         member = self.members.get(stream)
         if member is None:
@@ -407,7 +439,7 @@ class PairSession:
             )
         batch = member.poll(max_frames)
         if self.started and not self.inhibited and not self.natural:
-            counts = self.ni.counts()
+            counts = self._check_encoder_start(self.ni.counts())
             if any(
                 v > (2 if k == "sync" else self.expected) for k, v in counts.items()
             ):

@@ -89,6 +89,36 @@ def test_reject_early_sync_and_short_wrap(ticks):
         verify_pair_timing(ticks, 3)
 
 
+@pytest.mark.parametrize("arrived", [False, True])
+def test_pair_detects_premature_sync_before_imaging(
+    monkeypatch: pytest.MonkeyPatch, arrived: bool
+) -> None:
+    """Do not wait through a two-second run-in with SYNC already high."""
+    session = object.__new__(PairSession)
+    session._waiting_for_encoder_since = None
+    session.ni = Mock()
+    session.evidence = {}
+    now = iter((0.0, 0.099, 0.101))
+    monkeypatch.setattr(
+        "navigate.model.physical_pair.time.monotonic", lambda: next(now)
+    )
+    session._check_encoder_start({"sync": 0, "enc": 0})
+    waiting = {"sync": 1, "enc": 0}
+    assert session._check_encoder_start(waiting) == waiting
+    assert session._check_encoder_start(waiting) == waiting
+    session.ni.counts.assert_not_called()
+    session.ni.counts.return_value = {"sync": 1, "enc": int(arrived)}
+    if arrived:
+        assert session._check_encoder_start(waiting)["enc"] == 1
+        assert not session.evidence
+    else:
+        with pytest.raises(RuntimeError, match="without a first encoder pulse"):
+            session._check_encoder_start(waiting)
+        assert session.evidence["counts"] == session.counts == waiting
+        assert session.evidence["sync_without_encoder_ms"] == pytest.approx(101)
+    session.ni.counts.assert_called_once()
+
+
 def test_shortest_recorded_encoder_interval_preserves_both_gaps(ticks) -> None:
     # The rejected 80-pair reverse run contained a 20.84 ms interval.
     for key in ticks:

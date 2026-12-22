@@ -39,7 +39,10 @@ import pytest
 pytestmark = pytest.mark.integration
 
 MMCORE_PLUGIN_INSTALL_SPEC = (
-    "git+https://github.com/TheDeanLab/navigate-mmcore-plugin.git"
+    # Pin the tested source and let pip retry downloads without a Git subprocess.
+    "https://github.com/TheDeanLab/navigate-mmcore-plugin/archive/"
+    "16caf231654f427d57c877f970f704e01d26bf82.zip"
+    "#sha256=a68420f7a89bd723bd81ce180c89a8117faa4b7b909d31bb20cda64599cd363c"
 )
 MMCORE_PLUGIN_PACKAGE = "navigate_mmcore_plugin"
 MMCORE_PLUGIN_DISPLAY_NAME = "MMCore Plugin"

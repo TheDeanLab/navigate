@@ -3,7 +3,7 @@
 # The interleaved GUI rate is the sum. The operating point is per camera.
 # Output 1 measures any-row exposure. Output 2 must already be low.
 schema_version: 2
-profile_id: quest-cxp-pair-75-v1
+profile_id: quest-cxp-pair-75-v2
 illumination_mode: scope_only
 stage:
   adapter: asi
@@ -71,7 +71,9 @@ interleaving:
   # Only in paired mode, add this fraction of an encoder period to the
   # second path. Leave guard_ns clear between successive exposure windows.
   order: [path_a, path_b]
-  phase_fraction: 0.395625  # 10.55 ms at 37.5 encoder pulses/s
+  # Split the shortest measured 20.84 ms encoder interval evenly. Each
+  # global-reset any-row window lasts about 9.30 ms including readout.
+  phase_fraction: 0.39075  # 10.42 ms at 37.5 encoder pulses/s
   guard_ns: 1000000
 daq:
   devices:

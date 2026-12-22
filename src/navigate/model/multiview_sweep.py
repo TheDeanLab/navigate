@@ -678,6 +678,7 @@ def run_group_attempt(
                 )
             except Exception as exc:
                 cleanup_errors.append(f"finalize_position: {exc}")
+                error = error or cleanup_errors[-1]
                 issue_all("cleanup_failed", cleanup_errors[-1])
             cleanup("restore_polling")
         if session is not None:

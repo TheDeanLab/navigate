@@ -685,6 +685,36 @@ def test_execution_blockers_and_camera_readbacks_are_visible(ui):
     assert not controller.acquire()
 
 
+def test_physical_trigger_separation_comes_from_preview_schedule(ui) -> None:
+    controller, parent, view, _ = ui
+    view.variables["calibration_path"].set("/measured.json")
+    controller.preview()
+    response = preview_response(controller, parent, backend="physical")
+    response["preview"].update(
+        simulation=False,
+        camera_schedule={
+            "aggregate_hz": 75,
+            "per_camera_hz": 37.5,
+            "paths": [
+                {
+                    "view_id": name,
+                    "camera_id": name,
+                    "timing": {"trigger_delay_ns": delay},
+                    "first_group_relative_motion_um": {"1": shift},
+                }
+                for name, delay, shift in (
+                    ("A", 10_000, 0.0),
+                    ("B", 10_430_000, 0.54705),
+                )
+            ],
+        },
+    )
+    controller.handle_status(response)
+    report = view.show_readiness.call_args.args[0]
+    assert "10.42 ms between camera triggers" in report
+    assert "+0.54705 µm" in report
+
+
 def test_synthetic_preflight_or_missing_output_cannot_enable_acquire(ui):
     controller, _parent, _view, _ = ui
     response = ready(ui, output_directory="")

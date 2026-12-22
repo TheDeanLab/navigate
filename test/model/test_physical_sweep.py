@@ -1575,3 +1575,51 @@ def test_approach_does_not_chase_a_persistent_offset(setup):
     with pytest.raises(RuntimeError, match="did not settle"):
         motion._settle_pair_approach(0.0)
     motion._move_position.assert_called_once_with(0.0, start=0.3)
+
+
+def test_interrupted_pair_row_stops_before_restoring_settings(setup) -> None:
+    """Exercise the ASI correction path with an interrupted, busy Y motor."""
+    from navigate.model.physical_pair import PairSession
+
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    motion._claimed = motion._natural = True
+    motion._stage_stopped = motion._stage_restored = True
+    motion.evidence["imaging_row_range_um"] = [0.0, 0.0]
+    setup.positions["Y"] = 0.4
+    setup.tiger._physical_sweep_owner = motion
+    pair = object.__new__(PairSession)
+    pair.motion = motion
+    pair.evidence = motion.evidence
+    pair.inhibited = pair.natural = pair.stopped = pair.stage_restored = True
+    pair.members = {}
+    pair.backend = MagicMock()
+    pair.specs = [setup.session.spec]
+    original = setup.tiger._scan_ack.side_effect
+    busy = False
+
+    def interrupt(axis: str, target: float) -> None:
+        nonlocal busy
+        assert axis == "Y" and target == 0
+        busy = True
+        raise TimeoutError("interrupted while correcting Y")
+
+    def ack(command: str) -> None:
+        nonlocal busy
+        if command == "HALT":
+            busy = False
+        assert not busy
+        original(command)
+
+    setup.tiger.move_axis.side_effect = interrupt
+    setup.tiger._scan_ack.side_effect = ack
+    setup.tiger._scan_exchange.side_effect = lambda cmd, **kw: (
+        ":A B" if busy and cmd == "RS Y?" else setup.exchange(cmd, **kw)
+    )
+    with pytest.raises(TimeoutError, match="correcting Y"):
+        pair.finalize_position(success=True)
+    assert not busy and pair.stopped and pair.stage_restored
+    assert not motion._transition_saved
+    assert motion.evidence["host_stop_issued"]
+    assert setup.exchange("S Y?") == ":A Y=1.34"
+    setup.tiger.move_axis.assert_called_once_with("Y", 0)

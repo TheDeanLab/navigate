@@ -12,6 +12,9 @@ import numpy as np
 
 from navigate.config.slab_instrument import SlabInstrument
 
+#: Qualified separation in 10 µs NI ticks, relative to camera A's first tick.
+PAIR_PHASE_TICKS = 1042
+
 
 @dataclass(frozen=True)
 class PairProgram:
@@ -25,7 +28,7 @@ class PairProgram:
         self.instrument.require_quest_pair()
         if (
             type(self.frames) is not int
-            or self.delays_ns != (10000, 10560000)
+            or self.delays_ns != (10_000, (1 + PAIR_PHASE_TICKS) * 10_000)
             or not 2 <= self.frames <= self.instrument.to_dict()["motion"]["max_frames"]
         ):
             raise ValueError("Unqualified pair count or encoder delay")
@@ -101,18 +104,26 @@ def verify_pair_timing(ticks: dict[str, list[int]], frames: int) -> dict[str, An
     if any(np.any(np.abs(t[k + "e"] - t[k + "x"] - 930) > 5) for k in "AB"):
         raise RuntimeError("Unexpected global-reset any-row window")
     phase = t["Bx"] - t["Ax"]
-    if np.any(np.abs(phase - 1055) > 4):
-        raise RuntimeError("Camera B exposure phase differs from 10.55 ms")
+    if np.any(np.abs(phase - PAIR_PHASE_TICKS) > 4):
+        raise RuntimeError(
+            f"Camera B exposure phase differs from {PAIR_PHASE_TICKS / 100:.2f} ms"
+        )
     ab = t["Bx"] - t["Ae"]
     ba = t["Ax"][1:] - t["Be"][:-1]
     for gaps, source, target, offset in ((ab, "A", "B", 0), (ba, "B", "A", 1)):
         index = int(gaps.argmin())
         if gaps[index] < 100:
+            period = (
+                f", encoder interval {(t['enc'][index + 1] - t['enc'][index]) / 100:.2f} ms"
+                if offset
+                else ""
+            )
             raise RuntimeError(
                 f"Camera exposure gap below 1 ms from {source} frame {index + 1} "
-                f"to {target} frame {index + 1 + offset} ({gaps[index] / 100:.2f} ms)"
+                f"to {target} frame {index + 1 + offset} ({gaps[index] / 100:.2f} ms{period})"
             )
     return dict(
+        encoder_intervals_ms=(np.diff(t["enc"]) / 100).tolist(),
         sync_to_encoder_ms=int(t["enc"][0]) / 100,
         sync_width_ms=width / 100,
         sync_trailing_lag_us=lag_ticks * 10,
@@ -323,7 +334,8 @@ class NIPairExecutor:
                 raise RuntimeError("Incorrect camera retrigger configuration")
         if (
             not ch.co_enable_initial_delay_on_retrigger
-            or abs(ch.co_pulse_time_initial_delay - 0.01056) > 1e-7
+            or abs(ch.co_pulse_time_initial_delay - self.program.delays_ns[1] * 1e-9)
+            > 1e-7
             or ch.co_pulse_term.strip("/") != self._route(self.b["trigger"]["terminal"])
         ):
             raise RuntimeError("Incorrect camera B counter delay or route")

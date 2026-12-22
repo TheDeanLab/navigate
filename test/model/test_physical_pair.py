@@ -35,7 +35,7 @@ def ticks():
         enc=enc,
         **{
             k: [n + delay for n in enc]
-            for k, delay in dict(At=1, Ax=4, Ae=934, Bx=1059, Be=1989).items()
+            for k, delay in dict(At=1, Ax=4, Ae=934, Bx=1046, Be=1976).items()
         },
     )
 
@@ -43,9 +43,9 @@ def ticks():
 def test_exposure_timing_per_pair_and_across_boundary(ticks):
     r = verify_pair_timing(ticks, 3)
     assert r["sync_to_encoder_ms"] == 50
-    assert r["gap_ab_ms"] == [1.25] * 3
-    assert r["gap_ba_ms"] == [6.82, 6.81]
-    assert r["phase_ms"] == [10.55] * 3
+    assert r["gap_ab_ms"] == [1.12] * 3
+    assert r["gap_ba_ms"] == [6.95, 6.94]
+    assert r["phase_ms"] == [10.42] * 3
 
 
 @pytest.mark.parametrize(
@@ -76,13 +76,27 @@ def test_reject_early_sync_and_short_wrap(ticks):
     with pytest.raises(RuntimeError, match="bracket"):
         verify_pair_timing(early, 3)
     for k in ticks:
-        ticks[k][-1] -= 581
+        ticks[k][-1] -= 594
     assert verify_pair_timing(ticks, 3)["gap_ba_ms"][-1] == 1.0
     for k in ticks:
         ticks[k][-1] -= 1
     with pytest.raises(
-        RuntimeError, match=r"gap below 1 ms from B frame 2 to A frame 3 \(0\.99 ms\)"
+        RuntimeError,
+        match=r"gap below 1 ms from B frame 2 to A frame 3 \(0\.99 ms, encoder interval 20\.71 ms\)",
     ):
+        verify_pair_timing(ticks, 3)
+
+
+def test_shortest_recorded_encoder_interval_preserves_both_gaps(ticks) -> None:
+    # The rejected 80-pair reverse run contained a 20.84 ms interval.
+    for key in ticks:
+        ticks[key][-1] -= 582
+    report = verify_pair_timing(ticks, 3)
+    assert report["encoder_intervals_ms"][-1] == 20.84
+    assert report["gap_ab_ms"][-1] == report["gap_ba_ms"][-1] == 1.12
+    for key in ("Bx", "Be"):
+        ticks[key][1] += 13
+    with pytest.raises(RuntimeError, match="phase"):
         verify_pair_timing(ticks, 3)
 
 
@@ -100,9 +114,9 @@ def test_only_exact_profile_and_supported_hardware(instrument):
     with pytest.raises(ValueError, match="Quest pair"):
         SlabInstrument.from_dict(profile).require_quest_pair()
     with pytest.raises(ValueError, match="Unqualified"):
-        PairProgram(instrument, 3, (10000, 10550000))
+        PairProgram(instrument, 3, (10000, 10560000))
     with pytest.raises(ValueError, match="Unqualified"):
-        PairProgram(instrument, 601, (10000, 10560000))
+        PairProgram(instrument, 601, (10000, 10430000))
 
 
 def test_pair_request_checks_wiring_before_backend_or_motion(instrument):
@@ -128,7 +142,7 @@ def test_pair_request_checks_wiring_before_backend_or_motion(instrument):
 
 def executor(instrument):
     return NIPairExecutor(
-        PairProgram(instrument, 3, (10000, 10560000)),
+        PairProgram(instrument, 3, (10000, 10430000)),
         driver=Mock(),
         release_owner=Mock(),
     )
@@ -262,7 +276,7 @@ def test_installed_and_runtime_device_names_are_local(instrument) -> None:
         board["name"] = "installed_" + alias
         inventory.append(dict(board, is_simulated=False, name="actual_" + alias))
     renamed = SlabInstrument.from_dict(data).resolved(inventory)
-    program = PairProgram(renamed, 600, (10000, 10560000))
+    program = PairProgram(renamed, 600, (10000, 10430000))
     assert set(program.resources) == {
         f"actual_{key}/ctr0" for key in data["daq"]["devices"]
     }
@@ -288,7 +302,11 @@ def test_pair_refuses_usb_restart_before_arming(instrument, target) -> None:
             pytest.fail("restart policy must be rejected before camera access")
 
 
-def test_return_failure_rechecks_stage_stop_before_releasing_pair() -> None:
+@pytest.mark.parametrize("operation", ["restore_pair_row", "finalize_position"])
+@pytest.mark.parametrize("failed_stop", [True, False])
+def test_return_failure_rechecks_stage_stop_before_releasing_pair(
+    operation, failed_stop
+) -> None:
     backend = object.__new__(PhysicalPairBackend)
     backend.check_stationary_axes = Mock()
     session = object.__new__(PairSession)
@@ -299,25 +317,38 @@ def test_return_failure_rechecks_stage_stop_before_releasing_pair() -> None:
     session.inhibited = session.natural = True
     session.stopped = session.stage_restored = True
     session.motion = Mock()
-    session.motion.finalize_position.side_effect = RuntimeError("return timeout")
+    getattr(session.motion, operation).side_effect = RuntimeError("return timeout")
     session.specs = [Mock()]
-    session.members = {}
+    camera = Mock(_camera_stopped=True, _camera_restored=True)
+    session.members = {"B": camera}
     session.handles = Mock()
     session.evidence = {}
     session.ni = None
+    if failed_stop:
+        session.motion.stop.side_effect = [RuntimeError("still moving"), None]
     with pytest.raises(RuntimeError, match="return timeout"):
         session.finalize_position(success=True)
-    assert not session.stopped and not session.stage_restored
-    session.motion.stop.side_effect = [RuntimeError("still moving"), None]
-    with pytest.raises(RuntimeError, match="still moving"):
-        backend.recover()
-    session.motion.restore.assert_not_called()
-    session.handles.close.assert_not_called()
+    session.motion.stop.assert_called_once_with(natural=False)
+    assert session.evidence["position_interruption"] == "return timeout"
+    if operation == "restore_pair_row":
+        session.motion.finalize_position.assert_not_called()
+    if failed_stop:
+        assert not session.stopped and not session.stage_restored
+        session.motion.restore.assert_not_called()
+        with pytest.raises(RuntimeError, match="recovery required"):
+            session.restore_polling()
+        session.handles.close.assert_called_once()
+        session.motion.release.assert_not_called()
+    else:
+        assert session.stopped and session.stage_restored
+        session.restore_polling()
     assert backend.recover()
-    assert session.motion.stop.call_count == 2
+    assert backend.recover()
+    assert session.motion.stop.call_count == 1 + int(failed_stop)
     session.motion.restore.assert_called_once()
     session.motion.release.assert_called_once()
-    session.handles.close.assert_called_once()
+    camera.stop_camera.assert_not_called()
+    camera.restore_camera.assert_not_called()
     assert session.restored
 
 
@@ -365,7 +396,7 @@ def test_all_tasks_on_timestamp_boards_reserve_same_reference(instrument) -> Non
             start, "dig_edge_src", terminal
         )
         t.co_channels.add_co_pulse_chan_time.return_value.co_pulse_time_initial_delay = (
-            0.01056
+            0.01043
         )
         return t
 
@@ -397,3 +428,40 @@ def test_sync_end_uses_one_raw_encoder_count(ticks, lag_ticks):
     ticks["Bx"][1] -= 5
     with pytest.raises(RuntimeError, match="phase"):
         verify_pair_timing(ticks, 3)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_profile_delay_matches_daq_and_signed_placement(
+    instrument, direction, tmp_path
+) -> None:
+    from navigate.model.slab_acquisition import _normalize
+    from navigate.model.slab_interleaving import timing_report
+    from navigate.tools.simulate_dual_slab import example_settings
+
+    settings = example_settings(tmp_path, direction=direction)
+    settings.update(
+        backend="physical",
+        instrument=instrument.to_dict(),
+        settling_time_ms=2000,
+        height_mode="list",
+        scope_only=True,
+        native_sync_confirmed=True,
+    )
+    settings["request"]["height_positions_um"] = [0]
+    for view, optics, path in zip(
+        settings["calibration"]["views"],
+        settings["optical_geometry"]["views"],
+        instrument.paths_for("interleaved"),
+    ):
+        view["shape"] = optics["shape"] = path["camera"]["shape"]
+        optics["camera_identity"] = path["camera"]["serial_number"]
+    _, plan = _normalize(settings)
+    paths = timing_report(plan, "interleaved", instrument)["paths"]
+    delays = tuple(path["timing"]["trigger_delay_ns"] for path in paths)
+    assert PairProgram(instrument, plan.sweeps[0].frame_count, delays).delays_ns == (
+        10_000,
+        10_430_000,
+    )
+    assert paths[1]["first_group_relative_motion_um"][str(direction)] == pytest.approx(
+        direction * 0.54705
+    )

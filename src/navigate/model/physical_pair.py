@@ -262,8 +262,13 @@ class PhysicalPairBackend:
                 *[
                     lambda m=m: m.stop_camera(retry_failed=True)
                     for m in session.members.values()
+                    if not m._camera_stopped
                 ],
-                *[m.restore_camera for m in session.members.values()],
+                *[
+                    m.restore_camera
+                    for m in session.members.values()
+                    if not m._camera_restored
+                ],
                 session.restore_daq,
                 session.restore_stage,
                 session.restore_polling,
@@ -459,7 +464,9 @@ class PairSession:
 
     def stop_stage(self) -> None:
         if not self.stopped:
-            self.motion.stop(natural=self.natural)
+            self.motion.stop(
+                natural=self.natural and "position_interruption" not in self.evidence
+            )
             self.stopped = True
             self.evidence["natural_completion"] = self.natural
 
@@ -494,19 +501,37 @@ class PairSession:
             # A return move invalidates the earlier scan-stop acknowledgment.
             # On failure recover() must verify a fresh stop before restoration.
             self.stopped = False
-            self.motion.restore_pair_row()
-            self.backend.check_stationary_axes(self.specs[0].sweep)
-            self.motion.finalize_position(success=True)
-            self.backend.check_stationary_axes(self.specs[0].sweep)
+            try:
+                self.motion.restore_pair_row()
+                self.backend.check_stationary_axes(self.specs[0].sweep)
+                self.motion.finalize_position(success=True)
+                self.backend.check_stationary_axes(self.specs[0].sweep)
+            except Exception as error:
+                # The normal stop/restore sequence preceded this move. Do not
+                # wait for a GUI recovery request while a motor may be busy.
+                self.evidence["position_interruption"] = str(error)
+                try:
+                    self.stop_stage()
+                    self.restore_stage()
+                except Exception as cleanup:
+                    self.evidence["position_cleanup_error"] = str(cleanup)
+                    raise RuntimeError(
+                        f"{error}. Position recovery required: {cleanup}"
+                    ) from error
+                raise
             self.stopped = True
             self.stage_restored = True
 
     def restore_polling(self) -> None:
-        if not self.stage_restored or not all(
-            m._camera_restored for m in self.members.values()
+        # Retire a session-owned secondary DCAM handle as soon as both
+        # cameras are safe, even if the stage still needs explicit recovery.
+        if not all(
+            m._camera_stopped and m._camera_restored for m in self.members.values()
         ):
             raise RuntimeError("Pair recovery required before release")
         self.handles.close()
+        if not self.stage_restored:
+            raise RuntimeError("Pair recovery required before releasing the stage")
         self.motion.release()
         if self.suspended:
             self.backend.resume_polling()

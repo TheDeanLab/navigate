@@ -318,6 +318,12 @@ class ValidatedMixin:
         pass
 
     # Allows a manual check on entered values to be used whenever needed
+    def refresh_validation(self) -> bool:
+        """Refresh error styling without restoring or recording an edit."""
+        valid = self._focusout_validate(event="focusout")
+        self._toggle_error(not valid)
+        return valid
+
     def trigger_focusout_validation(self):
         """Trigger the focusout validation of the widget"""
         valid = self._validate("", "", "", "focusout", "", "")
@@ -547,8 +553,8 @@ class ValidatedEntry(ValidatedMixin, ttk.Entry):
         bool
             True if the proposed is valid, False if not
         """
-        min_val = float(self.min)
-        max_val = float(self.max)
+        min_val = Decimal(str(self.min))
+        max_val = Decimal(str(self.max))
 
         if proposed == "-":
             self._toggle_error(True)
@@ -615,17 +621,17 @@ class ValidatedEntry(ValidatedMixin, ttk.Entry):
             self.error.set("Invalid number string: {}".format(value))
             return False
 
-        # check if there are range limits
-        if min_val == "-Infinity" or max_val == "Infinity":
-            return True
+        if not value.is_finite():
+            self.error.set("A finite value is required")
+            return False
 
         # Checking if greater than minimum
-        if value < float(min_val):
+        if value < Decimal(str(min_val)):
             self.error.set("Value is too low (min {})".format(min_val))
             valid = False
 
         # Checking if less than max
-        if value > float(max_val):
+        if value > Decimal(str(max_val)):
             self.error.set("Value is too high (max {})".format(max_val))
             valid = False
 
@@ -767,8 +773,8 @@ class ValidatedEntry(ValidatedMixin, ttk.Entry):
         """
         value = self.get()
         if value != "":
-            min_val = float(self.min)
-            max_val = float(self.max)
+            min_val = Decimal(str(self.min))
+            max_val = Decimal(str(self.max))
             # Don't add duplicates
             if self.undo_history and self.undo_history[-1] == value:
                 pass

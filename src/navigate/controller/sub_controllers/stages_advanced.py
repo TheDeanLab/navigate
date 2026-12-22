@@ -30,6 +30,7 @@
 
 # Standard Library Imports
 import logging
+import math
 import time
 from tkinter import messagebox
 from typing import Optional, TYPE_CHECKING
@@ -108,9 +109,6 @@ class AdvancedStageParametersController:
         # Add a trace to the microscope dropdown to detect microscope changes.
         self.view.microscope.variable.trace_add("write", self.update_microscope)
 
-        # Configure traces for the widgets in the popup.
-        self._configure_widget_traces()
-
         # Configure traces for closing the window or pressing escape.
         self.view.popup.protocol("WM_DELETE_WINDOW", self.close_popup)
         self.view.popup.bind("<Escape>", lambda event: self.close_popup())
@@ -124,8 +122,33 @@ class AdvancedStageParametersController:
         """This function will let the popup window show in front."""
         self.view.popup.deiconify()
 
-    def save_stage_parameters(self) -> None:
+    def save_stage_parameters(self) -> bool:
         """Save the current stage parameters to the configuration file."""
+
+        # Clicking a ttk button may leave keyboard focus in the edited field.
+        # Read all limits before publishing any of the pending values.
+        pending = {}
+        for key, box in self.view.spinboxes.items():
+            if not key.endswith(("_min", "_max")):
+                continue
+            try:
+                value = float(box.get())
+                if not math.isfinite(value) or not box.refresh_validation():
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid stage limit", f"Check {key} before saving."
+                )
+                return False
+            pending[key] = value
+        for key, low in pending.items():
+            if key.endswith("_min") and low > pending[key[:-4] + "_max"]:
+                messagebox.showerror(
+                    "Invalid stage limits",
+                    f"The minimum for {key[:-4]} exceeds its maximum.",
+                )
+                return False
+        self.stage_dict.update(pending)
 
         # Update the stage dictionary.
         update_config_dict(
@@ -148,6 +171,7 @@ class AdvancedStageParametersController:
 
         # Reinitialize the stage controller with the new configuration and update the stage device.
         self.parent_controller.execute("update_stage_limits", self.current_microscope)
+        return True
 
     def toggle_limits(self, *args) -> None:
         """Toggle the stage limits on or off."""
@@ -273,7 +297,8 @@ class AdvancedStageParametersController:
                 "Wait for the current request or stop/recover hardware homing before closing.",
             )
             return
-        self.save_stage_parameters()
+        if not self.save_stage_parameters():
+            return
         self.view.popup.destroy()
 
         if hasattr(self.parent_controller, "stage_limits_popup_controller"):
@@ -293,8 +318,9 @@ class AdvancedStageParametersController:
             save the previous stage parameters.
         """
         # Save the configuration for the previous microscope before switching.
-        if not in_initialization:
-            self.save_stage_parameters()
+        if not in_initialization and not self.save_stage_parameters():
+            self.view.microscope.set(self.current_microscope)
+            return
 
         # Get the current microscope from the dropdown.
         self.current_microscope = self.view.microscope.get()
@@ -360,7 +386,12 @@ class AdvancedStageParametersController:
                 del self.stage_dict[axis]
             return
 
-        value = int(float(value))
+        try:
+            value = float(value)
+        except ValueError:
+            return
+        if not math.isfinite(value):
+            return
 
         # Update our local stage dictionary with the new value.
         self.stage_dict[axis] = value

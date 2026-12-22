@@ -59,7 +59,9 @@ def test_checkbox_driver_and_saved_bounds_agree_after_save(
         configuration_controller=SimpleNamespace(
             microscope_name="test", update_configuration=Mock()
         ),
-        stage_controller=SimpleNamespace(stage_limits=True, initialize=Mock()),
+        stage_controller=SimpleNamespace(
+            stage_limits=True, initialize=Mock(), refresh_position_limits=Mock()
+        ),
         channels_tab_controller=SimpleNamespace(update_stack_position_limits=Mock()),
         _refresh_autofocus_bounds=Mock(),
         threads_pool=SimpleNamespace(createThread=submit),
@@ -75,7 +77,11 @@ def test_checkbox_driver_and_saved_bounds_agree_after_save(
     popup.current_microscope = "test"
     popup.stage_dict = {**stage.stage_configuration, "z_min": -5, "z_max": 5}
     popup.view = SimpleNamespace(
-        enable_stage_limits_var=tk.BooleanVar(master=tk.Tcl(), value=enabled)
+        spinboxes={
+            "z_min": Mock(get=Mock(return_value="-5")),
+            "z_max": Mock(get=Mock(return_value="5.9")),
+        },
+        enable_stage_limits_var=tk.BooleanVar(master=tk.Tcl(), value=enabled),
     )
 
     popup.toggle_limits()
@@ -83,10 +89,31 @@ def test_checkbox_driver_and_saved_bounds_agree_after_save(
     popup.save_stage_parameters()
     flush()
 
+    parent.stage_controller.refresh_position_limits.assert_called_once_with()
     assert popup.view.enable_stage_limits_var.get() is enabled
     assert parent.stage_controller.stage_limits is enabled
     assert stage.stage_limits is enabled
     assert configuration["experiment"]["StageParameters"]["limits"] is enabled
-    assert (stage.z_min, stage.z_max) == (-5, 5)
+    assert (stage.z_min, stage.z_max) == (-5, 5.9)
     assert stage.get_abs_position("z", 6) == (-1e50 if enabled else 6)
     assert Path(parent.configuration_path).exists()
+
+
+@pytest.mark.parametrize("bad_min", ["nan", "-", "8.5"])
+def test_invalid_pending_limit_blocks_save(bad_min, monkeypatch):
+    popup = AdvancedStageParametersController.__new__(AdvancedStageParametersController)
+    popup.stage_dict = {"x_min": -5, "x_max": 5}
+    popup.view = SimpleNamespace(
+        spinboxes={
+            "x_min": Mock(get=Mock(return_value=bad_min)),
+            "x_max": Mock(get=Mock(return_value="5.0")),
+        }
+    )
+    warning = Mock()
+    monkeypatch.setattr(
+        "navigate.controller.sub_controllers.stages_advanced.messagebox.showerror",
+        warning,
+    )
+    assert not popup.save_stage_parameters()
+    warning.assert_called_once()
+    assert popup.stage_dict == {"x_min": -5, "x_max": 5}

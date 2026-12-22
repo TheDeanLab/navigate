@@ -1677,6 +1677,7 @@ class Controller:
 
         elif command == "stage_limits":
             self.stage_controller.stage_limits = args[0]
+            self.stage_controller.refresh_position_limits()
             self.configuration["experiment"]["StageParameters"]["limits"] = args[0]
             self.channels_tab_controller.update_stack_position_limits()
             self._refresh_autofocus_bounds()

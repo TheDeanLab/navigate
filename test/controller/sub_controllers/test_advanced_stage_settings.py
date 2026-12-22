@@ -61,6 +61,7 @@ def test_stage_save_reload_preserves_optical_metadata_and_preload(
             configuration_controller=SimpleNamespace(update_configuration=MagicMock()),
             execute=MagicMock(),
         )
+        controller.view = SimpleNamespace(spinboxes={})
         controller.current_microscope = "scope"
         controller.stage_dict = {"x_min": -123.4, "x_max": 234.5}
         for _ in range(2):
@@ -116,8 +117,8 @@ def test_limit_edit_immediately_refreshes_open_autofocus_popup(
 
     controller.update_spinboxes("f_max")
 
-    assert controller.stage_dict["f_max"] == 1234
-    assert stage_configuration["f_max"] == 1234
+    assert controller.stage_dict["f_max"] == 1234.5
+    assert stage_configuration["f_max"] == 1234.5
     refresh_bounds.assert_called_once_with()
 
 
@@ -149,6 +150,7 @@ def test_save_stage_parameters_writes_to_parent_configuration_path(
 
     controller.parent_controller = dummy_controller
     controller.current_microscope = microscope_name
+    controller.view = SimpleNamespace(spinboxes={})
     controller.stage_dict = dummy_controller.configuration["configuration"][
         "microscopes"
     ][microscope_name]["stage"].copy()

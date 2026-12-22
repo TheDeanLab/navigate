@@ -42,7 +42,11 @@ from navigate.model.devices.camera.frame_receipts import (
     CameraReceiptState,
     FrameReceiptCapabilities,
 )
-from navigate.model.devices.camera.quest_slab import QUEST_PROPERTIES, QuestReadbacks
+from navigate.model.devices.camera.quest_slab import (
+    DCAMRestartRefused,
+    QUEST_PROPERTIES,
+    QuestReadbacks,
+)
 from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 
 # Logger Setup
@@ -1044,7 +1048,9 @@ class DCAM:
         Refuse a reset while other cameras use the shared DCAM runtime.
         """
         if camReg.numCameras != 1:
-            raise RuntimeError("DCAM reinitialization requires the only open camera.")
+            raise DCAMRestartRefused(
+                "DCAM reinitialization requires the only open camera."
+            )
         names = [
             "sensor_mode",
             "readout_speed",

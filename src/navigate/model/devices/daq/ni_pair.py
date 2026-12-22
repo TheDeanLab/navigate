@@ -123,6 +123,7 @@ class NIPairExecutor:
         self.tasks: dict[str, Any] = {}
         self.monitors: dict[str, Any] = {}
         self.clocks: dict[str, Any] = {}
+        self.references: dict[str, str] = {}
         self.closed = False
         self.armed = False
         self.touched = False
@@ -164,6 +165,21 @@ class NIPairExecutor:
             raise
         del self.tasks[name]
 
+    def _start_synchronized(self, task: Any, board: str) -> None:
+        """Discipline both local timebases before comparing across boards."""
+        # Arming on the same SYNC aligns the origins, but free-running clocks
+        # drift apart enough to exceed the phase tolerance over 600 pairs.
+        task.timing.ref_clk_src = "PXIe_Clk100"
+        task.timing.ref_clk_rate = 100_000_000
+        task.start()
+        reference = task.timing.ref_clk_src
+        if (
+            reference.strip("/") not in ("PXIe_Clk100", f"{board}/PXIe_Clk100")
+            or task.timing.ref_clk_rate != 100_000_000
+        ):
+            raise RuntimeError(f"Unconfirmed PXIe_Clk100 reference on {board}")
+        self.references[board] = reference
+
     def arm(self) -> None:
         """Arm feedback and timestamp tasks before enabling either retrigger."""
         from nidaqmx.constants import (
@@ -202,7 +218,13 @@ class NIPairExecutor:
                 ch.ci_count_edges_dig_fltr_enable = True
             if ch.ci_count_edges_term.strip("/") != self._route(route["terminal"]):
                 raise RuntimeError(f"Incorrect monitor terminal for {key}")
-            task.start()
+            # DAQmx reserves the reference per board, including on-demand counters.
+            if key == "filtered":
+                task.start()
+            else:
+                self._start_synchronized(
+                    task, self._route(route["counter"]).split("/")[0]
+                )
             self.monitors[key] = task
         native = self.config["native"]
         sync = self._task("row")
@@ -217,7 +239,7 @@ class NIPairExecutor:
         sync.export_signals.export_signal(
             Signal.CHANGE_DETECTION_EVENT, "/" + self._route(native["export_terminal"])
         )
-        sync.start()
+        self._start_synchronized(sync, line.split("/")[0])
         # Counter inputs latch 100 kHz ticks relative to the same SYNC rise.
         # B's spare trigger latch is used for the falling exposure edge.
         for key, counter, source in [
@@ -247,7 +269,7 @@ class NIPairExecutor:
                 arm.trig_type = TriggerType.DIGITAL_EDGE
                 arm.dig_edge_src = f"/{board}/PXI_Trig0"
                 arm.dig_edge_edge = Edge.RISING
-            task.start()
+            self._start_synchronized(task, board)
             self.clocks[key] = task
         a = self._task("out_a")
         a.do_channels.add_do_chan(
@@ -304,6 +326,7 @@ class NIPairExecutor:
         """Stop triggers, verify the final count and persist the measured gaps."""
         self._stop_outputs()
         counts = self.counts()
+        evidence["timestamp_references"] = dict(self.references)
         evidence["counts"] = counts
         ticks = {}
         for key, task in self.clocks.items():

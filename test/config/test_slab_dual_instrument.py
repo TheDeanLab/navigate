@@ -168,3 +168,22 @@ def test_malformed_profiles_rejected_offline(
     target[keys[-1]] = value
     with pytest.raises((ValueError, TypeError)):
         SlabInstrument.from_dict(profile)
+
+
+def test_preload_dedicated_pair_requires_dual_schema(profile) -> None:
+    legacy = (
+        Path(__file__).parents[2] / "src/navigate/config/slab_instrument_example.yml"
+    )
+    config = {
+        "configuration": {
+            "microscopes": {
+                "pair": {"continuous_slab_pair": profile},
+                "bad": {"continuous_slab_pair": yaml.safe_load(legacy.read_bytes())},
+            }
+        }
+    }
+    report = PreloadReport()
+    validate_slab_instruments(SimpleNamespace(configuration=config, report=report))
+    assert len(report.issues) == 1
+    assert report.issues[0].path == "configuration.microscopes.bad.continuous_slab_pair"
+    assert report.issues[0].fatal

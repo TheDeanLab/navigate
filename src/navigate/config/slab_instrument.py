@@ -527,6 +527,13 @@ class SlabInstrument:
             raise ValueError("Select path_a, path_b or interleaved")
         return tuple(data["paths"][key] for key in names)
 
+    @classmethod
+    def from_pair_dict(cls, data: dict[str, Any]) -> SlabInstrument:
+        """Validate a dedicated pair profile offline, including its schema."""
+        profile = cls.from_dict(data)
+        profile.paths_for("interleaved")
+        return profile
+
     def require_quest_pair(self) -> None:
         """Restrict physical pairing to the commissioned wiring and timing."""
         from importlib.resources import files
@@ -534,7 +541,13 @@ class SlabInstrument:
 
         source = files("navigate.config").joinpath("slab_instrument_quest_pair.yml")
         template = yaml.safe_load(source.read_text(encoding="utf-8"))
-        if self.to_dict() != template:
+        data = self.to_dict()
+        # Names are installation-specific. Serial/model matching is mandatory
+        # in resolved(), and all routing and identity fields remain pinned.
+        for alias, identity in template["daq"]["devices"].items():
+            if alias in data["daq"]["devices"]:
+                identity["name"] = data["daq"]["devices"][alias]["name"]
+        if data != template:
             raise ValueError(
                 "Other dual-path profiles are synthetic only. Install the qualified Quest pair profile."
             )

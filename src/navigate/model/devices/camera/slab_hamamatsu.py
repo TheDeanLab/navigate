@@ -8,6 +8,7 @@ from typing import Any
 from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.slab_device_interfaces import SlabCameraAdapter, SlabCameraCapture
 from navigate.model.devices.camera.hamamatsu_outputs import HamamatsuOutputTriggers
+from navigate.model.devices.camera.quest_slab import DCAMRestartRefused
 from navigate.model.sweep_contract import SweepSpec
 
 
@@ -96,10 +97,15 @@ class HamamatsuSlabCapture(SlabCameraCapture):
             # The existing Quest USB restart workaround must run BEFORE receipt
             # arming, while the shared controller has no active SDK buffers.
             # Starting directly on DCAM otherwise bypasses the wrapper's hook.
-            self._camera_restart_failed = True
-            if dcam.reinitialize() is not True:
-                raise RuntimeError("Quest DCAM restart did not confirm restoration")
-            self._camera_restart_failed = False
+            try:
+                if dcam.reinitialize() is not True:
+                    raise RuntimeError("Quest DCAM restart did not confirm restoration")
+            except DCAMRestartRefused:
+                # The shared-runtime guard refused before changing the camera.
+                raise
+            except BaseException:
+                self._camera_restart_failed = True
+                raise
             self.evidence["camera_reinitialized_before_arming"] = True
         fields = (
             "trigger_source",

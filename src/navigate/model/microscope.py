@@ -231,7 +231,13 @@ class Microscope:
                 continue
             # DAQ and stage devices are handled separately; continuous_slab is
             # an acquisition profile, not a device.
-            if device_name in ["daq", "stage", "continuous_slab"]:
+            if device_name in [
+                "daq",
+                "stage",
+                "continuous_slab",
+                "continuous_slab_pair",
+                "slab_optical_geometry",
+            ]:
                 continue
             is_plugin = False
             device_connection = None

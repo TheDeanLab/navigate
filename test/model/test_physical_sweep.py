@@ -1413,3 +1413,19 @@ def test_pair_approach_lead_is_bounded_and_preserves_imaging_start(setup):
         motion.poll_idle()
     setup.positions["Y"] = sweep.slow_um
     cleanup(setup.session)
+
+
+def test_refused_shared_dcam_restart_leaves_recovery_possible(setup) -> None:
+    from navigate.model.devices.camera.quest_slab import DCAMRestartRefused
+
+    setup.camera.camera_parameters = {"reinitialize_on_restart": True}
+    setup.camera._capture_started_before = True
+    setup.dcam.reinitialize.side_effect = DCAMRestartRefused("other camera open")
+    session = setup.session
+    session.prepare()
+    with pytest.raises(DCAMRestartRefused):
+        session.arm_camera()
+    setup.camera.arm_frame_receipts.assert_not_called()
+    session.stop_camera()
+    session.restore_camera()
+    assert session._camera_restored

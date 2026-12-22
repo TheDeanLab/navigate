@@ -232,3 +232,137 @@ def test_pair_ingests_final_counts_independently_and_routes_pixels():
     session.copy_frame(receipt, target)
     session.members[b]._camera.copy_frame.assert_called_once_with(receipt, target)
     session.members[a]._camera.copy_frame.assert_not_called()
+
+
+def test_installed_and_runtime_device_names_are_local(instrument) -> None:
+    data = instrument.to_dict()
+    inventory = []
+    for alias, board in data["daq"]["devices"].items():
+        board["name"] = "installed_" + alias
+        inventory.append(dict(board, is_simulated=False, name="actual_" + alias))
+    renamed = SlabInstrument.from_dict(data).resolved(inventory)
+    program = PairProgram(renamed, 600, (10000, 10560000))
+    assert set(program.resources) == {
+        f"actual_{key}/ctr0" for key in data["daq"]["devices"]
+    }
+    data["daq"]["devices"]["sync"]["serial_number"] += 1
+    with pytest.raises(ValueError, match="Quest pair"):
+        SlabInstrument.from_dict(data).require_quest_pair()
+
+
+@pytest.mark.parametrize("target", ["A", "B"])
+def test_pair_refuses_usb_restart_before_arming(instrument, target) -> None:
+    backend = object.__new__(PhysicalPairBackend)
+    backend.paths = instrument.paths_for("interleaved")
+    backend.camera, other = [
+        SimpleNamespace(
+            camera_controller=SimpleNamespace(_serial_number=identity),
+            camera_parameters={"reinitialize_on_restart": target == key},
+        )
+        for key, identity in (("A", "PHX3"), ("B", "PHX2"))
+    ]
+    backend.other_cameras = [] if target == "A" else [other]
+    with pytest.raises(ValueError, match=f"Camera {target}.*reinitialize_on_restart"):
+        with backend.cameras():
+            pytest.fail("restart policy must be rejected before camera access")
+
+
+def test_return_failure_rechecks_stage_stop_before_releasing_pair() -> None:
+    backend = object.__new__(PhysicalPairBackend)
+    backend.check_stationary_axes = Mock()
+    session = object.__new__(PairSession)
+    backend.sessions = [session]
+    session.backend = backend
+    session.restored = False
+    session.suspended = False
+    session.natural = session.stopped = session.stage_restored = True
+    session.motion = Mock()
+    session.motion.finalize_position.side_effect = RuntimeError("return timeout")
+    session.specs = [Mock()]
+    session.members = {}
+    session.handles = Mock()
+    session.evidence = {}
+    session.ni = None
+    with pytest.raises(RuntimeError, match="return timeout"):
+        session.finalize_position(success=True)
+    assert not session.stopped and not session.stage_restored
+    session.motion.stop.side_effect = [RuntimeError("still moving"), None]
+    with pytest.raises(RuntimeError, match="still moving"):
+        backend.recover()
+    session.motion.restore.assert_not_called()
+    session.handles.close.assert_not_called()
+    assert backend.recover()
+    assert session.motion.stop.call_count == 2
+    session.motion.restore.assert_called_once()
+    session.motion.release.assert_called_once()
+    session.handles.close.assert_called_once()
+    assert session.restored
+
+
+@pytest.mark.parametrize(
+    "reference,rate",
+    [
+        ("/Board/PXIe_Clk100", 1e8),
+        ("PXIe_Clk100", 1e8),
+        ("/Board/None", 0),
+        ("/Other/PXIe_Clk100", 1e8),
+        ("PXIe_Clk100", 1e7),
+    ],
+)
+def test_pair_timestamp_needs_verified_chassis_reference(
+    instrument, reference, rate
+) -> None:
+    ni = executor(instrument)
+    task = Mock()
+
+    def commit() -> None:
+        assert task.timing.ref_clk_src == "PXIe_Clk100"
+        assert task.timing.ref_clk_rate == 100_000_000
+        task.timing.ref_clk_src = reference
+        task.timing.ref_clk_rate = rate
+
+    task.start.side_effect = commit
+    if reference in ("/Board/PXIe_Clk100", "PXIe_Clk100") and rate == 1e8:
+        ni._start_synchronized(task, "Board")
+        assert ni.references == {"Board": reference}
+    else:
+        with pytest.raises(RuntimeError, match="PXIe_Clk100"):
+            ni._start_synchronized(task, "Board")
+        assert not ni.references
+
+
+def test_all_tasks_on_timestamp_boards_reserve_same_reference(instrument) -> None:
+    """Even on-demand edge monitors reserve their board's clock in DAQmx."""
+    ni = executor(instrument)
+
+    def task() -> Mock:
+        t = Mock()
+        t.write.side_effect = lambda data, **kwargs: 1 if data is False else len(data)
+        start = t.triggers.start_trigger
+        start.cfg_dig_edge_start_trig.side_effect = lambda terminal: setattr(
+            start, "dig_edge_src", terminal
+        )
+        t.co_channels.add_co_pulse_chan_time.return_value.co_pulse_time_initial_delay = (
+            0.01056
+        )
+        return t
+
+    ni.ni.Task.side_effect = task
+    ni.arm()
+    try:
+        assert len(ni.references) == 2
+        for key in (
+            "row",
+            "enc",
+            "At",
+            "Ax",
+            "Bt",
+            "Bx",
+            *("ticks_" + k for k in ("enc", "At", "Ax", "Ae", "Bx", "Be", "sync")),
+        ):
+            active = ni.tasks[key]
+            active.start.assert_called_once()
+            assert active.timing.ref_clk_src == "PXIe_Clk100"
+            assert active.timing.ref_clk_rate == 100_000_000
+    finally:
+        ni.close()

@@ -16,6 +16,7 @@ def editor() -> Configurator:
     value.root = MagicMock()
     value.view = MagicMock()
     value.slab_profiles = {}
+    value.slab_pair_profiles = {}
     value.slab_optics = {}
     value.microscope_buttons = {"Scope": MagicMock(), "Other": MagicMock()}
     value.microscope_devices = {"Scope": [], "Other": []}
@@ -107,3 +108,30 @@ def test_export_rejects_invalid_optics_instead_of_dropping_them():
     value.slab_optics["Scope"] = {}
     with pytest.raises(ValueError, match="Optical geometry"):
         value.build_configuration()
+
+
+def test_pair_roundtrip_rename_and_removal_preserve_single_profile() -> None:
+    from importlib.resources import files
+
+    value = editor()
+    config = {
+        key: yaml.safe_load(
+            files("navigate.config")
+            .joinpath(f"slab_instrument_{name}.yml")
+            .read_bytes()
+        )
+        for key, name in (
+            ("continuous_slab", "example"),
+            ("continuous_slab_pair", "quest_pair"),
+        )
+    }
+    value.load_microscope_devices("Scope", deepcopy(config))
+    value.load_device_from_configuration.assert_not_called()
+    assert value.build_configuration()["microscopes"]["Scope"] == config
+    value.rename_dialog = MagicMock()
+    value.rename_dialog.name_var.get.return_value = "Renamed"
+    value.confirm_microscope_rename()
+    assert value.build_configuration()["microscopes"]["Renamed"] == config
+    value.context_microscope_name = "Renamed"
+    value.delete_microscope()
+    assert value.slab_pair_profiles == {}

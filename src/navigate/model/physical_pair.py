@@ -93,6 +93,18 @@ class PhysicalPairBackend:
         self.plan: SlabPlan | None = None
         self.clock = MonotonicSweepClock()
 
+    @staticmethod
+    def _check_restart_policy(camera: Any, name: str) -> None:
+        """Refuse the single-camera USB reset workaround before either arm."""
+        if (
+            getattr(camera, "camera_parameters", {}).get("reinitialize_on_restart")
+            is True
+        ):
+            raise ValueError(
+                f"Camera {name} has reinitialize_on_restart enabled. "
+                "Disable this single-camera USB workaround for paired DCAM acquisition."
+            )
+
     @contextmanager
     def cameras(self) -> Iterator[list[HamamatsuSlabAdapter]]:
         """Reuse existing devices and close only a handle opened by this session."""
@@ -100,6 +112,7 @@ class PhysicalPairBackend:
             active = self.camera.camera_controller
             if active._serial_number != self.paths[0]["camera"]["serial_number"]:
                 raise ValueError("Active camera must be A (PHX3)")
+            self._check_restart_policy(self.camera, "A")
             candidates = [
                 c
                 for c in self.other_cameras
@@ -125,6 +138,7 @@ class PhysicalPairBackend:
                 candidates.append(_SecondaryCamera(dcam))
             if len(candidates) != 1:
                 raise ValueError("Camera B must have a unique DCAM handle")
+            self._check_restart_policy(candidates[0], "B")
             adapters = []
             for name, camera, board in zip(
                 ("path_a", "path_b"),
@@ -466,7 +480,11 @@ class PairSession:
         if success and self.natural:
             self.backend.check_stationary_axes(self.specs[0].sweep)
             self.stage_restored = False
+            # A return move invalidates the earlier scan-stop acknowledgment.
+            # On failure recover() must verify a fresh stop before restoration.
+            self.stopped = False
             self.motion.finalize_position(success=True)
+            self.stopped = True
             self.stage_restored = True
 
     def restore_polling(self) -> None:

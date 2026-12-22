@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import hashlib
 import threading
@@ -67,7 +67,12 @@ def setup(monkeypatch, request):
     }
     manual_inputs = {axis: 0 for axis in "XYZ"}
 
+    retrace = 67.0
+
     def acknowledge(command):
+        nonlocal retrace
+        if command.startswith("1SCANR R="):
+            retrace = float(command.split("=")[1])
         if command.startswith("J "):
             manual_inputs[command[2]] = int(command.split("=")[1])
         elif command.startswith("S "):
@@ -92,6 +97,8 @@ def setup(monkeypatch, request):
             return ":A N"
         if command.startswith("INFO "):
             return "enc_backlash: 0\nenc_overshoot: 0"
+        if command == "1SCANR R?":
+            return f":A R={retrace}"
         if command == "1SCANV T?":
             return ":A T=0"
         return ":A X=0"
@@ -1399,9 +1406,11 @@ def test_pair_approach_lead_is_bounded_and_preserves_imaging_start(setup):
     program = setup.tiger.prepare_scan.call_args.args[1]
     sweep = setup.session.spec.sweep
     assert program.start_mm == pytest.approx(sweep.fast_start_um / 1000)
-    assert abs(setup.positions["X"] - sweep.fast_start_um) == pytest.approx(
-        motion.backend._run_in_um(sweep) + 2
+    lead = abs(setup.positions["X"] - sweep.fast_start_um) - motion.backend._run_in_um(
+        sweep
     )
+    assert 2 <= lead < 2.1
+    assert round(setup.positions["X"], 1) == setup.positions["X"]
     motion.approach_lead_um = 11
     with pytest.raises(ValueError, match="reserved margin"):
         motion._position_for_scan()
@@ -1411,6 +1420,17 @@ def test_pair_approach_lead_is_bounded_and_preserves_imaging_start(setup):
     setup.positions["Y"] = sweep.slow_um + 1.2
     with pytest.raises(RuntimeError, match="Fixed Y"):
         motion.poll_idle()
+    with pytest.raises(RuntimeError, match="Fixed Y"):
+        motion.poll_idle(imaging=True)
+    assert motion.poll_idle(retracing=True)
+    with patch.object(
+        motion.backend, "_limits", return_value=(sweep.slow_um - 1, sweep.slow_um + 1)
+    ):
+        with pytest.raises(RuntimeError, match="calibrated stage limits"):
+            motion.poll_idle(retracing=True)
+    setup.positions["Y"] = sweep.slow_um + 1.6
+    with pytest.raises(RuntimeError, match="Fixed Y"):
+        motion.poll_idle(retracing=True)
     setup.positions["Y"] = sweep.slow_um
     cleanup(setup.session)
 
@@ -1429,3 +1449,129 @@ def test_refused_shared_dcam_restart_leaves_recovery_possible(setup) -> None:
     session.stop_camera()
     session.restore_camera()
     assert session._camera_restored
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+def test_pair_retrace_verified_and_restored_on_start_failure(setup):
+    motion = setup.session.motion
+    motion.retrace_percent = 10.0
+    setup.session.prepare()
+    assert setup.exchange("1SCANR R?") == ":A R=10.0"
+    setup.tiger._scan_ack("1SCANR R=55")
+    with pytest.raises(RuntimeError, match="retrace changed"):
+        motion.start()
+    setup.scan.start.assert_not_called()
+    cleanup(setup.session)
+    assert setup.exchange("1SCANR R?") == ":A R=67.0"
+    assert motion.evidence["retrace_percent"]["restored"] == 67
+
+
+def test_retrace_restore_retry_after_lost_ack(setup):
+    motion = setup.session.motion
+    motion.retrace_percent = 10.0
+    setup.session.prepare()
+    motion.stop(natural=False)
+    ack = setup.tiger._scan_ack.side_effect
+
+    def fail_restore(command):
+        if command.startswith("1SCANR R=67"):
+            raise TimeoutError("lost ack")
+        ack(command)
+
+    setup.tiger._scan_ack.side_effect = fail_restore
+    with pytest.raises(TimeoutError, match="lost ack"):
+        motion.restore()
+    assert not motion._stage_restored
+    setup.tiger._scan_ack.side_effect = ack
+    motion.restore()
+    assert setup.exchange("1SCANR R?") == ":A R=67.0"
+
+
+@pytest.mark.parametrize("delta", [0.3, 0.6])
+def test_pair_drift_only_corrected_before_preparation(setup, delta):
+    motion = setup.session.motion
+    motion.evidence["fast_approach"] = {}
+    setup.positions["X"] = delta
+    if delta > 0.5:
+        with pytest.raises(RuntimeError, match="correction window"):
+            motion._settle_pair_approach(0.0)
+        setup.tiger.move_axis.assert_not_called()
+    else:
+        motion._settle_pair_approach(0.0)
+        setup.tiger.move_axis.assert_called_once_with("X", 0.0)
+        assert motion.evidence["fast_approach"]["corrections"] == 1
+        motion.evidence["fast_approach"]["target_um"] = 0.0
+        setup.positions["X"] = 0.4
+        with pytest.raises(RuntimeError, match="approach tolerance"):
+            motion._verify_approach()
+        assert setup.tiger.move_axis.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "drift,samples,allow",
+    [
+        (0.4, [0.0, 0.1], True),
+        (-0.5, [-0.2, 0.0], True),
+        (0.6, [0.0, 0.0], False),
+        (0.4, None, False),
+        (0.4, [-0.4, 0.2], False),
+    ],
+)
+def test_retrace_correction_only_after_clean_stationary_row(
+    setup, drift, samples, allow
+):
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    motion._claimed = motion._natural = True
+    motion._stage_stopped = motion._stage_restored = True
+    target = motion.spec.sweep.slow_um
+    setup.positions["Y"] = target + drift
+    setup.positions["Z"] = motion.spec.sweep.height_um
+    if samples:
+        motion.evidence["imaging_row_range_um"] = [
+            target + offset for offset in samples
+        ]
+    if allow:
+        motion.restore_pair_row()
+        setup.tiger.move_axis.assert_called_once_with("Y", target * 10)
+        assert motion.evidence["transitions"][-1]["speed_mm_s"] == 0.010
+        assert not motion._transition_saved
+        assert motion._stage_restored
+    else:
+        with pytest.raises(RuntimeError, match="drift"):
+            motion.restore_pair_row()
+        setup.tiger.move_axis.assert_not_called()
+
+
+def test_retrace_correction_refuses_unstopped_or_changed_height(setup):
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    with pytest.raises(RuntimeError, match="stopped"):
+        motion.restore_pair_row()
+    motion._claimed = motion._natural = True
+    motion._stage_stopped = motion._stage_restored = True
+    setup.positions["Z"] = motion.spec.sweep.height_um + 0.4
+    with pytest.raises(ValueError, match="Height changed"):
+        motion.restore_pair_row()
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_approach_cancels_before_micro_correction(setup):
+    motion = setup.session.motion
+    motion.evidence["fast_approach"] = {}
+    setup.positions["X"] = 0.3
+    check = MagicMock(side_effect=[None, RuntimeError("cancelled")])
+    motion.set_cancel_check(check)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        motion._settle_pair_approach(0.0)
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_approach_does_not_chase_a_persistent_offset(setup):
+    motion = setup.session.motion
+    motion.evidence["fast_approach"] = {}
+    setup.positions["X"] = 0.3
+    motion._move_position = MagicMock()
+    with pytest.raises(RuntimeError, match="did not settle"):
+        motion._settle_pair_approach(0.0)
+    motion._move_position.assert_called_once_with(0.0, start=0.3)

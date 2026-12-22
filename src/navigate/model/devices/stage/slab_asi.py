@@ -353,6 +353,8 @@ class ASISlabMotion(SlabMotionSession):
         self._transition_saved = {}
         self.fixed_axes = False
         self.approach_lead_um = 0.0
+        self.retrace_percent: float | None = None
+        self._saved_retrace: float | None = None
         self._manual_inputs_saved: dict[str, int] = {}
         self._check_cancel = lambda: None
         self.allow_return = False
@@ -509,6 +511,13 @@ class ASISlabMotion(SlabMotionSession):
         low, high = sorted((sweep.fast_start_um, end))
         if low - margin_um < limits[0] or high + margin_um > limits[1]:
             raise ValueError("Physical scan envelope exceeds configured limits")
+        if self.retrace_percent is not None:
+            self._saved_retrace = self._read_retrace()
+            self.evidence["retrace_percent"] = {
+                "original": self._saved_retrace,
+                "requested": self.retrace_percent,
+            }
+            self._set_retrace(self.retrace_percent)
         self._position_for_scan()
         try:
             self.scan = self.tiger.prepare_scan(caps, program)
@@ -517,6 +526,21 @@ class ASISlabMotion(SlabMotionSession):
             if candidate is not None and candidate.program is program:
                 self.scan = candidate
             raise
+
+    def _read_retrace(self) -> float:
+        """Read the addressed Tiger card's retrace percentage."""
+        value = number_assignment(
+            self.tiger._scan_exchange(f"{self.backend.card}SCANR R?"), "R"
+        )
+        if not 0 <= value <= 100:
+            raise RuntimeError("Invalid Tiger retrace percentage")
+        return value
+
+    def _set_retrace(self, percent: float) -> None:
+        """Require a confirmed write, including during recovery."""
+        self.tiger._scan_ack(f"{self.backend.card}SCANR R={percent:.6f}")
+        if self._read_retrace() != percent:
+            raise RuntimeError("Tiger retrace readback mismatch")
 
     def _position_for_scan(self) -> None:
         """Approach from the settling side before enabling encoder receivers."""
@@ -530,6 +554,17 @@ class ASISlabMotion(SlabMotionSession):
                 raise ValueError("Scan approach lead exceeds the reserved margin")
             distance = self.backend._run_in_um(sweep) + self.approach_lead_um
         target = sweep.fast_start_um - math.copysign(distance, sweep.signed_step_um)
+        if self.fixed_axes:
+            # Compare paired approach readbacks on the Tiger's 0.1 µm grid.
+            # Round outward so the settling lead never gets shortened.
+            target = (math.floor if sweep.signed_step_um > 0 else math.ceil)(
+                target * 10
+            ) / 10
+            if (
+                abs(target - sweep.fast_start_um)
+                > self.backend._run_in_um(sweep) + self.motion["extra_margin_um"]
+            ):
+                raise ValueError("Rounded scan approach exceeds the reserved margin")
         self.backend.check_position(self.fast, target)
         lo, hi = self.backend._limits(self.backend.plan, self.backend.logical["fast"])
         if not lo <= target <= hi:
@@ -543,7 +578,43 @@ class ASISlabMotion(SlabMotionSession):
         }
         if abs(start - target) > 0.300001:
             self._move_position(target, start=start)
+        if self.fixed_axes:
+            self._settle_pair_approach(target)
         self._verify_approach()
+
+    def _settle_pair_approach(self, target: float) -> None:
+        """Reserve 0.1 µm for drift while both cameras arm.
+
+        Permit one slow correction before preparing the scan. Once the
+        scan is prepared, every remaining approach check is read-only.
+        """
+        approach = self.evidence["fast_approach"]
+        approach["corrections"] = 0
+        for attempt in range(2):
+            deadline = time.monotonic() + 0.75
+            while True:
+                self._check_cancel()
+                self.backend._all_axes_idle()
+                actual = self.tiger.get_axis_position_um(self.fast)
+                self.backend.check_position(self.fast, actual)
+                approach["readback_um"] = actual
+                if not math.isfinite(actual) or abs(actual - target) > 0.500001:
+                    raise RuntimeError(
+                        "Tiger drift outside the approach correction window"
+                    )
+                if abs(actual - target) > 0.200001:
+                    break
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.025)
+            if not attempt:
+                self._check_cancel()
+                self.backend._manual_inputs_disabled()
+                approach["corrections"] = 1
+                self._move_position(target, start=actual)
+        raise RuntimeError(
+            f"Tiger approach did not settle at {target:g} µm (read {actual:g} µm)"
+        )
 
     def _verify_approach(self) -> None:
         """Reject drift back toward the scan boundary before triggering."""
@@ -551,8 +622,14 @@ class ASISlabMotion(SlabMotionSession):
         position = self.tiger.get_axis_position_um(self.fast)
         self.backend.check_position(self.fast, position)
         approach["readback_um"] = position
-        if abs(position - approach["target_um"]) > 0.300001:
-            raise RuntimeError("Tiger fast axis is outside its scan approach tolerance")
+        if (
+            not math.isfinite(position)
+            or abs(position - approach["target_um"]) > 0.300001
+        ):
+            raise RuntimeError(
+                f"Tiger fast axis is outside its scan approach tolerance: "
+                f"read {position:g} µm, expected {approach['target_um']:g} ± 0.3 µm"
+            )
 
     def _verify_stationary(self, timeout: float = 5) -> None:
         deadline, stable, previous = time.monotonic() + timeout, None, None
@@ -674,6 +751,10 @@ class ASISlabMotion(SlabMotionSession):
             raise RuntimeError("Stage stop is unconfirmed; settings remain reserved")
         if self.scan is not None:
             self.scan.restore()
+        if self._saved_retrace is not None:
+            self._set_retrace(self._saved_retrace)
+            self.evidence["retrace_percent"]["restored"] = self._saved_retrace
+            self._saved_retrace = None
         self._restore_position_speed()
         self._restore_transition_settings()
         if self.saved_t is not None:
@@ -749,6 +830,10 @@ class ASISlabMotion(SlabMotionSession):
             ]
             / 1000,
         )
+        if self.fixed_axes and axis == self.slow:
+            # A submicron correction at the ordinary 100 µm/s row speed
+            # overshot the commanded segment on the loaded Tiger.
+            speed = min(speed, 0.010)
         self.tiger._scan_ack(f"S {axis}={speed:.6f}")
         actual = number_assignment(self.tiger._scan_exchange(f"S {axis}?"), axis)
         if not 0 < actual <= speed + 0.00015 or abs(actual - speed) > 0.00015:
@@ -821,6 +906,44 @@ class ASISlabMotion(SlabMotionSession):
         )
         self._stage_stopped = True
         self._restore_position_speed()
+
+    def restore_pair_row(self) -> None:
+        """Correct only submicron retrace drift after a successful paired scan."""
+        if not (
+            self.fixed_axes
+            and self._natural
+            and self._stage_stopped
+            and self._stage_restored
+            and self._claimed
+        ):
+            raise RuntimeError("Pair row correction requires a stopped, restored scan")
+        sweep = self.spec.sweep
+        self.backend._all_axes_idle()
+        self.backend._manual_inputs_disabled()
+        z = self.tiger.get_axis_position_um(self.height)
+        self.backend.check_position(self.height, z)
+        if not math.isclose(z, sweep.height_um, rel_tol=0, abs_tol=0.300001):
+            raise ValueError("Height changed before pair return")
+        y = self.tiger.get_axis_position_um(self.slow)
+        self.backend.check_position(self.slow, y)
+        delta = abs(y - sweep.slow_um)
+        self.evidence["row_after_retrace_um"] = y
+        if delta <= 0.300001:
+            return
+        samples = self.evidence.get("imaging_row_range_um")
+        if (
+            delta > 0.500001
+            or not samples
+            or any(
+                not math.isclose(v, sweep.slow_um, rel_tol=0, abs_tol=0.300001)
+                for v in samples
+            )
+        ):
+            raise RuntimeError("Fixed row drift cannot be attributed to retrace")
+        self._check_cancel()
+        self._stage_restored = False
+        self._move_transition(self.slow, sweep.slow_um, start=y)
+        self._stage_restored = True
 
     def finalize_position(self, *, success: bool) -> None:
         """Return only after the coordinator durably closes a successful writer."""
@@ -973,6 +1096,11 @@ class ASISlabMotion(SlabMotionSession):
         self._verify_approach()
 
     def start(self) -> None:
+        if self.retrace_percent is not None:
+            actual = self._read_retrace()
+            self.evidence["retrace_percent"]["armed"] = actual
+            if actual != self.retrace_percent:
+                raise RuntimeError("Tiger retrace changed before scan start")
         self._verify_approach()
         self._stage_stopped = False
         if self.backend.native:
@@ -981,7 +1109,7 @@ class ASISlabMotion(SlabMotionSession):
         else:
             self.scan.start()
 
-    def poll_idle(self) -> bool:
+    def poll_idle(self, *, imaging: bool = False, retracing: bool = False) -> bool:
         position = self.tiger.get_axis_position_um(self.fast)
         self.backend.check_position(self.fast, position)
         lo, hi = self.scan.travel_envelope_mm
@@ -1009,12 +1137,16 @@ class ASISlabMotion(SlabMotionSession):
                 raise RuntimeError(
                     f"Fixed {self.slow} exceeded the calibrated stage limits"
                 )
-            # X turnaround produced transient Y readbacks up to 0.9 µm
-            # on the paired Tiger. Keep the settled 0.3 µm checks before
-            # and after the sweep, and keep checking configured limits.
+            if imaging:
+                lo, hi = self.evidence.get("imaging_row_range_um", (slow, slow))
+                self.evidence["imaging_row_range_um"] = [min(lo, slow), max(hi, slow)]
+            # Short X returns produced transient Y readings up to 1.2 µm.
+            # Allow this only after both falling exposure edges. Calibrated
+            # travel limits above and the settled 0.3 µm checks still apply.
+            row_tolerance = 1.5 if retracing and not imaging else 1.0
             observed = self.evidence.setdefault("fixed_axis_readback_um", {})
             for axis, pos, target, tolerance in (
-                (self.slow, slow, self.spec.sweep.slow_um, 1.0),
+                (self.slow, slow, self.spec.sweep.slow_um, row_tolerance),
                 (self.height, height, self.spec.sweep.height_um, 0.3),
             ):
                 lo, hi = observed.get(axis, (pos, pos))

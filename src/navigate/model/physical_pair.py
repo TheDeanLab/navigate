@@ -329,6 +329,8 @@ class PairSession:
         # side. Even a small residual correction then follows the scan direction.
         # The extra travel is inside the existing 10 µm reserved margin.
         self.motion.approach_lead_um = 2.0
+        # Fast retrace on the loaded Tiger disturbed the fixed Y axis.
+        self.motion.retrace_percent = 10.0
         self._check_cancel: Callable[[], None] = lambda: None
         self.handles = ExitStack()
         self.members: dict[FrameStream, _Member] = {}
@@ -408,7 +410,13 @@ class PairSession:
                     f"Unexpected extra encoder or camera edges: {counts}"
                 )
             now = time.monotonic()
-            if self.motion.poll_idle() and counts == self.counts:
+            retracing = self.ni.exposures_finished(counts)
+            if (
+                self.motion.poll_idle(
+                    imaging=counts["enc"] > 0 and not retracing, retracing=retracing
+                )
+                and counts == self.counts
+            ):
                 if self.quiet_since is None:
                     self.quiet_since = now
                 elif now - self.quiet_since >= 0.5:
@@ -478,12 +486,18 @@ class PairSession:
 
     def finalize_position(self, *, success: bool) -> None:
         if success and self.natural:
-            self.backend.check_stationary_axes(self.specs[0].sweep)
+            if not (self.inhibited and self.stopped and self.stage_restored):
+                raise RuntimeError(
+                    "Pair return requires output inhibition and confirmed cleanup"
+                )
             self.stage_restored = False
             # A return move invalidates the earlier scan-stop acknowledgment.
             # On failure recover() must verify a fresh stop before restoration.
             self.stopped = False
+            self.motion.restore_pair_row()
+            self.backend.check_stationary_axes(self.specs[0].sweep)
             self.motion.finalize_position(success=True)
+            self.backend.check_stationary_axes(self.specs[0].sweep)
             self.stopped = True
             self.stage_restored = True
 

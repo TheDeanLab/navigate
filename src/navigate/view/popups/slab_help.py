@@ -3,7 +3,7 @@
 HELP = {
     "calibration_path": "Load the specimen reference JSON with its axes and camera views. Check the reference before entering volume bounds.",
     "fast_axis": "The stage moves along this axis during imaging. Its encoder supplies the position pulses.",
-    "slow_axis": "The tiling axis sets the distance between neighboring rows. The physical camera pair currently holds Y fixed.",
+    "slow_axis": "The tiling axis sets the distance between neighboring rows. Paired scans hold one row during imaging. After retrace, Y can return by up to 0.5 µm to that row.",
     "height_axis": "This motor places the specimen at each height. The physical camera pair currently holds Z fixed.",
     "focus_axis": "Optional focus motor. Leave blank when the scan does not command focus.",
     "view_id": "Choose the camera view whose geometry you want to edit. Apply changes before switching views.",
@@ -28,7 +28,7 @@ HELP = {
     "height_end_um": "Last allowed absolute height in µm. Choose a step that reaches it exactly.",
     "height_step_um": "Signed interval in µm between successive motor heights. Use the sign that moves toward the end.",
     "focus_positions_um": "Leave blank to use the calibration, or enter one focus target for all heights or one per height.",
-    "path_mode": "Default uses the original profile. Camera A and Camera B alone simulate a path. Physical Interleaved A + B uses 75 Hz total, 1 ms exposure and 2,000 ms settling.",
+    "path_mode": "Default uses the original profile. Camera A and Camera B alone simulate a path. Physical Interleaved A + B uses 75 Hz total, 1 ms exposure, 2,000 ms settling and 10% X retrace.",
     "spacing_um": "Distance between successive frames of the same camera. The Quest pair uses a 1.4 µm mechanical pitch.",
     "spacing_mode": "Mechanical measures stage travel. Normal measures spacing perpendicular to the reference image plane.",
     "spacing_view": "Choose the optical view used to convert normal spacing into mechanical travel.",

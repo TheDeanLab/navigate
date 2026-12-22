@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import ceil
 from typing import Any, Callable
 
 import numpy as np
@@ -82,9 +83,16 @@ def verify_pair_timing(ticks: dict[str, list[int]], frames: int) -> dict[str, An
     if any(np.any(np.diff(v) <= 0) for v in t.values()):
         raise RuntimeError("Nonmonotonic NI timestamps")
     width = int(np.diff(t["sync"])[0])
-    if not 0 < t["enc"][0] < 10000 or abs(width - t["enc"][-1]) > 10:
+    # The pinned Quest pair moves at 52.5 µm/s with 100,000 counts/mm.
+    # Allow the trailing transition within one *raw* encoder count, rounded
+    # up to the 100 kHz timebase. Early closure gets only one timestamp tick.
+    max_lag_ticks = ceil(100_000 * (1000 / 100_000) / 52.5)
+    lag_ticks = width - int(t["enc"][-1])
+    if not 0 < t["enc"][0] < 10000 or not -1 <= lag_ticks <= max_lag_ticks:
         raise RuntimeError(
-            "SYNC does not bracket the encoder train at the qualified cadence"
+            "SYNC does not bracket the encoder train at the qualified cadence: "
+            f"first edge {t['enc'][0] * 10} µs, trailing lag {lag_ticks * 10} µs "
+            f"(allowed -10 to {max_lag_ticks * 10} µs)"
         )
     if np.any(np.abs(t["At"] - t["enc"] - 1) > 2) or np.any(
         np.abs(t["Ax"] - t["At"] - 3) > 3
@@ -97,11 +105,17 @@ def verify_pair_timing(ticks: dict[str, list[int]], frames: int) -> dict[str, An
         raise RuntimeError("Camera B exposure phase differs from 10.55 ms")
     ab = t["Bx"] - t["Ae"]
     ba = t["Ax"][1:] - t["Be"][:-1]
-    if min(ab.min(), ba.min()) < 100:
-        raise RuntimeError("Camera exposure gap below 1 ms")
+    for gaps, source, target, offset in ((ab, "A", "B", 0), (ba, "B", "A", 1)):
+        index = int(gaps.argmin())
+        if gaps[index] < 100:
+            raise RuntimeError(
+                f"Camera exposure gap below 1 ms from {source} frame {index + 1} "
+                f"to {target} frame {index + 1 + offset} ({gaps[index] / 100:.2f} ms)"
+            )
     return dict(
         sync_to_encoder_ms=int(t["enc"][0]) / 100,
         sync_width_ms=width / 100,
+        sync_trailing_lag_us=lag_ticks * 10,
         phase_ms=(phase / 100).tolist(),
         gap_ab_ms=(ab / 100).tolist(),
         gap_ba_ms=(ba / 100).tolist(),
@@ -321,6 +335,21 @@ class NIPairExecutor:
         values = {k: int(t.read(timeout=0.1)) for k, t in self.monitors.items()}
         values["sync"] = int(self.tasks["row"].in_stream.total_samp_per_chan_acquired)
         return values
+
+    def exposures_finished(self, counts: dict[str, int]) -> bool:
+        """Require both SYNC edges, both pulse trains and both final falling edges."""
+        frames = self.program.frames
+        return (
+            counts.get("sync") == 2
+            and all(
+                counts.get(k) == frames
+                for k in ("enc", "filtered", "At", "Ax", "Bt", "Bx")
+            )
+            and all(
+                self.clocks[k].in_stream.total_samp_per_chan_acquired == frames
+                for k in ("Ae", "Be")
+            )
+        )
 
     def finish(self, evidence: dict[str, Any]) -> None:
         """Stop triggers, verify the final count and persist the measured gaps."""

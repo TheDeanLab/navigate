@@ -52,7 +52,8 @@ def test_exposure_timing_per_pair_and_across_boundary(ticks):
     "field,delta,reason",
     [
         ("enc", 0, "Incomplete"),
-        ("sync", 12, "bracket"),
+        ("sync", 19, "bracket"),
+        ("sync", -4, "bracket"),
         ("At", 5, "out of phase"),
         ("Ax", 5, "out of phase"),
         ("Ae", -15, "any-row"),
@@ -75,8 +76,13 @@ def test_reject_early_sync_and_short_wrap(ticks):
     with pytest.raises(RuntimeError, match="bracket"):
         verify_pair_timing(early, 3)
     for k in ticks:
-        ticks[k][-1] -= 590
-    with pytest.raises(RuntimeError, match="gap"):
+        ticks[k][-1] -= 581
+    assert verify_pair_timing(ticks, 3)["gap_ba_ms"][-1] == 1.0
+    for k in ticks:
+        ticks[k][-1] -= 1
+    with pytest.raises(
+        RuntimeError, match=r"gap below 1 ms from B frame 2 to A frame 3 \(0\.99 ms\)"
+    ):
         verify_pair_timing(ticks, 3)
 
 
@@ -126,6 +132,21 @@ def executor(instrument):
         driver=Mock(),
         release_owner=Mock(),
     )
+
+
+def test_retrace_requires_complete_monitors_and_final_falling_edges(instrument) -> None:
+    ni = executor(instrument)
+    counts = dict(enc=3, filtered=3, At=3, Ax=3, Bt=3, Bx=3, sync=2)
+    for key in ("Ae", "Be"):
+        ni.clocks[key] = Mock()
+        ni.clocks[key].in_stream.total_samp_per_chan_acquired = 3
+    assert ni.exposures_finished(counts)
+    for key, value in counts.items():
+        assert not ni.exposures_finished({**counts, key: value - 1})
+    for key in ("Ae", "Be"):
+        ni.clocks[key].in_stream.total_samp_per_chan_acquired = 2
+        assert not ni.exposures_finished(counts)
+        ni.clocks[key].in_stream.total_samp_per_chan_acquired = 3
 
 
 def test_preserve_timestamps_on_short_scan(instrument, ticks):
@@ -275,7 +296,8 @@ def test_return_failure_rechecks_stage_stop_before_releasing_pair() -> None:
     session.backend = backend
     session.restored = False
     session.suspended = False
-    session.natural = session.stopped = session.stage_restored = True
+    session.inhibited = session.natural = True
+    session.stopped = session.stage_restored = True
     session.motion = Mock()
     session.motion.finalize_position.side_effect = RuntimeError("return timeout")
     session.specs = [Mock()]
@@ -366,3 +388,12 @@ def test_all_tasks_on_timestamp_boards_reserve_same_reference(instrument) -> Non
             assert active.timing.ref_clk_rate == 100_000_000
     finally:
         ni.close()
+
+
+@pytest.mark.parametrize("lag_ticks", [-1, 0, 14, 15, 20])
+def test_sync_end_uses_one_raw_encoder_count(ticks, lag_ticks):
+    ticks["sync"][-1] = ticks["sync"][0] + ticks["enc"][-1] + lag_ticks
+    assert verify_pair_timing(ticks, 3)["sync_trailing_lag_us"] == 10 * lag_ticks
+    ticks["Bx"][1] -= 5
+    with pytest.raises(RuntimeError, match="phase"):
+        verify_pair_timing(ticks, 3)

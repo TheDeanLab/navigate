@@ -5,9 +5,10 @@ Continuous Slab instrument configuration
 
 Continuous Slab reads a versioned instrument profile from
 ``microscopes.<name>.continuous_slab`` in :file:`configuration.yaml`. The profile
-connects existing Navigate camera and stage instances to declared NI signals.
-It does not open a second camera or stage connection. Physical acquisition has
-no implicit bench-profile fallback.
+connects **navigate** camera and stage instances to declared NI signals.
+The optional paired profile can borrow the second camera or open a
+session-owned handle after checking its identity. Physical acquisition
+requires an explicitly installed profile.
 
 The implementation supports the ASI motion adapter, Hamamatsu DCAM
 capture adapter and the existing NI encoder executors. The
@@ -64,8 +65,7 @@ Simulate two interleaved cameras
 
 Use this example to test the two optical paths, saved pixels and tile positions
 without connecting devices. It runs the **navigate** acquisition service from
-the command line. The desktop controls and physical camera driver still use
-the single-camera workflow.
+the command line. For the desktop workflow see :ref:`slab_paired_volume`.
 
 1. Activate the development environment. From a writable folder, run one or
    more of these commands. Each run needs a new output directory.
@@ -123,6 +123,169 @@ timings and half-period separation, the second path moves +0.7 µm along X
 in a forward pass and −0.7 µm in reverse. The original encoder positions
 remain unchanged. Each optical transform uses its own calibrated row and
 column vectors, independent of the scan direction.
+
+.. _slab_paired_volume:
+
+Plan an interleaved volume
+--------------------------
+
+The optional :code:`continuous_slab_pair` entry uses the dedicated
+:file:`slab_instrument_quest_pair.yml` profile. Keep the conventional
+single-camera profile in :code:`continuous_slab`. The paired backend checks
+the two camera and frame-grabber identities, NI serial numbers and wiring.
+Changing an example profile cannot qualify a different camera for motion.
+
+**Commissioning status.** Physical single-row timing has been exercised.
+The paired multi-row, multi-height, native batch and resume paths have
+software tests with emulated devices. They still need bench qualification.
+Both camera Timing Out 2 connectors must be low and laser inputs isolated
+for scope-only tests. An oscilloscope trace cannot qualify a laser driver
+under load or an independent inhibit.
+
+1. In **Advanced Stage**, save the absolute stage limits and keep them
+   enabled. Use a specimen reference with the correct axis and view IDs.
+   Select **Interleaved A + B** in **Continuous Slab**.
+2. Enter the combined rate of 75 Hz, 1 ms exposure, 1.4 µm mechanical
+   pitch, encoder timing, one channel and 2,000 ms velocity settling.
+   Each camera runs at 37.5 Hz. The commissioned trigger separation is
+   10.42 ms. At 52.5 µm/s the nominal second-view displacement is
+   +0.54705 µm forward and −0.54705 µm reverse.
+3. Use the current absolute Z as the only height for fixed-Z tests.
+   One row holds Y fixed. Multiple rows permit Y transitions. Multiple
+   heights permit Z transitions between passes. The paired example sets
+   both :code:`motion.max_height_span_um` and :code:`motion.axis_max_span_um.Z`
+   to **2 µm**. The paired backend requires matching travel budgets, at
+   most 2,000 µm, including 0.5 µm positioning margin at each end.
+   Leave the installed budget unchanged until the travel is commissioned.
+4. Choose **Independent rows** to restart both camera streams at every row.
+   For **Native raster**, choose one direction and verify Tiger row SYNC.
+   Each batch needs 2–8 uniformly spaced rows at one height with at most
+   600 frames **per camera across the batch**. A partition that would leave
+   one row alone is rejected. Each view keeps its own disk indices.
+5. Select **Preview**. Check the batch count, limits, requested heights,
+   per-camera delays and planned clearances in **Readiness**. During capture
+   every row must have both SYNC edges, a matching encoder train, both
+   trigger and exposure counts and both image streams. Exposure clearance
+   must pass across encoder periods as well as within each pair.
+6. After a clean cancellation select **Resume**, choose the existing
+   directory, restore the same settings and preview again. Completed groups
+   are verified and skipped. An incomplete paired row or native batch gets
+   a new attempt for all its members. Never remove an ownership file to
+   force a restart. An interrupted journal, unresolved cleanup, a changed
+   identity or a position outside the original allowed window blocks resume.
+   Recover the hardware and use a new run if the journal cannot be verified.
+   Earlier physical runs without the paired resume version remain read-only.
+
+For timing studies, each version-2 operating point can override
+:code:`phase_fraction` and declare :code:`minimum_period_ns`,
+:code:`path_a_active_ns` and :code:`path_b_active_ns`. The minimum period
+represents the shortest expected interval between encoder edges. Active
+duration starts at the first exposure after trigger latency and extends
+through the last active row. The planner uses the longer of this duration
+and the sensor timing model. These values affect the clearance check,
+leaving image placement tied to the sensor exposure midpoint. The Quest
+preview uses 20.84 ms and 9.30 ms respectively, giving a **planned**
+1.12 ms clearance each way. Measure both directions after prolonged idle,
+including row returns and the first and last pairs. Retain the measured
+minimum gaps, counts and signed offsets with the hardware evidence.
+
+.. _slab_pair_landmarks:
+
+Register two views and inspect a small fusion
+---------------------------------------------
+
+Use a complete, single-channel interleaved acquisition with a saved optical
+document. Keep the two views separate until the second arm has a useful
+image. A dark or capped camera cannot supply matching landmarks.
+
+1. Identify the same bead centers in both raw volumes. Use the
+   :code:`payload.identity_hash` from :file:`slab_manifest.json` and the
+   original sweep indices from the journal. A landmark has four numbers
+   in the order **sweep index, frame, row, column**. Coordinates are
+   zero-based centers before cropping. Fractional centers are allowed.
+2. Create :file:`points.json` with at least three noncollinear pairs in
+   :code:`fit`. Reserve different pairs for :code:`check` and distribute
+   them across rows, heights and the field of view. Replace the example
+   values with measured correspondences.
+
+   .. code-block:: json
+
+      {
+        "identity_hash": "replace-with-source-identity",
+        "reference": "quest",
+        "moving": "quest_b",
+        "fit": [
+          [[0, 5, 21, 35], [2, 5, 21, 35]],
+          [[0, 6, 22, 25], [2, 6, 22, 25]],
+          [[1, 5, 26, 34], [3, 6, 26, 34]]
+        ],
+        "check": [[[4, 4, 20, 28], [6, 3, 20, 28]]]
+      }
+
+3. Choose a maximum acceptable individual error in micrometers and a
+   new reconstruction name. For an example tolerance of 0.5 µm run
+
+   .. code-block:: console
+
+      python -m navigate.model.slab_pair_registration pair points.json aligned --max-error-um 0.5
+
+   The tool maps points through each strip's optical geometry, stage
+   trajectory and sensor timing before fitting one rigid correction in
+   specimen space. It rejects an excessive fit or check error. Review
+   :file:`reconstructions/aligned/tile-registration.json` for residuals and
+   open that reconstruction directory with the Neuroglancer launcher.
+   Neither the raw data nor the installed optical calibration changes.
+   Fit residuals alone cannot establish alignment throughout a specimen.
+4. Optionally add :code:`--grid region.json` to the same command when
+   creating a new reconstruction. A grid for a small diagnostic region
+   around the specimen reference could contain
+
+   .. code-block:: json
+
+      {
+        "schema_version": 1, "storage_axes": "zyx", "coordinate_axes": "xyz",
+        "units": "micrometer", "pixel_reference": "center",
+        "origin_xyz_um": [-15, -15, -15], "spacing_xyz_um": [0.5, 0.5, 0.5],
+        "shape_zyx": [61, 61, 61]
+      }
+
+   :file:`fusion.zarr` contains :code:`mean` and :code:`view_count`.
+   Within each camera the tool averages valid overlapping strips first,
+   then gives each contributing camera equal weight. Zero coverage gives
+   NaN. Valid dark pixels still contribute. The output is limited to
+   100 million voxels in chunks up to 16 × 128 × 128 in Z/Y/X order.
+   The viewer displays the corrected strips separately.
+
+Before optical acceptance, align Camera B, measure both cameras' centers,
+orientation and scale, and inspect held-out residuals and the shared
+volume at each height. Recheck the usable overlap after calibration.
+Qualify the second laser, each modulation input, inhibit and exposure
+clearance independently once the hardware is installed.
+
+.. _slab_mount_transfer:
+
+Copy completed strips to a mounted filesystem
+---------------------------------------------
+
+After the first journal appears, run this optional command in a separate
+process with a new destination under an existing mount.
+
+.. code-block:: console
+
+   python -m navigate.tools.slab_mirror pair /mounted/analysis/pair --follow
+
+The worker checks the journal every ten seconds by default. It copies
+closed attempts while acquisition continues, verifies file contents and
+stages the raw dataset in a hidden sibling folder. Transfer happens at
+row or batch checkpoints. There is no per-frame network stream. A clean
+cancellation leaves the copy unpublished until acquisition resumes.
+Restart the command to verify and reuse staged files. An existing destination,
+a conflicting file or another transfer owner's lock blocks publication.
+The final directory appears after all sweeps pass verification, the local
+owner releases the run and the destination reader validates its journal.
+Keep local data until the copy has been inspected. Viewer packages and
+later analysis outputs are separate. Test actual mount throughput, rename
+semantics and acquisition disk contention before sustained use.
 
 Configuration ownership
 -----------------------

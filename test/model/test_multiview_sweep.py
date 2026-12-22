@@ -2,7 +2,8 @@
 
 import json
 from dataclasses import replace
-from typing import Any, cast
+from pathlib import Path
+from typing import Any, Callable, cast
 
 import numpy as np
 import pytest
@@ -224,6 +225,57 @@ def test_cancellation_is_group_wide_and_preserves_all_attempts(tmp_path, initial
     assert all(item.status == "cancelled" for item in result)
     assert not backend.sessions if initial else backend.group_sessions[0].restored
     assert all((path / "attempt_result.json").exists() for path in paths)
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_pair_correction_keeps_stop_reason_and_requires_recovery(
+    tmp_path: Path, cancel: bool
+) -> None:
+    """Distinguish an interrupted correction from a motor fault after disk drain."""
+    backend = SyntheticMultiViewBackend()
+    backend.physical_interleaved = True
+    specs, caps, indices = members(grouped_plan(), backend)
+    paths = tuple(tmp_path / spec.stream.camera_id for spec in specs)
+    create = backend.create_group_session
+    correcting = False
+
+    def create_pair(group: tuple[SweepSpec, ...], capacity: int) -> Any:
+        session = create(group, capacity)
+
+        def bind(check: Callable[[], None]) -> None:
+            def finalize(*, success: bool) -> None:
+                nonlocal correcting
+                assert success
+                correcting = True
+                check()
+                raise RuntimeError("Correction failed")
+
+            session.finalize_position = finalize
+
+        session.set_cancel_check = bind
+        return session
+
+    backend.create_group_session = create_pair
+    results = run_group_attempt(
+        backend,
+        specs,
+        tuple(replace(cap, simulation=False) for cap in caps),
+        paths,
+        CoordinatorOptions(),
+        _simulation_writer,
+        sweep_indices=indices,
+        physical_pair=True,
+        cancelled=lambda: correcting and cancel,
+    )
+    assert correcting
+    reason = "Multiview group cancelled" if cancel else "Correction failed"
+    for result, path in zip(results, paths):
+        assert result.status == ("cancelled" if cancel else "failed")
+        assert not result.complete
+        assert result.cleanup_errors == (f"finalize_position: {reason}",)
+        saved = json.loads((path / "attempt_result.json").read_bytes())
+        assert saved["status"] == result.status
+        assert saved["cleanup_errors"] == list(result.cleanup_errors)
 
 
 def test_cleanup_failure_is_shared_and_prevents_another_group(tmp_path):

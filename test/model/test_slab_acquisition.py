@@ -811,9 +811,10 @@ def test_installed_profile_rejects_unsupported_timing_before_backend(
         ("unknown_cleanup (shared)", False),
     ],
 )
+@pytest.mark.parametrize("cancelled", [False, True])
 def test_hardware_recovery_distinguishes_device_return_from_writer_ownership(
-    tmp_path, cleanup_name, recoverable
-):
+    tmp_path: Path, cleanup_name: str, recoverable: bool, cancelled: bool
+) -> None:
     from unittest.mock import Mock
 
     backend = SyntheticSweepBackend()
@@ -832,12 +833,15 @@ def test_hardware_recovery_distinguishes_device_return_from_writer_ownership(
     coordinator = SimpleNamespace(
         run_slab=Mock(
             return_value=SimpleNamespace(
-                complete=False, cancelled=False, attempts=[attempt]
+                complete=False, cancelled=cancelled, attempts=[attempt]
             )
         )
     )
     service._run(make_slab(), settings, backend, coordinator)
     assert service.busy
+    assert service.status()["status"] == ("cancelled" if cancelled else "failed")
+    if cancelled:
+        assert service.status()["error"] == "Slab cancelled"
     service.recover()
     assert service.join(5) is recoverable
     backend.recover.assert_called_once_with()

@@ -1050,6 +1050,8 @@ class SlabAcquisitionService:
             recovery_required = any(
                 attempt.cleanup_errors for attempt in result.attempts
             )
+            if status == "cancelled" and recovery_required:
+                error = "Slab cancelled"
             device_cleanup = {
                 "inhibit_outputs",
                 "stop_stage",

@@ -26,11 +26,18 @@ class PairProgram:
     instrument: SlabInstrument
     frames: int
     delays_ns: tuple[int, int]
+    rows: int = 1
 
     def __post_init__(self) -> None:
         self.instrument.require_quest_pair()
         if (
             type(self.frames) is not int
+            or type(self.rows) is not int
+            or not 1
+            <= self.rows
+            <= self.instrument.to_dict()["motion"]["max_native_rows"]
+            or self.frames % self.rows
+            or self.frames < 2 * self.rows
             or self.delays_ns != (10_000, (1 + PAIR_PHASE_TICKS) * 10_000)
             or not 2 <= self.frames <= self.instrument.to_dict()["motion"]["max_frames"]
         ):
@@ -46,7 +53,7 @@ class PairProgram:
             return devices[alias]["name"]
 
         rows = instrument.wiring()
-        # With one row there is no per-row counter latch. Both spare
+        # Row boundaries use timestamp windows. Both spare
         # 6363 counters timestamp B exposure, including its trailing edge.
         for row in rows:
             if row["signal"] == "path_b trigger feedback":
@@ -77,32 +84,45 @@ class PairProgram:
         )
 
 
-def verify_pair_timing(ticks: dict[str, list[int]], frames: int) -> dict[str, Any]:
+def verify_pair_timing(
+    ticks: dict[str, list[int]], frames: int, *, rows: int = 1
+) -> dict[str, Any]:
     """Check both exposure gaps, including the wrap to the next encoder edge."""
     if (
-        frames < 2
-        or len(ticks["sync"]) != 2
+        type(rows) is not int
+        or rows < 1
+        or frames < 2 * rows
+        or frames % rows
+        or len(ticks["sync"]) != 2 * rows
         or any(len(ticks[k]) != frames for k in ("enc", "At", "Ax", "Ae", "Bx", "Be"))
     ):
         raise RuntimeError("Incomplete encoder, SYNC or exposure timestamps")
     t = {k: np.asarray(v, dtype=np.int64) for k, v in ticks.items()}
     if any(np.any(np.diff(v) <= 0) for v in t.values()):
         raise RuntimeError("Nonmonotonic NI timestamps")
-    width = int(np.diff(t["sync"])[0])
-    # The pinned Quest pair moves at 52.5 µm/s with 100,000 counts/mm.
-    # Allow the trailing transition within one *raw* encoder count, rounded
-    # up to the 100 kHz timebase. Early closure gets only one timestamp tick.
+    # SYNC runs from task start. Every other counter uses the first SYNC
+    # as its epoch. Require both boundaries of every row, even if missing
+    # and extra pulses on adjacent rows would cancel in the batch total.
+    bounds = (t["sync"] - t["sync"][0]).reshape(rows, 2)
+    enc = t["enc"].reshape(rows, -1)
+    lead = enc[:, 0] - bounds[:, 0]
+    trailing = bounds[:, 1] - enc[:, -1]
     max_lag_ticks = ceil(100_000 * (1000 / 100_000) / 52.5)
-    lag_ticks = width - int(t["enc"][-1])
-    if (
-        not 0 < t["enc"][0] < PAIR_SYNC_LIMIT_TICKS
-        or not -1 <= lag_ticks <= max_lag_ticks
-    ):
+    bad = np.flatnonzero(
+        (lead <= 0)
+        | (lead >= PAIR_SYNC_LIMIT_TICKS)
+        | (trailing < -1)
+        | (trailing > max_lag_ticks)
+    )
+    if len(bad):
+        i = int(bad[0])
         raise RuntimeError(
             "SYNC does not bracket the encoder train at the qualified cadence: "
-            f"first edge {t['enc'][0] * 10} µs, trailing lag {lag_ticks * 10} µs "
+            f"row {i+1}, first edge {lead[i] * 10} µs, trailing lag {trailing[i] * 10} µs "
             f"(allowed -10 to {max_lag_ticks * 10} µs)"
         )
+    if np.any(t["Be"].reshape(rows, -1)[:-1, -1] >= bounds[1:, 0]):
+        raise RuntimeError("Camera B exposure reaches the next SYNC window")
     if np.any(np.abs(t["At"] - t["enc"] - 1) > 2) or np.any(
         np.abs(t["Ax"] - t["At"] - 3) > 3
     ):
@@ -129,11 +149,21 @@ def verify_pair_timing(ticks: dict[str, list[int]], frames: int) -> dict[str, An
                 f"to {target} frame {index + 1 + offset} ({gaps[index] / 100:.2f} ms{period})"
             )
     return dict(
-        encoder_intervals_ms=(np.diff(t["enc"]) / 100).tolist(),
+        encoder_intervals_ms=(np.diff(enc, axis=1).ravel() / 100).tolist(),
+        row_sync_lead_ms=(lead / 100).tolist(),
+        row_sync_trailing_us=(trailing * 10).tolist(),
+        row_sync_width_ms=((bounds[:, 1] - bounds[:, 0]) / 100).tolist(),
         sync_to_encoder_ms=int(t["enc"][0]) / 100,
-        sync_width_ms=width / 100,
-        sync_trailing_lag_us=lag_ticks * 10,
+        sync_width_ms=int(bounds[0, 1]) / 100,
+        sync_trailing_lag_us=int(trailing[0]) * 10,
         phase_ms=(phase / 100).tolist(),
+        row_min_gap_ab_ms=(ab.reshape(rows, -1).min(axis=1) / 100).tolist(),
+        row_min_gap_ba_ms=(
+            (t["Ax"].reshape(rows, -1)[:, 1:] - t["Be"].reshape(rows, -1)[:, :-1]).min(
+                axis=1
+            )
+            / 100
+        ).tolist(),
         gap_ab_ms=(ab / 100).tolist(),
         gap_ba_ms=(ba / 100).tolist(),
     )
@@ -429,7 +459,7 @@ class NIPairExecutor:
         """Require both SYNC edges, both pulse trains and both final falling edges."""
         frames = self.program.frames
         return (
-            counts.get("sync") == 2
+            counts.get("sync") == 2 * self.program.rows
             and all(
                 counts.get(k) == frames
                 for k in ("enc", "filtered", "At", "Ax", "Bt", "Bx")
@@ -490,16 +520,26 @@ class NIPairExecutor:
         )
         evidence["sync_levels"] = levels
         if any(
-            n != (2 if k == "sync" else self.program.frames) for k, n in counts.items()
+            n != (2 * self.program.rows if k == "sync" else self.program.frames)
+            for k, n in counts.items()
         ):
             raise RuntimeError(
                 f"Expected {self.program.frames} encoder pulses and frames per camera. "
                 f"Encoder, SYNC or camera count mismatch: {counts}. "
                 f"SYNC to first encoder pulse (ms): {evidence.get('sync_to_encoder_ms', 'unavailable')}"
             )
-        if levels != [True, False]:
-            raise RuntimeError("Expected one rising and one falling SYNC transition")
-        evidence.update(verify_pair_timing(ticks, self.program.frames))
+        if levels != [True, False] * self.program.rows:
+            raise RuntimeError(
+                "Expected one rising and one falling SYNC transition per row"
+            )
+        evidence.update(
+            verify_pair_timing(ticks, self.program.frames, rows=self.program.rows)
+        )
+        if self.program.rows > 1:
+            evidence["combined_hz_including_returns"] = evidence["measured_combined_hz"]
+            evidence["measured_combined_hz"] = 2000 / float(
+                np.mean(evidence["encoder_intervals_ms"])
+            )
         if self.counts() != counts:
             raise RuntimeError("Late trigger or exposure during pair drain")
 

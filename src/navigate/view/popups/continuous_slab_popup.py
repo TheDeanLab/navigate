@@ -407,7 +407,7 @@ class ContinuousSlabPopup:
             "Alternate rows reverses fast travel on every other spatial row, starting "
             "with the chosen initial direction at each height. Physical reverse "
             "scanning and simultaneous cameras still require instrument qualification. "
-            "Native raster uses one camera acquisition for 2–8 uniformly spaced "
+            "Native raster uses one acquisition per camera for 2–8 uniformly spaced "
             "rows per batch, within the configured frame budget. It requires a "
             "configured scope-only profile, one-direction traversal, and a separate "
             "stage row-SYNC connection to PXIe-6363 P0.0. Check that wiring before "

@@ -263,7 +263,22 @@ def run_group_attempt(
     if native_raster:
         from navigate.model.physical_native_raster import validate_native_group
 
-        validate_native_group(specs, capabilities, options)
+        if physical_pair:
+            if not getattr(backend, "physical_interleaved", False) or len(specs) % 2:
+                raise ValueError("Native pairing requires complete A/B rows")
+            for camera in (0, 1):
+                validate_native_group(
+                    specs[camera::2], capabilities[camera::2], options
+                )
+            for i in range(0, len(specs), 2):
+                validate_group(
+                    specs[i : i + 2],
+                    capabilities[i : i + 2],
+                    options,
+                    physical_pair=True,
+                )
+        else:
+            validate_native_group(specs, capabilities, options)
     else:
         if physical_pair and not getattr(backend, "physical_interleaved", False):
             raise ValueError("Physical camera grouping requires a paired backend")
@@ -294,16 +309,19 @@ def run_group_attempt(
         raise TypeError("Progress and cancellation must be callable")
     # Native rows share one camera epoch and one bounded staging budget. Keep
     # row identity on every lease while allowing the active row to use all slots.
-    shared_pool = (
-        OwnedFramePool(
-            options.pool_capacity,
-            specs[0].sweep.view.shape,
-            capabilities[0].dtype,
-            streams=tuple(spec.stream for spec in specs),
-        )
-        if native_raster
-        else None
-    )
+    shared_pools = {}
+    if native_raster:
+        for spec, caps in zip(specs, capabilities):
+            camera = spec.stream.camera_id
+            if camera not in shared_pools:
+                shared_pools[camera] = OwnedFramePool(
+                    options.pool_capacity,
+                    spec.sweep.view.shape,
+                    caps.dtype,
+                    streams=tuple(
+                        s.stream for s in specs if s.stream.camera_id == camera
+                    ),
+                )
     captures = [
         _Capture(
             spec,
@@ -318,7 +336,7 @@ def run_group_attempt(
                     spec.sweep.frame_count if caps.exposure_feedback_required else None
                 ),
             ),
-            shared_pool
+            shared_pools.get(spec.stream.camera_id)
             or OwnedFramePool(options.pool_capacity, spec.sweep.view.shape, caps.dtype),
         )
         for spec, caps, path, index in zip(specs, capabilities, paths, indices)
@@ -477,12 +495,15 @@ def run_group_attempt(
             "shared_start_ns": None,
             "trigger_offsets_ns": None,
             "native_global_sequence_offsets": (
-                [i * s.sweep.frame_count for i, s in enumerate(specs)]
+                [
+                    (i // (2 if physical_pair else 1)) * s.sweep.frame_count
+                    for i, s in enumerate(specs)
+                ]
                 if native_raster
                 else None
             ),
         }
-        if not native_raster:
+        if not native_raster or physical_pair:
             offsets = list(getattr(session, "trigger_offsets_ns", (0,) * len(specs)))
             if len(offsets) != len(specs) or any(
                 type(offset) is not int or not 0 <= offset < specs[0].period_ns
@@ -493,7 +514,7 @@ def run_group_attempt(
                 )
             group["trigger_offsets_ns"] = offsets
             if len(set(offsets)) > 1:
-                group["mode"] = "interleaved"
+                group["mode"] = "native_interleaved" if native_raster else "interleaved"
         for capture in captures:
             report(capture, "preparing")
             capture.writer = writer_factory(

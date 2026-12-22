@@ -44,8 +44,10 @@ def _check_windows(
     calibration: SlabCalibration,
     period_ns: int,
     guard_ns: int,
-) -> None:
+    active_ns: Mapping[str, int],
+) -> dict[str, int]:
     """Check every rolling exposure, including the wrap to the next encoder edge."""
+    gaps = {}
     order = tuple(timings)
     for index, view in enumerate(order):
         timing = timings[view]
@@ -56,13 +58,51 @@ def _check_windows(
             raise ValueError(
                 "Camera triggers must be ordered inside one encoder period"
             )
-        end = timing.exposure_end_ns(calibration.view(view).shape[0])
+        # Global reset can keep late rows integrating through readout.
+        # A measured occupancy extends the clearance check only. It must
+        # never shift the nominal sampling midpoint in the reconstruction.
+        end = max(
+            timing.exposure_end_ns(calibration.view(view).shape[0]),
+            timing.trigger_delay_ns
+            + timing.trigger_latency_ns
+            + active_ns.get(view, 0),
+        )
         if end > period_ns:
             raise ValueError(
                 f"Final row exposure for {view} exceeds the encoder period"
             )
-        if end + guard_ns > next_trigger + following.trigger_latency_ns:
-            raise ValueError(f"Insufficient exposure guard after {view}'s final row")
+        gaps[view] = next_trigger + following.trigger_latency_ns - end
+        if gaps[view] < guard_ns:
+            raise ValueError(
+                f"Insufficient exposure guard after {view}'s final row ({gaps[view]} ns available, {guard_ns} ns required)"
+            )
+    return gaps
+
+
+def _clearance(
+    data: dict[str, Any],
+    point: dict[str, float],
+    timings: Mapping[str, SweepTiming],
+    calibration: SlabCalibration,
+    period_ns: int,
+) -> tuple[int, dict[str, int]]:
+    """Check the earliest permitted next encoder edge, not only nominal cadence."""
+    shortest = int(point.get("minimum_period_ns", period_ns))
+    active = {
+        path["view_id"]: int(point.get(f"{key}_active_ns", 0))
+        for key, path in data["paths"].items()
+    }
+    if (
+        any(t.provenance == "assumed" for t in timings.values())
+        and data["profile_id"] == "quest-cxp-pair-75-v2"
+    ):
+        # Commissioning envelope from the Quest global-reset traces.
+        # Older installations have no explicit occupancy fields.
+        shortest = min(shortest, 20_840_000)
+        active = {view: max(span, 9_300_000) for view, span in active.items()}
+    return shortest, _check_windows(
+        timings, calibration, shortest, data["interleaving"]["guard_ns"], active
+    )
 
 
 def compile_path_plan(
@@ -133,7 +173,9 @@ def compile_path_plan(
     interleaving = data["interleaving"]
     # Round once from the actual stage speed. Never accumulate a rounded half-cycle.
     period = 1e9 / rate
-    phase_ns = round(period * interleaving["phase_fraction"])
+    phase_ns = round(
+        period * point.get("phase_fraction", interleaving["phase_fraction"])
+    )
     timings = {}
     for index, path in enumerate(paths):
         timing = dict(path["timing"])
@@ -145,7 +187,7 @@ def compile_path_plan(
             **timing,
         )
     # Fractional periods alternate between the two nearest nanosecond ticks.
-    _check_windows(timings, calibration, floor(period), interleaving["guard_ns"])
+    _clearance(data, point, timings, calibration, floor(period))
     plan = plan_slab(calibration, request, view_timings=timings)
     if any(s.frame_count > data["motion"]["max_frames"] for s in plan.sweeps):
         raise ValueError("Camera sweep exceeds the profile frame limit")
@@ -171,6 +213,16 @@ def timing_report(
     rate = plan.sampling.frame_rate_hz
     directions = sorted({1 if s.signed_step_um > 0 else -1 for s in plan.sweeps})
     reference = timings[paths[0]["view_id"]].midpoint_ns
+    point = instrument.operating_point(
+        rate,
+        timings[paths[0]["view_id"]].exposure_ns / 1e6,
+        spacing_um=plan.sampling.mechanical_spacing_um,
+    )
+    # Rebuild trigger order explicitly. Manifest timing entries can be sorted by ID.
+    ordered = {p["view_id"]: timings[p["view_id"]] for p in paths}
+    shortest, gaps = _clearance(
+        instrument.to_dict(), point, ordered, plan.calibration, floor(1e9 / rate)
+    )
     report = []
     for path in paths:
         view = path["view_id"]
@@ -181,6 +233,7 @@ def timing_report(
                 "view_id": view,
                 "camera_id": path["camera"]["serial_number"],
                 "timing": timing.to_dict(),
+                "planned_clearance_ns": gaps[view],
                 "first_group_midpoint_ns": timing.midpoint_ns,
                 "last_exposure_end_ns": timing.exposure_end_ns(rows),
                 "row_midpoints_ns": timing.offsets_ns([0, rows - 1], rows).tolist(),
@@ -195,6 +248,7 @@ def timing_report(
         )
     return {
         "path_mode": mode,
+        "minimum_period_ns": shortest,
         "encoder_period_ns": round(1e9 / rate),
         "per_camera_hz": rate,
         "aggregate_hz": rate * len(paths),

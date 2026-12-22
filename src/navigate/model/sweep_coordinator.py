@@ -15,6 +15,7 @@ from dataclasses import asdict, replace
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, cast
+from uuid import uuid4
 
 import numpy as np
 
@@ -286,6 +287,8 @@ class SweepCoordinator:
             requested_context=requested_context,
             confirmed_context=confirmed_context,
             resume=resume,
+            allow_paired_resume=self.allow_physical
+            and getattr(self.backend, "physical_interleaved", False),
         )
         self._journal = journal
         positions = tuple(
@@ -440,6 +443,16 @@ class SweepCoordinator:
         result = SlabRunResult(tuple(attempts), len(plan.sweeps), was_cancelled)
         journal.finish_run(cancelled=was_cancelled)
         telemetry = {}
+        if (
+            self.allow_physical
+            and getattr(self.backend, "physical_interleaved", False)
+            and self.backend.sessions
+        ):
+            # Archive the session under the writer lease. A resumed job
+            # replaces the latest summary, never the earlier timing traces.
+            archive = f"hardware-evidence-{uuid4().hex}.json"
+            _save_json(root / archive, self.backend.confirmed_context())
+            telemetry["hardware_evidence_file"] = archive
         summary = getattr(self.backend, "stage_transition_summary", None)
         if getattr(self.backend, "retain_stage_position", False) and callable(summary):
             telemetry["stage_transitions"] = summary()

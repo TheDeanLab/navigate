@@ -188,10 +188,8 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         from navigate.model.slab_interleaving import compile_path_plan
 
         if value["backend"] == "physical":
-            if execution != "independent" or value["path_mode"] != "interleaved":
-                raise ValueError(
-                    "Physical camera pairing requires interleaved independent rows"
-                )
+            if value["path_mode"] != "interleaved":
+                raise ValueError("Physical camera pairing requires interleaved views")
             if settling != 2000:
                 raise ValueError("Set velocity settling to 2000 ms for the Quest pair")
         instrument = SlabInstrument.from_dict(value.get("instrument", {}))
@@ -264,8 +262,11 @@ def _summary(plan: SlabPlan) -> dict[str, Any]:
     from navigate.model.devices.APIs.asi.native_raster import native_raster_candidates
 
     groups = plan_sweep_groups(plan)
-    # The installed native raster executor has only one physical camera clock.
-    native = () if plan.view_timings else native_raster_candidates(plan)
+    native = (
+        native_raster_candidates(plan)
+        if not plan.view_timings or plan.request.view_groups
+        else ()
+    )
     return _snapshot(
         {
             "sweep_count": len(plan.sweeps),
@@ -718,6 +719,8 @@ class SlabAcquisitionService:
                 preview["native_raster_execution_enabled"] = not blockers
                 if not blockers:
                     preview["pass_count"] = len(backend.execution_groups(plan))
+                    if plan.view_timings:
+                        preview["interleaved_pass_count"] = preview["pass_count"]
             preview.update(
                 normalized_settings=_snapshot(normalized),
                 execution_allowed=not blockers,
@@ -738,7 +741,7 @@ class SlabAcquisitionService:
                 or settings.get("scope_only") is not True
             ):
                 raise ValueError("Physical slab acquisition remains unqualified")
-            if settings["resume"]:
+            if settings["resume"] and settings.get("path_mode") != "interleaved":
                 raise ValueError(
                     "Physical resume remains unqualified; choose a new run folder"
                 )
@@ -757,6 +760,12 @@ class SlabAcquisitionService:
             ):
                 raise ValueError("Instrument configuration changed; preview again")
             backend = self._physical_backend_factory(settings)
+            if settings["resume"]:
+                from navigate.model.slab_manifest import validate_pair_resume
+
+                saved = load_slab_manifest(settings["output_directory"])
+                validate_pair_resume(saved)
+                backend.restore_resume_windows(saved.confirmed_context)
             frozen_identity = settings.get("resolved_instrument_fingerprint")
             if (
                 frozen_identity is not None

@@ -1237,6 +1237,9 @@ class Model:
                     from navigate.model.physical_pair import PhysicalPairBackend
 
                     backend_type = PhysicalPairBackend
+                    native_options["native_raster"] = (
+                        settings.get("scan_execution") == "native"
+                    )
                     native_options["other_cameras"] = [
                         other.camera
                         for other in self.microscopes.values()

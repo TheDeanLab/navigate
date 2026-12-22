@@ -533,7 +533,13 @@ def _planned_groups(
             native_execution_groups,
         )
 
-        groups = native_execution_groups(plan)
+        limits = context.get("instrument", {}).get("motion", {})
+        groups = native_execution_groups(
+            plan,
+            max_rows=limits.get("max_native_rows", 8),
+            max_frames=limits.get("max_frames", 2**32 - 1),
+            paired=bool(plan.view_timings),
+        )
         if context["native_raster_groups"] != [list(g) for g in groups]:
             raise ValueError("Native batch history differs from the frozen plan")
         return groups
@@ -718,6 +724,26 @@ def _verify_complete(
             raise ValueError("Complete sweep is missing a full pixel chunk")
 
 
+def validate_pair_resume(manifest: SlabManifest) -> None:
+    """Only continue a cleanly closed, explicitly paired, partial acquisition."""
+    confirmed = manifest.confirmed_context
+    if (
+        not manifest.plan.view_timings
+        or manifest.requested_context.get("path_mode") != "interleaved"
+        or confirmed.get("paired_resume_version") != 1
+        or confirmed.get("simulation") is not False
+        or confirmed.get("scope_only") is not True
+        or any(c.simulation for c in manifest.capabilities)
+    ):
+        raise ValueError("Resume requires a matching physical paired run")
+    if any(a.result is None or a.result.cleanup_errors for a in manifest.attempts):
+        raise ValueError("Resume refused: interrupted or unresolved cleanup")
+    if len({a.sweep_index for a in manifest.attempts if a.execution_complete}) == len(
+        manifest.plan.sweeps
+    ):
+        raise ValueError("The paired run is already complete")
+
+
 class SlabManifestStore:
     """Single-worker atomic journal; resume refuses any unresolved cleanup."""
 
@@ -757,6 +783,7 @@ class SlabManifestStore:
         requested_context: Mapping[str, Any] | None = None,
         confirmed_context: Mapping[str, Any] | None = None,
         resume: bool = False,
+        allow_paired_resume: bool = False,
     ) -> SlabManifestStore:
         """Bind settings and validate existing completed attempts before motion."""
         expected = _new_manifest(
@@ -783,7 +810,9 @@ class SlabManifestStore:
                     "Resume plan, settings or acquisition identity changed"
                 )
             if any(not caps.simulation for caps in manifest.capabilities):
-                raise ValueError("Automatic physical slab resume is not qualified")
+                if not allow_paired_resume:
+                    raise ValueError("Automatic physical slab resume is not qualified")
+                validate_pair_resume(manifest)
             for attempt in manifest.attempts:
                 if attempt.result is None or attempt.result.cleanup_errors:
                     raise ValueError(

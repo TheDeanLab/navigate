@@ -356,6 +356,7 @@ class ASISlabMotion(SlabMotionSession):
         self._position_speed_saved = None
         self._transition_saved = {}
         self.fixed_axes = False
+        self.transition_axes: frozenset[str] = frozenset()
         self.approach_lead_um = 0.0
         self.retrace_percent: float | None = None
         self._saved_retrace: float | None = None
@@ -463,7 +464,7 @@ class ASISlabMotion(SlabMotionSession):
             if not math.isfinite(position):
                 raise RuntimeError(f"Nonfinite Tiger {axis} transition position")
             if abs(position - target) > 0.3 + 1e-9:
-                if self.fixed_axes:
+                if self.fixed_axes and axis not in self.transition_axes:
                     raise ValueError(f"Fixed {axis} differs from the current position")
                 self._move_transition(axis, target, start=position)
         self.evidence["armed_positions_um"] = {
@@ -480,9 +481,6 @@ class ASISlabMotion(SlabMotionSession):
         self._prepare_scan()
 
     def _prepare_scan(self) -> None:
-        if self.backend.native:
-            self._prepare_native_scan()
-            return
         b = self.backend
         caps = self.tiger.discover_scan_capabilities(
             self.fast, encoder_output=b.encoder_output, encoder_axis=self.fast
@@ -505,6 +503,9 @@ class ASISlabMotion(SlabMotionSession):
                     )
                 self.tiger._scan_ack(f"ES {self.fast}-")
                 self.evidence["fast_sync_reset_before_approach"] = True
+        if b.native:
+            self._prepare_native_scan()
+            return
         self.saved_t = number_assignment(
             self.tiger._scan_exchange(f"{self.backend.card}SCANV T?"), "T"
         )
@@ -531,6 +532,17 @@ class ASISlabMotion(SlabMotionSession):
         low, high = sorted((sweep.fast_start_um, end))
         if low - margin_um < limits[0] or high + margin_um > limits[1]:
             raise ValueError("Physical scan envelope exceeds configured limits")
+        self._prepare_approach()
+        try:
+            self.scan = self.tiger.prepare_scan(caps, program)
+        except BaseException:
+            candidate = getattr(self.tiger, "_scan_sessions", {}).get(self.backend.card)
+            if candidate is not None and candidate.program is program:
+                self.scan = candidate
+            raise
+
+    def _prepare_approach(self) -> None:
+        """Set the same verified retrace policy before either scan mode."""
         if self.retrace_percent is not None:
             self._saved_retrace = self._read_retrace()
             self.evidence["retrace_percent"] = {
@@ -539,13 +551,6 @@ class ASISlabMotion(SlabMotionSession):
             }
             self._set_retrace(self.retrace_percent)
         self._position_for_scan()
-        try:
-            self.scan = self.tiger.prepare_scan(caps, program)
-        except BaseException:
-            candidate = getattr(self.tiger, "_scan_sessions", {}).get(self.backend.card)
-            if candidate is not None and candidate.program is program:
-                self.scan = candidate
-            raise
 
     def _read_retrace(self) -> float:
         """Read the addressed Tiger card's retrace percentage."""
@@ -863,7 +868,7 @@ class ASISlabMotion(SlabMotionSession):
             ]
             / 1000,
         )
-        if self.fixed_axes and axis == self.slow:
+        if self.fixed_axes and axis == self.slow and abs(start - target) <= 1:
             # A submicron correction at the ordinary 100 µm/s row speed
             # overshot the commanded segment on the loaded Tiger.
             speed = min(speed, 0.010)
@@ -1017,7 +1022,12 @@ class ASISlabMotion(SlabMotionSession):
 
     def _prepare_native_scan(self) -> None:
         plan = self.backend.plan
-        groups = tuple((plan.sweeps.index(s.sweep),) for s in self.specs)
+        width = 2 if self.fixed_axes else 1
+        indices = {s.sweep_id: i for i, s in enumerate(plan.sweeps)}
+        groups = tuple(
+            tuple(indices[s.sweep.sweep_id] for s in self.specs[i : i + width])
+            for i in range(0, len(self.specs), width)
+        )
         program = compile_native_raster(plan, groups)
         program = replace(
             program,
@@ -1081,7 +1091,7 @@ class ASISlabMotion(SlabMotionSession):
         # The outer session restores the original value with the verified Tiger
         # decimal-rounding workaround after all motion settings are restored.
         self.tiger._scan_ack(f"{self.backend.card}SCANV T=0")
-        self._position_for_scan()
+        self._prepare_approach()
         saved = {
             k: number_assignment(
                 self.tiger._scan_exchange(f"{k} {self.slow}?"), self.slow
@@ -1180,7 +1190,7 @@ class ASISlabMotion(SlabMotionSession):
                 raise RuntimeError(
                     f"Fixed {self.slow} exceeded the calibrated stage limits"
                 )
-            if imaging:
+            if imaging and not self.backend.native:
                 lo, hi = self.evidence.get("imaging_row_range_um", (slow, slow))
                 self.evidence["imaging_row_range_um"] = [min(lo, slow), max(hi, slow)]
             # Short X returns produced transient Y readings up to 1.2 µm.
@@ -1194,12 +1204,15 @@ class ASISlabMotion(SlabMotionSession):
             ):
                 lo, hi = observed.get(axis, (pos, pos))
                 observed[axis] = [min(lo, pos), max(hi, pos)]
+                if self.backend.native and axis == self.slow:
+                    continue
                 if not math.isclose(pos, target, rel_tol=0, abs_tol=tolerance + 1e-6):
                     raise RuntimeError(
                         f"Fixed {axis} read {pos:g} µm during scan, expected {target:g} ± {tolerance:g} µm"
                     )
         if self.backend.native:
-            slow = self.tiger.get_axis_position_um(self.slow)
+            if not self.fixed_axes:
+                slow = self.tiger.get_axis_position_um(self.slow)
             self.backend.check_position(self.slow, slow)
             targets = [s.sweep.slow_um for s in self.specs]
             margin = self.motion["extra_margin_um"]

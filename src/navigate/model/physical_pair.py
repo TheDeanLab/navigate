@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import ExitStack, contextmanager
 from ctypes import c_int32
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import math
 import time
 from typing import Any, Callable, Iterator
@@ -89,7 +90,7 @@ class _SecondaryCamera:
 
 
 class PhysicalPairBackend:
-    """Commissioned full-frame, fixed-height independent-row camera pairing."""
+    """Scope-only full-frame pairing with guarded row and height transitions."""
 
     physical_interleaved = True
     native_raster = False
@@ -109,6 +110,7 @@ class PhysicalPairBackend:
         controller_exclusive: bool,
         suspend_polling: Callable[[], None],
         resume_polling: Callable[[], None],
+        native_raster: bool = False,
     ) -> None:
         if (
             scope_only is not True
@@ -118,6 +120,7 @@ class PhysicalPairBackend:
             raise ValueError(
                 "The Quest pair requires scope-only, exclusive control and 2000 ms settling"
             )
+        self.native_raster = native_raster
         self.daq = daq
         self.camera = camera
         self.other_cameras = other_cameras
@@ -201,40 +204,115 @@ class PhysicalPairBackend:
                 adapters.append(adapter)
             yield adapters
 
+    def execution_groups(self, plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
+        """Keep each paired row or same-height raster indivisible."""
+        if not self.native_raster:
+            return plan_sweep_groups(plan)
+        from navigate.model.devices.APIs.asi.native_raster import (
+            native_execution_groups,
+        )
+
+        motion = self.config["motion"]
+        return native_execution_groups(
+            plan,
+            paired=True,
+            max_rows=motion["max_native_rows"],
+            max_frames=motion["max_frames"],
+        )
+
+    def restore_resume_windows(self, saved: dict[str, Any]) -> None:
+        """Recheck the original travel budget during fresh stage preflight."""
+        if saved.get("instrument_fingerprint") != self.instrument.fingerprint:
+            raise ValueError("Resume instrument identity changed")
+        adapter = self.motion_adapter
+        policy = self.config["motion"]
+
+        def checked(bounds: list[float], limit: float) -> tuple[float, float]:
+            lo, hi = bounds
+            if not (
+                math.isfinite(lo) and math.isfinite(hi) and 0 < hi - lo <= limit + 1e-8
+            ):
+                raise ValueError("Invalid saved travel window")
+            return lo, hi
+
+        adapter.height_window_um = checked(
+            saved["height_window_um"], policy["max_height_span_um"]
+        )
+        adapter.axis_windows_um = {
+            axis: checked(saved["axis_travel_windows_um"][axis], budget)
+            for axis, budget in policy["axis_max_span_um"].items()
+        }
+
     def preflight(self, plan: SlabPlan) -> None:
         if any(not session.restored for session in self.sessions):
             raise RuntimeError("Previous pair needs recovery")
+        self.plan = None
         if (
             plan.request.timing_mode != "encoder"
             or len({s.channel for s in plan.sweeps}) != 1
-            or len(plan.height_positions_um) != 1
         ):
-            raise ValueError("Use one channel, one fixed height and encoder timing")
-        if len({s.slow_um for s in plan.sweeps}) != 1:
-            raise ValueError("This commissioning profile supports one fixed Y row")
-        groups = plan_sweep_groups(plan)
-        if len(groups) != 1 or tuple(s.view.view_id for s in plan.sweeps) != tuple(
-            p["view_id"] for p in self.paths
+            raise ValueError("Use one channel and encoder timing for paired scans")
+        if self.motion_adapter.stage.stage_limits is not True:
+            raise ValueError("Enable stage limits before paired scanning")
+        views = tuple(p["view_id"] for p in self.paths)
+        if any(
+            tuple(plan.sweeps[i].view.view_id for i in row) != views
+            for row in plan_sweep_groups(plan)
         ):
-            raise ValueError("Plan one shared A/B trajectory")
+            raise ValueError("Plan one shared A/B trajectory per row")
         timings = dict(plan.view_timings)
-        self.delays = tuple(
-            timings[s.view.view_id].trigger_delay_ns for s in plan.sweeps
-        )
+        self.delays = tuple(timings[view].trigger_delay_ns for view in views)
         for sweep in plan.sweeps:
             self.describe(sweep)
+        groups = self.execution_groups(plan)
+        for group in groups:
             self.daq.preflight_slab_program(
-                PairProgram(self.instrument, sweep.frame_count, self.delays)
+                PairProgram(
+                    self.instrument,
+                    sum(plan.sweeps[i].frame_count for i in group[::2]),
+                    self.delays,
+                    len(group) // 2,
+                )
             )
-        self.motion_adapter.preflight(plan, native=False)
-        self.check_stationary_axes(plan.sweeps[0])
+        self.motion_adapter.preflight(plan, native=self.native_raster)
+        self.transition_axes = frozenset(
+            axis
+            for axis, values in (
+                ("Y", {s.slow_um for s in plan.sweeps}),
+                ("Z", set(plan.height_positions_um)),
+            )
+            if len(values) > 1
+        )
+        if self.native_raster:
+            adapter = self.motion_adapter
+            lo, hi = adapter._limits(plan, adapter.logical["slow"])
+            margin = self.config["motion"]["extra_margin_um"]
+            if any(not lo + margin <= s.slow_um <= hi - margin for s in plan.sweeps):
+                raise ValueError(
+                    "Native paired Y travel and margin exceed stage limits"
+                )
+        self.check_stationary_axes(plan.sweeps[0], before_positioning=True)
         with self.cameras():
             pass
+        self.groups = {tuple(plan.sweeps[i].sweep_id for i in g): g for g in groups}
         self.plan = plan
 
-    def check_stationary_axes(self, sweep: SweepPlan) -> None:
+    def check_stationary_axes(
+        self, sweep: SweepPlan, *, before_positioning: bool = False
+    ) -> None:
+        if before_positioning:
+            adapter = self.motion_adapter
+            if adapter.stage.stage_limits is not True:
+                raise ValueError("Enable stage limits before paired scanning")
+            for role, axis in zip(("fast", "slow", "height"), adapter.axes):
+                low, high = adapter._limits(adapter.plan, adapter.logical[role])
+                if not low <= adapter.tiger.get_axis_position_um(axis) <= high:
+                    raise ValueError(f"Tiger {axis} is outside the configured limits")
         for axis, target in (("Y", sweep.slow_um), ("Z", sweep.height_um)):
             actual = self.motion_adapter.tiger.get_axis_position_um(axis)
+            if before_positioning and axis in self.transition_axes:
+                self.motion_adapter.check_position(axis, actual)
+                continue
             if not math.isclose(actual, target, rel_tol=0, abs_tol=0.300001):
                 raise ValueError(
                     f"Pair requires fixed {axis}. Current {actual:g} µm, target {target:g} µm"
@@ -243,9 +321,13 @@ class PhysicalPairBackend:
     def describe(self, sweep: SweepPlan) -> SweepCapabilities:
         if (
             sweep.focus_um is not None
-            or not math.isclose(abs(sweep.signed_step_um), 1.4)
-            or not math.isclose(sweep.speed_um_s, 52.5)
-            or tuple(sweep.view.shape) != (2304, 4096)
+            or not math.isclose(abs(sweep.signed_step_um), self.point["spacing_um"])
+            or not math.isclose(sweep.speed_um_s, self.point["speed_um_s"])
+            or not any(
+                sweep.view.view_id == p["view_id"]
+                and tuple(sweep.view.shape) == tuple(p["camera"]["shape"])
+                for p in self.paths
+            )
         ):
             raise ValueError(
                 "Pair requires full frames at 1.4 µm and 52.5 µm/s without focus motion"
@@ -262,21 +344,31 @@ class PhysicalPairBackend:
     def create_group_session(
         self, specs: tuple[SweepSpec, ...], ring_capacity: int
     ) -> PairSession:
+        indices = (
+            self.groups.get(tuple(s.sweep.sweep_id for s in specs))
+            if self.plan is not None
+            else None
+        )
         if (
-            self.plan is None
-            or tuple(s.sweep for s in specs) != self.plan.sweeps
+            not indices
+            or tuple(s.sweep for s in specs)
+            != tuple(self.plan.sweeps[i] for i in indices)
             or any(not s.restored for s in self.sessions)
             or tuple(s.stream.camera_id for s in specs)
             != tuple(p["camera"]["serial_number"] for p in self.paths)
+            * (len(indices) // 2)
         ):
             raise RuntimeError("Preflight the exact pair before arming")
-        session = PairSession(self, specs, ring_capacity)
+        session = (NativePairSession if self.native_raster else PairSession)(
+            self, specs, ring_capacity
+        )
         self.sessions.append(session)
         return session
 
     def confirmed_context(self) -> dict[str, Any]:
-        return dict(
+        context = dict(
             simulation=False,
+            paired_resume_version=1,
             scope_only=True,
             independent_inhibit_qualified=False,
             profile=self.config["profile_id"],
@@ -284,13 +376,22 @@ class PhysicalPairBackend:
             instrument_fingerprint=self.instrument.fingerprint,
             wiring=PairProgram.wiring(self.instrument),
             settling_time_ms=self.motion_adapter.settling_time_ms,
-            nominal_period_ns=26666667,
-            actual_period_ns=26666667,
+            nominal_period_ns=round(self.point["nominal_interval_ms"] * 1e6),
+            actual_period_ns=round(
+                self.point["spacing_um"] / self.point["speed_um_s"] * 1e9
+            ),
             camera_mode="global reset edge",
             position_quality="planned_encoder_lattice_not_optically_qualified",
             sessions=[s.evidence for s in self.sessions],
             **self.motion_adapter.confirmed_context(),
         )
+
+        if self.native_raster and self.plan:
+            context.update(
+                native_raster=True,
+                native_raster_groups=[list(g) for g in self.groups.values()],
+            )
+        return context
 
     def recover(self) -> bool:
         failures = []
@@ -376,6 +477,7 @@ class PairSession:
         self.evidence = {"return_samples": [], "host_stop_issued": False, "cameras": {}}
         self.motion = backend.motion_adapter.create_session(specs, self.evidence)
         self.motion.fixed_axes = True
+        self.motion.transition_axes = backend.transition_axes
         # Approach the controller's run-in point in the scan direction.
         # Keep the encoder boundary and the SCANV settling time unchanged.
         self.motion.approach_lead_um = PAIR_APPROACH_LEAD_UM
@@ -391,7 +493,10 @@ class PairSession:
         self.restored = self.inhibited = self.suspended = False
         self.stage_restored = self.stopped = False
         self.quiet_since: float | None = None
-        self.expected = specs[0].sweep.frame_count
+        self.row_count = len(specs) // 2
+        self.frames_per_row = specs[0].sweep.frame_count
+        self._waiting_for_rise: int | None = None
+        self.expected = self.frames_per_row * self.row_count
 
     def set_cancel_check(self, check: Callable[[], None]) -> None:
         self._check_cancel = check
@@ -400,14 +505,21 @@ class PairSession:
     def prepare(self) -> None:
         self.backend.suspend_polling()
         self.suspended = True
-        self.backend.check_stationary_axes(self.specs[0].sweep)
+        if self.backend.motion_adapter.stage.stage_limits is not True:
+            raise RuntimeError("Paired motion requires enabled stage limits")
+        self.backend.check_stationary_axes(self.specs[0].sweep, before_positioning=True)
         adapters = self.handles.enter_context(self.backend.cameras())
         for spec, adapter in zip(self.specs, adapters):
             member = _Member(adapter, spec, self.capacity)
             self.members[spec.stream] = member
             self.evidence["cameras"][spec.stream.camera_id] = member.evidence
         self.ni = self.backend.daq.create_pair_sweep(
-            PairProgram(self.backend.instrument, self.expected, self.trigger_offsets_ns)
+            PairProgram(
+                self.backend.instrument,
+                self.expected,
+                self.trigger_offsets_ns[:2],
+                self.row_count,
+            )
         )
         self.motion.prepare()
 
@@ -438,6 +550,9 @@ class PairSession:
         )
 
     def start_scan(self) -> None:
+        self._check_cancel()
+        if self.backend.motion_adapter.stage.stage_limits is not True:
+            raise RuntimeError("Stage limits were disabled before paired launch")
         self.backend.check_stationary_axes(self.specs[0].sweep)
         if not self.is_ready():
             raise RuntimeError("Unexpected pre-scan encoder or camera activity")
@@ -452,17 +567,21 @@ class PairSession:
         Require a fresh counter read before aborting. The NI timestamps remain
         authoritative for validation even if polling misses the entire window.
         """
-        if not counts["sync"] or counts["enc"]:
+        rising = counts["sync"]
+        previous = (rising // 2) * self.frames_per_row if rising > 1 else 0
+        if rising % 2 == 0 or counts["enc"] > previous:
+            self._waiting_for_encoder_since = None
             return counts
         now = time.monotonic()
-        if self._waiting_for_encoder_since is None:
+        if self._waiting_for_encoder_since is None or self._waiting_for_rise != rising:
+            self._waiting_for_rise = rising
             self._waiting_for_encoder_since = now
             return counts
         elapsed = now - self._waiting_for_encoder_since
         if elapsed < PAIR_SYNC_LIMIT_TICKS / 100_000:
             return counts
         fresh = self.ni.counts()
-        if fresh["enc"]:
+        if fresh["enc"] > previous:
             return fresh
         self.counts = fresh
         self.evidence["counts"] = fresh
@@ -482,7 +601,8 @@ class PairSession:
         if self.started and not self.inhibited and not self.natural:
             counts = self._check_encoder_start(self.ni.counts())
             if any(
-                v > (2 if k == "sync" else self.expected) for k, v in counts.items()
+                v > (2 * self.row_count if k == "sync" else self.expected)
+                for k, v in counts.items()
             ):
                 raise RuntimeError(
                     f"Unexpected extra encoder or camera edges: {counts}"
@@ -612,3 +732,94 @@ class PairSession:
             self.backend.resume_polling()
             self.suspended = False
         self.restored = True
+
+
+class NativePairSession(PairSession):
+    """Two camera epochs, with separate receipts and disk streams for every row."""
+
+    def __init__(
+        self,
+        backend: PhysicalPairBackend,
+        specs: tuple[SweepSpec, ...],
+        ring_capacity: int,
+    ) -> None:
+        super().__init__(backend, specs, ring_capacity)
+        self.trigger_offsets_ns = backend.delays * self.row_count
+        self._index = {s.stream: i for i, s in enumerate(specs)}
+        self._queues = {s.stream: deque() for s in specs}
+        self._original: dict[FrameReceipt, FrameReceipt] = {}
+        self._status: dict[int, SweepObservation] = {}
+        self._receivers: set[FrameStream] = set()
+        self.evidence.update(
+            native_raster=True,
+            members=[asdict(s.stream) for s in specs],
+            frames_per_row=self.frames_per_row,
+        )
+
+    def arm_camera(self, stream: FrameStream) -> None:
+        if self._index[stream] < 2:
+            super().arm_camera(stream)
+
+    def arm_receiver(self, stream: FrameStream) -> None:
+        if self._index[stream] < 2:
+            super().arm_receiver(stream)
+        self._receivers.add(stream)
+
+    def is_ready(self) -> bool:
+        return self._receivers == self._index.keys() and super().is_ready()
+
+    def collect_status(self, stream: FrameStream, max_frames: int) -> SweepObservation:
+        """Split the continuous sequence of each camera without renumbering gaps."""
+        index = self._index[stream]
+        row, cam = divmod(index, 2)
+        n = self.frames_per_row
+        siblings = self.specs[cam::2]
+        # Poll once per camera per pass through the coordinator. Never ask
+        # the camera for another batch while an earlier receipt awaits copy.
+        if (row == 0 or cam not in self._status) and not any(
+            self._queues[s.stream] for s in siblings
+        ):
+            obs = super().collect_status(siblings[0].stream, max_frames)
+            self._status[cam] = obs
+            for raw in obs.batch.receipts:
+                line, seq = divmod(raw.camera_sequence, n)
+                if not 0 <= line < self.row_count or raw.stream != siblings[0].stream:
+                    raise RuntimeError(
+                        "Unexpected native pair camera sequence or identity"
+                    )
+                receipt = replace(
+                    raw,
+                    stream=siblings[line].stream,
+                    camera_sequence=seq,
+                    sequence_source="native_batch_camera_counter",
+                )
+                if receipt in self._original:
+                    raise RuntimeError("Duplicate native pair receipt")
+                self._queues[receipt.stream].append(receipt)
+                self._original[receipt] = raw
+        obs = self._status[cam]
+        queue = self._queues[stream]
+        receipts = []
+        if not any(self._queues[s.stream] for s in siblings[:row]):
+            while queue and len(receipts) < max_frames:
+                receipts.append(queue.popleft())
+
+        def local(count: int | None) -> int:
+            return min(n, max(0, (count or 0) - row * n))
+
+        # Per-row counts become authoritative only when NI verifies every
+        # SYNC window and both full timestamp trains at natural completion.
+        frames = local(obs.camera_frames)
+        return SweepObservation(
+            FrameBatch(tuple(receipts), obs.batch.issues, frames, obs.batch.status),
+            local(obs.position_events),
+            local(obs.frame_launches),
+            frames,
+            obs.motion_done,
+            obs.daq_done,
+            obs.camera_done and not any(self._queues[s.stream] for s in siblings),
+            exposure_events=local(obs.exposure_events),
+        )
+
+    def copy_frame(self, receipt: FrameReceipt, target: np.ndarray) -> None:
+        super().copy_frame(self._original.pop(receipt), target)

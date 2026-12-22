@@ -421,11 +421,18 @@ class SlabInstrument:
         ):
             raise ValueError("At least one verified operating point is required")
         for index, point in enumerate(timing["operating_points"]):
-            _fields(
-                point,
-                {"spacing_um", "nominal_interval_ms", "speed_um_s", "exposure_ms"},
-                "operating point",
-            )
+            fields = {"spacing_um", "nominal_interval_ms", "speed_um_s", "exposure_ms"}
+            if version == 2 and isinstance(point, dict):
+                fields.update(
+                    set(point)
+                    & {
+                        "phase_fraction",
+                        "minimum_period_ns",
+                        "path_a_active_ns",
+                        "path_b_active_ns",
+                    }
+                )
+            _fields(point, fields, "operating point")
             for key, number in point.items():
                 _positive(number, key)
             if (
@@ -435,6 +442,16 @@ class SlabInstrument:
                 raise ValueError(
                     "Actual interval cannot be shorter than requested interval"
                 )
+            if point.get("phase_fraction", 0) >= 1:
+                raise ValueError("Operating point phase_fraction must be below one")
+            for key in ("minimum_period_ns", "path_a_active_ns", "path_b_active_ns"):
+                if key in point and type(point[key]) is not int:
+                    raise ValueError(f"{key} must be integer nanoseconds")
+            if (
+                point.get("minimum_period_ns", 0)
+                > point["spacing_um"] / point["speed_um_s"] * 1e9
+            ):
+                raise ValueError("Minimum period cannot exceed the operating period")
             for previous in timing["operating_points"][:index]:
                 if (
                     math.isclose(
@@ -582,6 +599,14 @@ class SlabInstrument:
         for alias, identity in template["daq"]["devices"].items():
             if alias in data["daq"]["devices"]:
                 identity["name"] = data["daq"]["devices"][alias]["name"]
+        # Travel budgets are installation policy. Keep the Z guard mandatory
+        # even when an installation permits multiple specimen heights.
+        motion = data["motion"]
+        height = motion["max_height_span_um"]
+        if 1 < height <= 2000 and motion["axis_max_span_um"] == {"Z": height}:
+            template["motion"].update(
+                max_height_span_um=height, axis_max_span_um={"Z": height}
+            )
         if data != template:
             raise ValueError(
                 "Other dual-path profiles are synthetic only. Install the qualified Quest pair profile."

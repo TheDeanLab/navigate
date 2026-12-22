@@ -1714,3 +1714,97 @@ def test_interrupted_pair_row_stops_before_restoring_settings(setup) -> None:
     assert motion.evidence["host_stop_issued"]
     assert setup.exchange("S Y?") == ":A Y=1.34"
     setup.tiger.move_axis.assert_called_once_with("Y", 0)
+
+
+@pytest.mark.parametrize("move_axes", [False, True])
+def test_paired_motion_only_moves_explicit_volume_axes(setup, move_axes: bool) -> None:
+    """A live stage readback alone must never grant transition permission."""
+    plan = multi_plan(setup)
+    adapter = setup.backend.motion_adapter
+    adapter.height_window_um = None
+    adapter.axis_windows_um = {}
+    setup.backend.preflight(plan)
+    motion = setup.session.motion
+    motion.spec = replace(motion.spec, sweep=plan.sweeps[-1])
+    motion.fixed_axes = True
+    if move_axes:
+        motion.transition_axes = frozenset(("Y", "Z"))
+        motion.prepare()
+        assert setup.positions["Y"] == 20
+        assert setup.positions["Z"] == 30
+        assert not motion._transition_saved
+        assert [value["axis"] for value in motion.evidence["transitions"]] == ["Y", "Z"]
+    else:
+        with pytest.raises(ValueError, match="Fixed Y"):
+            motion.prepare()
+        setup.tiger.move_axis.assert_not_called()
+    motion.stop(natural=False)
+    motion.restore()
+    motion.release()
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_paired_native_staging_preserves_groups_and_retrace(
+    setup, monkeypatch, tmp_path, direction: int
+) -> None:
+    """Compile paired raster commands with an emulated Tiger at both signs."""
+    from navigate.model.devices.stage import slab_asi
+    from navigate.model.slab_acquisition import _normalize
+    from navigate.tools.simulate_dual_slab import example_settings
+    from navigate.tools.slab_geometry import plan_sweep_groups
+
+    settings = example_settings(tmp_path, direction=direction)
+    for axis in settings["calibration"]["axes"]:
+        axis["limits_um"] = [-5000, 5000]
+    _, plan = _normalize(settings)
+    groups = plan_sweep_groups(plan)[:2]
+    specs = tuple(
+        replace(
+            setup.session.spec,
+            sweep=plan.sweeps[index],
+            destination_bounds=(4, 1, 1, 1000),
+        )
+        for group in groups
+        for index in group
+    )
+    adapter = setup.backend.motion_adapter
+    adapter.plan = plan
+    adapter.logical = dict(fast="x", slow="y", height="z")
+    adapter.motion.update(extra_margin_um=10, acceleration_ms=84)
+    adapter.native = True
+    adapter.set_settling_time(2000)
+    adapter.height_window_um = (-50, 50)
+    adapter.axis_windows_um = {"Z": (-50, 50)}
+    setup.scan.travel_envelope_mm = (-1, 1)
+    seen = []
+
+    def stage(tiger, fast, slow, program, *, terminal_margin_mm):
+        seen.append(program)
+        setup.scan.program = program.fast
+        return setup.scan
+
+    monkeypatch.setattr(slab_asi, "stage_native_raster", stage)
+    motion = adapter.create_session(specs, {"return_samples": []})
+    motion.fixed_axes = True
+    motion.approach_lead_um = 8
+    motion.retrace_percent = 10
+    motion.transition_axes = frozenset(("Y", "Z"))
+    motion.prepare()
+    motion.verify_ready()
+    assert seen[0].line_sweep_ids == tuple(
+        tuple(str(plan.sweeps[i].sweep_id) for i in g) for g in groups
+    )
+    assert seen[0].fast.settling_ms == 2000
+    assert motion.evidence["fast_sync_reset_before_approach"]
+    motion.start()
+    setup.scan.start.assert_called_once_with(receivers_ready=True)
+    assert motion.evidence["retrace_percent"]["armed"] == 10
+    setup.positions.update(Y=specs[-1].sweep.slow_um, X=0)
+    motion.poll_idle(imaging=True)
+    setup.positions["Z"] += 1
+    with pytest.raises(RuntimeError, match="Fixed Z"):
+        motion.poll_idle(imaging=True)
+    motion.stop(natural=False)
+    motion.restore()
+    motion.release()
+    assert motion.evidence["retrace_percent"]["restored"] == 67

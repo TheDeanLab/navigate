@@ -1682,6 +1682,10 @@ class ContinuousSlabController:
                 readiness.append(
                     f"{path['view_id']} ({path['camera_id']}) · {delay:.5g} ms after encoder · relative fast-axis offset {offsets}"
                 )
+                if "planned_clearance_ns" in path:
+                    readiness.append(
+                        f"  Planned clearance to next exposure {path['planned_clearance_ns']/1e6:.4g} ms at minimum period {schedule['minimum_period_ns']/1e6:.5g} ms."
+                    )
             if not preview.get("simulation") and len(schedule["paths"]) == 2:
                 first, second = schedule["paths"]
                 phase_ms = (
@@ -1691,11 +1695,14 @@ class ContinuousSlabController:
                 readiness.extend(
                     [
                         f"Global reset edge · 1 ms nominal exposure · {phase_ms:g} ms between camera triggers.",
-                        "X scans with Z fixed. Y may correct up to 0.5 µm after retrace. Both camera Timing Out 2 ports must already be low.",
+                        "Height stays fixed within each pass. Both camera Timing Out 2 ports must already be low.",
+                        "Paired volumes, native batches and resume require hardware qualification. Stage limits must stay enabled.",
                         "The relative displacement uses planned speed. Actual exposure gaps are checked against a 1 ms minimum.",
                     ]
                 )
-        if "native_raster_eligible_count" in summary and not schedule:
+        if "native_raster_eligible_count" in summary and (
+            not schedule or preview.get("native_raster_execution_enabled")
+        ):
             readiness.extend(
                 (
                     "",

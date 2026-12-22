@@ -338,3 +338,99 @@ def test_installed_dual_profile_rejected_before_physical_discovery(tmp_path):
     )
     with pytest.raises(ValueError, match="synthetic only"):
         service.preview(request)
+
+
+def _acquire_for_export(root: Path) -> None:
+    settings = example_settings(root)
+    settings.update(save_neuroglancer=False, create_bigstitcher_project=False)
+    service = SlabAcquisitionService()
+    service.start(service.preview(settings)["preview"]["normalized_settings"])
+    assert service.join(30)
+    assert service.status()["status"] == "complete"
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_nominal_global_pair_reopens_with_provenance(
+    tmp_path, monkeypatch, explicit
+) -> None:
+    from navigate.model import slab_neuroglancer as ng
+
+    root = tmp_path / "pair"
+    _acquire_for_export(root)
+
+    def physical_snapshot(*args, **kwargs):
+        saved = open_saved_slab(*args, **kwargs)
+        manifest = saved.manifest
+        timing = tuple(
+            (
+                view,
+                replace(
+                    t,
+                    provenance="assumed",
+                    row_model="global",
+                    row_group_size=1,
+                    row_interval_ns=0,
+                ),
+            )
+            for view, t in manifest.plan.view_timings
+        )
+        return replace(
+            saved,
+            manifest=replace(
+                manifest,
+                plan=replace(manifest.plan, view_timings=timing),
+                capabilities=tuple(
+                    replace(c, simulation=False) for c in manifest.capabilities
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(ng, "open_saved_slab", physical_snapshot)
+    with physical_snapshot(root) as src:
+        profile, warnings = default_reconstruction_profile(src)
+    assert len(warnings) == 1 and "Nominal global-reset" in warnings[0]
+    package = ng.export_neuroglancer(root, profile if explicit else None)
+    doc = json.loads((package / "sources.json").read_bytes())
+    assert doc["warnings"].count(warnings[0]) == 1
+    start_viewer(package, open_browser=False).close()
+    assert not (root / ".slab-owner").exists()
+
+
+def test_measured_camera_timing_override_is_bound_and_auditable(tmp_path) -> None:
+    from navigate.model.slab_bdv_project import export_bigstitcher_project
+    from navigate.model.slab_neuroglancer import export_neuroglancer
+
+    root = tmp_path / "pair"
+    _acquire_for_export(root)
+    with open_saved_slab(root) as saved:
+        profile, _ = default_reconstruction_profile(saved)
+        binding, other = profile.bindings
+        nominal = binding.calibration.timing
+        identity = saved.manifest.identity_hash
+
+    def override(**values):
+        clock = replace(
+            nominal, trigger_latency_ns=nominal.trigger_latency_ns + 1200, **values
+        )
+        measured = replace(
+            binding, calibration=replace(binding.calibration, timing=clock)
+        )
+        return replace(profile, profile_id="calibrated", bindings=(measured, other))
+
+    updated = override(provenance="measured", evidence_reference="timing-record-17")
+    for export, document in (
+        (export_neuroglancer, "sources.json"),
+        (export_bigstitcher_project, "project.json"),
+    ):
+        with pytest.raises(ValueError, match="timing differs"):
+            export(root, override())
+        with pytest.raises(ValueError, match="another acquisition"):
+            export(root, replace(updated, source_manifest_identity="b" * 64))
+        path = export(root, updated)
+        notes = json.loads((path / document).read_bytes())["warnings"]
+        assert any(
+            "timing-record-17" in n and "trigger_latency_ns 28800 → 30000" in n
+            for n in notes
+        )
+    start_viewer(root, open_browser=False).close()
+    assert load_slab_manifest(root).identity_hash == identity

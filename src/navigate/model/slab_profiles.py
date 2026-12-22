@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any
 
 from navigate.model.slab_export import (
@@ -41,15 +41,42 @@ def viewer_timing_warnings(
     source: SavedSlab, profile: ReconstructionProfile
 ) -> list[str]:
     """Verify the source clock and quantify any per-view affine approximation."""
+    if profile.source_manifest_identity != source.manifest.identity_hash:
+        raise ValueError("Reconstruction profile belongs to another acquisition")
     warnings = []
     planned = dict(source.manifest.plan.view_timings)
+    if any(
+        b.calibration.timing.provenance == "assumed"
+        and b.calibration.timing.row_model == "global"
+        and b.view_id in planned
+        for b in profile.bindings
+    ):
+        warnings.append(
+            "Nominal global-reset geometry includes the per-camera delay. Row-dependent integration and actual trajectory remain uncalibrated."
+        )
     for binding in profile.bindings:
         timing = binding.calibration.timing
         if planned:
             exact = planned.get(binding.view_id)
-            if exact is None or timing not in (exact, exact.linearized()):
-                raise ValueError(
-                    "Viewer timing differs from the frozen camera schedule"
+            if exact is None:
+                raise ValueError("Viewer timing refers to an unplanned view")
+            if timing not in (exact, exact.linearized()):
+                if timing.provenance != "measured":
+                    raise ValueError(
+                        "Viewer timing differs from the frozen camera schedule"
+                    )
+                # SweepTiming requires an evidence reference for measured values.
+                # Only the reconstruction changes. Keep the acquisition immutable.
+                differences = [
+                    f"{field.name} {getattr(exact, field.name)} → {getattr(timing, field.name)}"
+                    for field in fields(SweepTiming)
+                    if field.name not in ("provenance", "evidence_reference")
+                    and getattr(exact, field.name) != getattr(timing, field.name)
+                ]
+                detail = ", ".join(differences) or "timing values unchanged"
+                warnings.append(
+                    f"{binding.view_id}/{binding.channel_id} uses measured timing "
+                    f"from {timing.evidence_reference} in place of the frozen plan ({detail})."
                 )
         if timing.row_model == "linearized_grouped":
             error = timing.linearization_error_ns
@@ -121,16 +148,15 @@ def default_reconstruction_profile(
         keys = dict.fromkeys(
             (s.view.view_id, s.channel) for s in source.manifest.plan.sweeps
         )
-        return ReconstructionProfile(
+        profile = ReconstructionProfile(
             "nominal-pair-global-reset",
             source.manifest.identity_hash,
             tuple(
                 ReconstructionBinding(v, c, ReconstructionCalibration(timings[v]))
                 for v, c in keys
             ),
-        ), [
-            "Nominal global-reset geometry includes the per-camera delay. Row-dependent integration and actual trajectory remain uncalibrated."
-        ]
+        )
+        return profile, viewer_timing_warnings(source, profile)
     exposure = source.manifest.requested_context.get("exposure_time_ms")
     if (
         isinstance(exposure, bool)

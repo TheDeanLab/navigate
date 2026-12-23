@@ -542,7 +542,7 @@ class ContinuousSlabPopup:
         edges = data["edges"]
         fps = data.get("fps")
         cameras = []
-        for i, name in enumerate("AB"):
+        for i, name in enumerate(data.get("arms", "AB")):
             rate = f"{fps[i]:.1f} Hz" if fps else "sampling"
             cameras.append(
                 f"{name} {rate} · {edges.get(name+'t',0)} triggers / {edges.get(name+'x',0)} exposures / {data['cameras'][i]} frames"
@@ -553,9 +553,10 @@ class ContinuousSlabPopup:
         speed = f"{rate/1e6:.0f} MB/s" if rate is not None else "sampling"
         space = data.get("free_bytes")
         free = f"{space/1e9:.1f} GB free" if space is not None else "free space unknown"
+        units = "pairs" if len(cameras) == 2 else "frames"
         self.live_summary.set(
             "     ".join(cameras)
-            + f"\nBatch · ENC {edges.get('enc',0)} · SYNC edges {edges.get('sync',0)} · min gap {clearance} ({data['verified_pairs']} verified pairs)"
+            + f"\nBatch · ENC {edges.get('enc',0)} · SYNC edges {edges.get('sync',0)} · min gap {clearance} ({data['verified_pairs']} verified {units})"
             + f" · ~{data['imaging_seconds_left']:.1f} s imaging left"
             + f"\nWriter {speed} · saved {data['saved']}/{data['batch_frames']} · queued {data['backlog']} · buffers {data['staging']}/{data['capacity']} · {free}"
         )

@@ -28,7 +28,7 @@ HELP = {
     "height_end_um": "Last allowed absolute height in µm. Choose a step that reaches it exactly.",
     "height_step_um": "Signed interval in µm between successive motor heights. Use the sign that moves toward the end.",
     "focus_positions_um": "Leave blank to use the calibration, or enter one focus target for all heights or one per height.",
-    "path_mode": "Default uses the original profile. Camera A and Camera B alone simulate a path. Physical Interleaved A + B uses 75 Hz total, 1 ms exposure, 2,000 ms settling and 10% X retrace.",
+    "path_mode": "Default uses the original profile. On the Quest pair, enter 37.5 Hz for Camera A or B alone, or 75 Hz total for Interleaved A + B. Use 1 ms exposure, 2,000 ms settling and 10% X retrace.",
     "spacing_um": "Distance between successive frames of the same camera. The Quest pair uses a 1.4 µm mechanical pitch.",
     "spacing_mode": "Mechanical measures stage travel. Normal measures spacing perpendicular to the reference image plane.",
     "spacing_view": "Choose the optical view used to convert normal spacing into mechanical travel.",

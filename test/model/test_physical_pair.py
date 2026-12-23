@@ -287,6 +287,7 @@ def test_pair_ingests_final_counts_independently_and_routes_pixels():
         FrameStream("run", str(i), 0, cam) for i, cam in enumerate(("PHX3", "PHX2"))
     ]
     session.specs = [SimpleNamespace(stream=stream) for stream in (a, b)]
+    session.arms = "AB"
     session.members = {s: Mock() for s in (a, b)}
     session.started = session.natural = True
     session.stopped = session.inhibited = False
@@ -304,6 +305,23 @@ def test_pair_ingests_final_counts_independently_and_routes_pixels():
     session.copy_frame(receipt, target)
     session.members[b]._camera.copy_frame.assert_called_once_with(receipt, target)
     session.members[a]._camera.copy_frame.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "active,unexpected", [("A", "Bt"), ("A", "Bx"), ("B", "At"), ("B", "Ax")]
+)
+def test_single_path_rejects_inactive_edges(active: str, unexpected: str) -> None:
+    session = object.__new__(PairSession)
+    session.members = {"stream": Mock()}
+    session.started = True
+    session.inhibited = session.natural = False
+    session.arms = active
+    session.ni = Mock()
+    session.ni.counts.return_value = {"sync": 1, "enc": 1, unexpected: 1}
+    session._check_encoder_start = lambda counts: counts
+    with pytest.raises(RuntimeError, match="inactive camera"):
+        session.collect_status("stream", 1)
+    session.ni.exposures_finished.assert_not_called()
 
 
 def test_installed_and_runtime_device_names_are_local(instrument) -> None:
@@ -902,3 +920,65 @@ def test_ni_live_drain_keeps_cumulative_counts(instrument) -> None:
     assert result["counts"]["enc"] == result["verified_pairs"] == n
     assert "ticks_10us" not in result and result["timing_detail"] == "summary"
     assert result["min_gap_ab_ms"] == 1.12
+
+
+@pytest.mark.parametrize("arm", ["A", "B"])
+def test_one_active_path_owns_trigger_and_gate(scope_pair, ticks, arm: str) -> None:
+    mode = "path_" + arm.lower()
+    with pytest.raises(ValueError, match="delay"):
+        PairProgram(scope_pair, 3, (10430000,), path_mode=mode)
+    program = PairProgram(scope_pair, 3, (10000,), path_mode=mode)
+    ni = NIPairExecutor(program, driver=Mock(), release_owner=Mock())
+    ni.ni.Task.side_effect = pair_task
+    ni.arm()
+    assert set(ni.monitors) == {"At", "Ax", "Bt", "Bx", "enc", "filtered"}
+    assert ("out_a" in ni.tasks) == (arm == "A")
+    assert ("out_b" in ni.tasks) == ("gate_b" in ni.tasks) == (arm == "B")
+    if arm == "B":
+        for key, delay in (("out_b", 10), ("gate_b", 90)):
+            call = ni.tasks[key].co_channels.add_co_pulse_chan_time.call_args
+            assert call.kwargs["initial_delay"] == pytest.approx(delay * 1e-6)
+        ticks["Bx"] = ticks["Ax"]
+        ticks["Be"] = ticks["Ae"]
+    else:
+        wave = ni.tasks["out_a"].write.call_args.args[0]
+        np.testing.assert_array_equal(np.flatnonzero(wave[0]), np.arange(1, 11))
+        np.testing.assert_array_equal(np.flatnonzero(wave[1]), np.arange(9, 99))
+    inactive = "B" if arm == "A" else "A"
+    counts = program.expected_counts()
+    assert counts[inactive + "x"] == counts[inactive + "t"] == 0
+    assert counts[arm + "x"] == counts[arm + "t"] == 3
+    ni.counts = Mock(return_value=counts)
+    ni.tasks["row"].read.return_value = [True, False]
+    for key, task in ni.clocks.items():
+        assert not key.startswith(inactive)
+        task.in_stream.avail_samp_per_chan = len(ticks[key])
+        task.in_stream.total_samp_per_chan_acquired = len(ticks[key])
+        task.read.return_value = ticks[key]
+    assert ni.exposures_finished(counts)
+    assert not ni.exposures_finished(dict(counts, **{inactive + "t": 1}))
+    evidence = {}
+    ni.finish(evidence)
+    assert evidence["verified_frames"] == 3
+    assert evidence["min_gap_ms"] == 17.36
+    assert set(evidence["programmed_scope_gates"]) == {mode}
+    assert evidence["programmed_scope_gates"][mode]["delay_from_encoder_us"] == 90
+    assert evidence["measured_combined_hz"] == pytest.approx(37.5, rel=0.001)
+    ni.close()
+    ni.release_owner.assert_called_once()
+
+
+@pytest.mark.parametrize("arm", ["A", "B"])
+def test_solo_timing_checks_across_blocks(arm: str) -> None:
+    timing = PairTiming(3, 1, "path_" + arm.lower())
+
+    def block(edge: int) -> dict[str, list[int]]:
+        ticks = {"enc": [edge], arm + "x": [edge + 4], arm + "e": [edge + 934]}
+        if arm == "A":
+            ticks["At"] = [edge + 1]
+        return ticks
+
+    timing.append(block(5000))
+    assert timing.minimum_gap_ms is None
+    with pytest.raises(RuntimeError, match="gap below"):
+        timing.append(block(6029))

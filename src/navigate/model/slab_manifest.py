@@ -543,7 +543,7 @@ def _planned_groups(
             plan,
             max_rows=limits.get("max_native_rows", 8),
             max_frames=limits.get("max_frames", 2**32 - 1),
-            paired=bool(plan.view_timings),
+            paired=len(plan.view_timings) == 2,
         )
         if context["native_raster_groups"] != [list(g) for g in groups]:
             raise ValueError("Native batch history differs from the frozen plan")

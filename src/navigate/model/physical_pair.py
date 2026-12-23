@@ -18,7 +18,11 @@ from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.device_startup_functions import SequenceDeviceFactory
 from navigate.model.devices.camera.hamamatsu_outputs import HamamatsuOutputTriggers
 from navigate.model.devices.camera.slab_hamamatsu import HamamatsuSlabAdapter
-from navigate.model.devices.daq.ni_pair import PAIR_SYNC_LIMIT_TICKS, PairProgram
+from navigate.model.devices.daq.ni_pair import (
+    PAIR_SYNC_LIMIT_TICKS,
+    PairProgram,
+    selected_arms,
+)
 from navigate.model.devices.stage.slab_asi import ASISlabStageAdapter
 from navigate.model.frame_pipeline import FrameBatch, FrameReceipt, FrameStream
 from navigate.model.physical_sweep import MonotonicSweepClock, PhysicalCameraEpoch
@@ -90,9 +94,10 @@ class _SecondaryCamera:
 
 
 class PhysicalPairBackend:
-    """Scope-only full-frame pairing with guarded row and height transitions."""
+    """Scope-only full-frame Quest paths with guarded row and height transitions."""
 
     physical_interleaved = True
+    path_mode = "interleaved"
     native_raster = False
     retain_stage_position = True
 
@@ -111,6 +116,7 @@ class PhysicalPairBackend:
         suspend_polling: Callable[[], None],
         resume_polling: Callable[[], None],
         native_raster: bool = False,
+        path_mode: str = "interleaved",
     ) -> None:
         if (
             scope_only is not True
@@ -129,7 +135,8 @@ class PhysicalPairBackend:
         )
         self.instrument.require_quest_pair()
         self.config = self.instrument.to_dict()
-        self.paths = self.instrument.paths_for("interleaved")
+        self.path_mode = path_mode
+        self.paths = self.instrument.paths_for(path_mode)
         self.point = operating_point
         if self.point not in self.config["timing"]["operating_points"]:
             raise ValueError("Unqualified camera pair operating point")
@@ -162,30 +169,38 @@ class PhysicalPairBackend:
         """Reuse existing devices and close only a handle opened by this session."""
         with ExitStack() as stack:
             active = self.camera.camera_controller
-            if active._serial_number != self.paths[0]["camera"]["serial_number"]:
+            # A owns discovery. Only select B's handle when B is requested.
+            # In particular an A-only run must not require an attached B.
+            primary = (
+                self.config["paths"]["path_a"]
+                if self.path_mode == "path_b"
+                else self.paths[0]
+            )
+            if active._serial_number != primary["camera"]["serial_number"]:
                 raise ValueError("Active camera must be A (PHX3)")
-            self._check_restart_policy(self.camera, "A")
-            candidates = [
-                c
-                for c in self.other_cameras
-                if getattr(
-                    getattr(c, "camera_controller", None), "_serial_number", None
-                )
-                == self.paths[1]["camera"]["serial_number"]
-            ]
-            if not candidates:
-                serial = self.paths[1]["camera"]["serial_number"]
-                dcam = stack.enter_context(_secondary_dcam(active, serial))
-                candidates.append(_SecondaryCamera(dcam))
-            if len(candidates) != 1:
-                raise ValueError("Camera B must have a unique DCAM handle")
-            self._check_restart_policy(candidates[0], "B")
+            devices = []
+            if self.path_mode != "path_b":
+                self._check_restart_policy(self.camera, "A")
+                devices.append(("path_a", self.camera, "AS-FBD-4XCXP6-2PE8"))
+            if self.path_mode != "path_a":
+                serial = self.paths[-1]["camera"]["serial_number"]
+                candidates = [
+                    c
+                    for c in self.other_cameras
+                    if getattr(
+                        getattr(c, "camera_controller", None), "_serial_number", None
+                    )
+                    == serial
+                ]
+                if not candidates:
+                    dcam = stack.enter_context(_secondary_dcam(active, serial))
+                    candidates.append(_SecondaryCamera(dcam))
+                if len(candidates) != 1:
+                    raise ValueError("Camera B must have a unique DCAM handle")
+                self._check_restart_policy(candidates[0], "B")
+                devices.append(("path_b", candidates[0], "AS-FBD-4XCXP12-3PE4"))
             adapters = []
-            for name, camera, board in zip(
-                ("path_a", "path_b"),
-                (self.camera, candidates[0]),
-                ("AS-FBD-4XCXP6-2PE8", "AS-FBD-4XCXP12-3PE4"),
-            ):
+            for name, camera, board in devices:
                 adapter = HamamatsuSlabAdapter(
                     camera=camera, profile=self.instrument, path=name
                 )
@@ -215,7 +230,7 @@ class PhysicalPairBackend:
         motion = self.config["motion"]
         return native_execution_groups(
             plan,
-            paired=True,
+            paired=len(self.paths) == 2,
             max_rows=motion["max_native_rows"],
             max_frames=motion["max_frames"],
         )
@@ -259,7 +274,9 @@ class PhysicalPairBackend:
             tuple(plan.sweeps[i].view.view_id for i in row) != views
             for row in plan_sweep_groups(plan)
         ):
-            raise ValueError("Plan one shared A/B trajectory per row")
+            raise ValueError(
+                "Plan one trajectory per row matching the selected camera paths"
+            )
         timings = dict(plan.view_timings)
         self.delays = tuple(timings[view].trigger_delay_ns for view in views)
         for sweep in plan.sweeps:
@@ -269,9 +286,10 @@ class PhysicalPairBackend:
             self.daq.preflight_slab_program(
                 PairProgram(
                     self.instrument,
-                    sum(plan.sweeps[i].frame_count for i in group[::2]),
+                    sum(plan.sweeps[i].frame_count for i in group[:: len(self.paths)]),
                     self.delays,
-                    len(group) // 2,
+                    len(group) // len(self.paths),
+                    self.path_mode,
                 )
             )
         self.motion_adapter.preflight(plan, native=self.native_raster)
@@ -356,7 +374,7 @@ class PhysicalPairBackend:
             or any(not s.restored for s in self.sessions)
             or tuple(s.stream.camera_id for s in specs)
             != tuple(p["camera"]["serial_number"] for p in self.paths)
-            * (len(indices) // 2)
+            * (len(indices) // len(self.paths))
         ):
             raise RuntimeError("Preflight the exact pair before arming")
         session = (NativePairSession if self.native_raster else PairSession)(
@@ -369,6 +387,7 @@ class PhysicalPairBackend:
         context = dict(
             simulation=False,
             paired_resume_version=1,
+            path_mode=self.path_mode,
             scope_only=True,
             independent_inhibit_qualified=False,
             profile=self.config["profile_id"],
@@ -476,6 +495,8 @@ class PairSession:
         self.trigger_offsets_ns = backend.delays
         self.evidence = {"return_samples": [], "host_stop_issued": False, "cameras": {}}
         self.motion = backend.motion_adapter.create_session(specs, self.evidence)
+        self.width = len(backend.paths)
+        self.arms = selected_arms(backend.path_mode)
         self.motion.fixed_axes = True
         self.motion.transition_axes = backend.transition_axes
         # Approach the controller's run-in point in the scan direction.
@@ -493,7 +514,7 @@ class PairSession:
         self.restored = self.inhibited = self.suspended = False
         self.stage_restored = self.stopped = False
         self.quiet_since: float | None = None
-        self.row_count = len(specs) // 2
+        self.row_count = len(specs) // self.width
         self.frames_per_row = specs[0].sweep.frame_count
         self._waiting_for_rise: int | None = None
         self.expected = self.frames_per_row * self.row_count
@@ -517,8 +538,9 @@ class PairSession:
             PairProgram(
                 self.backend.instrument,
                 self.expected,
-                self.trigger_offsets_ns[:2],
+                self.trigger_offsets_ns[: self.width],
                 self.row_count,
+                self.backend.path_mode,
             )
         )
         self.motion.prepare()
@@ -564,7 +586,10 @@ class PairSession:
         """Snapshot the last poll without touching the camera or NI driver."""
         return dict(
             edges=dict(self.counts),
-            cameras=[self.members[s.stream]._camera_count for s in self.specs[:2]],
+            arms=self.arms,
+            cameras=[
+                self.members[s.stream]._camera_count for s in self.specs[: self.width]
+            ],
             min_gap_ms=self.ni.timing.minimum_gap_ms,
             verified_pairs=self.ni.timing.count,
             ring_capacity=self.capacity,
@@ -611,6 +636,13 @@ class PairSession:
         if self.started and not self.inhibited and not self.natural:
             counts = self._check_encoder_start(self.ni.counts())
             if any(
+                counts.get(arm + edge, 0)
+                for arm in "AB"
+                if arm not in self.arms
+                for edge in "tx"
+            ):
+                raise RuntimeError(f"Unexpected inactive camera edges: {counts}")
+            if any(
                 v > (2 * self.row_count if k == "sync" else self.expected)
                 for k, v in counts.items()
             ):
@@ -647,7 +679,7 @@ class PairSession:
             if member.quiet_since is None:
                 member.quiet_since = time.monotonic()
             quiet = time.monotonic() - member.quiet_since >= 0.5
-        name = "A" if stream == self.specs[0].stream else "B"
+        name = self.arms[0] if stream == self.specs[0].stream else self.arms[-1]
         return SweepObservation(
             batch,
             self.counts.get("enc", 0),
@@ -745,7 +777,7 @@ class PairSession:
 
 
 class NativePairSession(PairSession):
-    """Two camera epochs, with separate receipts and disk streams for every row."""
+    """One epoch per active camera, with separate receipts and disk streams for every row."""
 
     def __init__(
         self,
@@ -767,11 +799,11 @@ class NativePairSession(PairSession):
         )
 
     def arm_camera(self, stream: FrameStream) -> None:
-        if self._index[stream] < 2:
+        if self._index[stream] < self.width:
             super().arm_camera(stream)
 
     def arm_receiver(self, stream: FrameStream) -> None:
-        if self._index[stream] < 2:
+        if self._index[stream] < self.width:
             super().arm_receiver(stream)
         self._receivers.add(stream)
 
@@ -781,9 +813,9 @@ class NativePairSession(PairSession):
     def collect_status(self, stream: FrameStream, max_frames: int) -> SweepObservation:
         """Split the continuous sequence of each camera without renumbering gaps."""
         index = self._index[stream]
-        row, cam = divmod(index, 2)
+        row, cam = divmod(index, self.width)
         n = self.frames_per_row
-        siblings = self.specs[cam::2]
+        siblings = self.specs[cam :: self.width]
         # Poll once per camera per pass through the coordinator. Never ask
         # the camera for another batch while an earlier receipt awaits copy.
         if (row == 0 or cam not in self._status) and not any(

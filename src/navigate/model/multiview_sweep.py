@@ -149,7 +149,7 @@ def validate_group(
     """
     if (
         not isinstance(options, CoordinatorOptions)
-        or len(specs) < 2
+        or len(specs) < (1 if physical_pair else 2)
         or len(specs) != len(capabilities)
         or any(not isinstance(item, SweepSpec) for item in specs)
         or any(not isinstance(item, SweepCapabilities) for item in capabilities)
@@ -247,8 +247,10 @@ class _PairProgress:
         data = session.live_counts()
         frames = data["cameras"]
         n = self.captures[0].spec.sweep.frame_count
+        width = len(frames)
         row = min(
-            len(self.captures) // 2 - 1, max(0, data["edges"].get("enc", 0) - 1) // n
+            len(self.captures) // width - 1,
+            max(0, data["edges"].get("enc", 0) - 1) // n,
         )
         saved = sum(c.saved for c in self.captures)
         size = sum(
@@ -276,7 +278,7 @@ class _PairProgress:
                 )
         self.previous = (stamp, frames, size)
         self.next_update = stamp + 0.5
-        return self.captures[2 * row], data
+        return self.captures[width * row], data
 
 
 class _Cancelled(RuntimeError):
@@ -308,11 +310,19 @@ def run_group_attempt(
     frame gap or lets a healthy sibling satisfy a later group retry by itself.
     Output paths must already be reserved in the caller's durable journal.
     """
+    width = (
+        2
+        if physical_pair
+        and getattr(backend, "path_mode", "interleaved") == "interleaved"
+        else 1
+    )
+    if physical_pair and not getattr(backend, "physical_interleaved", False):
+        raise ValueError("Physical camera grouping requires a paired backend")
     if native_raster:
         from navigate.model.physical_native_raster import validate_native_group
 
-        if physical_pair:
-            if not getattr(backend, "physical_interleaved", False) or len(specs) % 2:
+        if width == 2:
+            if len(specs) % 2:
                 raise ValueError("Native pairing requires complete A/B rows")
             for camera in (0, 1):
                 validate_native_group(
@@ -328,8 +338,8 @@ def run_group_attempt(
         else:
             validate_native_group(specs, capabilities, options)
     else:
-        if physical_pair and not getattr(backend, "physical_interleaved", False):
-            raise ValueError("Physical camera grouping requires a paired backend")
+        if physical_pair and len(specs) != width:
+            raise ValueError("Camera group does not match the selected path")
         validate_group(specs, capabilities, options, physical_pair=physical_pair)
     paths = tuple(Path(path).expanduser().resolve() for path in paths)
     if len(paths) != len(specs) or len(set(paths)) != len(paths):
@@ -556,14 +566,15 @@ def run_group_attempt(
             "schema_version": 1,
             "group_token": token,
             "members": streams,
-            "mode": "native_raster" if native_raster else "simultaneous",
+            "mode": (
+                "native_raster"
+                if native_raster
+                else ("single" if len(specs) == 1 else "simultaneous")
+            ),
             "shared_start_ns": None,
             "trigger_offsets_ns": None,
             "native_global_sequence_offsets": (
-                [
-                    (i // (2 if physical_pair else 1)) * s.sweep.frame_count
-                    for i, s in enumerate(specs)
-                ]
+                [(i // width) * s.sweep.frame_count for i, s in enumerate(specs)]
                 if native_raster
                 else None
             ),

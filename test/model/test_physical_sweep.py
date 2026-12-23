@@ -1401,7 +1401,7 @@ def test_transition_allows_finite_slow_axis_settling(setup, monkeypatch):
 @pytest.mark.parametrize("setup", [2000.0], indirect=True)
 @pytest.mark.parametrize("direction", [-1, 1])
 def test_pair_run_in_readback_and_encoder_boundary(setup, direction: int) -> None:
-    """Allow for Tiger rounding and settling without changing the first frame."""
+    """Keep the planned boundary and align only the transmitted encoder line."""
     from navigate.model.physical_pair import PAIR_APPROACH_LEAD_UM
 
     motion = setup.session.motion
@@ -1418,8 +1418,12 @@ def test_pair_run_in_readback_and_encoder_boundary(setup, direction: int) -> Non
     motion.spec = replace(motion.spec, sweep=sweep)
     motion.prepare()
     program = setup.tiger.prepare_scan.call_args.args[1]
-    assert program.start_mm == pytest.approx(0.000037)
-    assert program.stop_mm == pytest.approx((0.037 + direction * 13.3) / 1000)
+    assert motion.spec.sweep.fast_start_um == 0.037
+    assert motion.evidence["fast_axis_command_quantization"][
+        "shift_um"
+    ] == pytest.approx(0.003)
+    assert program.start_mm == pytest.approx(0.000040)
+    assert program.stop_mm == pytest.approx((0.040 + direction * 13.3) / 1000)
     events = setup.tiger.mock_calls
     resets = [
         i
@@ -1743,9 +1747,37 @@ def test_paired_motion_only_moves_explicit_volume_axes(setup, move_axes: bool) -
     motion.release()
 
 
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_pair_scanr_aligns_fractional_count_without_changing_pulse_budget(
+    setup, sign: int
+) -> None:
+    from navigate.model.devices.APIs.asi.scan_protocol import ScanProgram
+
+    motion = setup.session.motion
+    p = ScanProgram(
+        sign * 21.343871713,
+        sign * 21.410371713,
+        0.0525,
+        (-30, 30),
+        encoder_divider=140,
+        expected_encoder_pulses=48,
+    )
+    assert motion._encoder_aligned_program(p) is p
+    motion.fixed_axes = True
+    q = motion._encoder_aligned_program(p)
+    assert q.start_mm == sign * 21.34387
+    assert q.stop_mm == pytest.approx(sign * 21.41037, abs=1e-12)
+    assert q.stop_mm - q.start_mm == pytest.approx(p.stop_mm - p.start_mm, abs=1e-12)
+    assert q.expected_encoder_pulses == 48
+    assert motion.evidence["fast_axis_command_quantization"][
+        "shift_um"
+    ] == pytest.approx(-sign * 0.001713)
+
+
 @pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("mode", ["interleaved", "path_a", "path_b"])
 def test_paired_native_staging_preserves_groups_and_retrace(
-    setup, monkeypatch, tmp_path, direction: int
+    setup, monkeypatch, tmp_path, direction: int, mode: str
 ) -> None:
     """Compile paired raster commands with an emulated Tiger at both signs."""
     from navigate.model.devices.stage import slab_asi
@@ -1753,7 +1785,7 @@ def test_paired_native_staging_preserves_groups_and_retrace(
     from navigate.tools.simulate_dual_slab import example_settings
     from navigate.tools.slab_geometry import plan_sweep_groups
 
-    settings = example_settings(tmp_path, direction=direction)
+    settings = example_settings(tmp_path, mode=mode, direction=direction)
     for axis in settings["calibration"]["axes"]:
         axis["limits_um"] = [-5000, 5000]
     _, plan = _normalize(settings)

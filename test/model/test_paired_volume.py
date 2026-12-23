@@ -416,3 +416,93 @@ def test_second_sync_gets_its_own_startup_timer(monkeypatch):
     s.ni.counts.return_value = waiting
     with pytest.raises(RuntimeError, match="first encoder"):
         s._check_encoder_start(waiting)
+
+
+@pytest.mark.parametrize("mode", ["interleaved", "path_a", "path_b"])
+def test_long_independent_pair_timeout_includes_retrace(
+    monkeypatch, tmp_path, mode: str
+) -> None:
+    """The controller returns after SYNC, long before the DAQ can be released."""
+    from navigate.model.slab_acquisition import SlabAcquisitionService
+
+    backend, _, _ = bench(monkeypatch, tmp_path, False, -1)
+    settings = example_settings(tmp_path, mode=mode, direction=-1)
+    settings["calibration"]["axes"][0]["limits_um"] = [-30000, 30000]
+    settings["request"]["bounds"].update(lower=[-24560, -5, -1], upper=[24560, 5, 1])
+    settings["instrument"]["motion"]["max_frames"] = 36000
+    _, plan = _normalize(settings)
+    service = SlabAcquisitionService(
+        physical_backend_factory=lambda s: backend,
+        instrument_configuration=lambda: dict(
+            microscope="bench", pair_profile=backend.config
+        ),
+    )
+    _, coordinator = service._execution(
+        plan,
+        dict(
+            backend="physical",
+            path_mode=mode,
+            scope_only=True,
+            resume=False,
+            instrument_microscope="bench",
+            instrument=backend.config,
+            settling_time_ms=2000,
+        ),
+    )
+    assert plan.sweeps[0].frame_count > 35000
+    assert coordinator.options.sweep_timeout_ns > 1800e9
+    assert coordinator.options.drain_timeout_ns == 30e9
+    assert coordinator.options.ring_capacity == (16 if mode == "interleaved" else 32)
+    assert coordinator.options.pool_capacity == (10 if mode == "interleaved" else 16)
+
+
+@pytest.mark.parametrize("arm", ["A", "B"])
+@pytest.mark.parametrize("native", [False, True])
+def test_solo_acquires_only_requested_stream(tmp_path, monkeypatch, native, arm):
+    root = tmp_path / "solo"
+    mode = "path_" + arm.lower()
+    b, _, _ = bench(monkeypatch, root, native, -1)
+    b.path_mode = mode
+    b.paths = b.instrument.paths_for(mode)
+    b.cameras = lambda: nullcontext([b])
+    settings = example_settings(root, mode=mode, direction=-1)
+    settings["request"]["height_positions_um"] = [0]
+    _, plan = _normalize(settings)
+
+    def ni(program):
+        assert program.path_mode == mode
+        assert program.delays_ns == (10000,)
+        task = Mock(closed=False, armed=True)
+        task.counts.side_effect = lambda: (
+            program.expected_counts()
+            if b.sessions[-1].started
+            else {k: 0 for k in program.expected_counts()}
+        )
+        task.close.side_effect = lambda: setattr(task, "closed", True)
+        return task
+
+    b.daq.create_pair_sweep.side_effect = ni
+    co = SweepCoordinator(b, writer_factory=threaded_sweep_writer, allow_physical=True)
+    co.preflight(plan)
+    result = co.run_slab(
+        plan,
+        root,
+        "solo",
+        requested_context={"path_mode": mode},
+        confirmed_context=b.confirmed_context(),
+    )
+    assert result.complete, result
+    serial = "PHX3" if arm == "A" else "PHX2"
+    assert all(set(session.evidence["cameras"]) == {serial} for session in b.sessions)
+    with open_saved_slab(root) as saved:
+        assert len(saved.sweeps) == len(plan.sweeps)
+        for raw in saved.sweeps:
+            assert raw.attempt.stream.camera_id == serial
+            assert raw.sweep.view.view_id == b.paths[0]["view_id"]
+            n = raw.sweep.frame_count
+            off = raw.sweep.row_index * n if native else 0
+            image, valid = raw.read_region((slice(0, n), slice(0, 2), slice(0, 2)))
+            assert valid.all()
+            assert image[:, 0, 0].tolist() == [
+                (1000 if arm == "A" else 2000) + off + i for i in range(n)
+            ]

@@ -132,13 +132,16 @@ Plan an interleaved volume
 The optional :code:`continuous_slab_pair` entry uses the dedicated
 :file:`slab_instrument_quest_pair.yml` profile. Keep the conventional
 single-camera profile in :code:`continuous_slab`. The paired backend checks
-the two camera and frame-grabber identities, NI serial numbers and wiring.
+the selected cameras and frame grabbers, NI serial numbers and wiring.
 Changing an example profile cannot qualify a different camera for motion.
 
-**Commissioning status.** Fixed-height tests with the two Quest cameras
-covered independent rows and native batches in both directions. The
-multi-height tests used emulated devices. A successful timing check does
-not establish optical alignment or qualify a second illumination path.
+**Commissioning status.** The two Quest cameras completed fixed-height
+and two-height scans in both directions. Each two-height scan advanced
+Z by 10 µm toward home using a temporary 12 µm travel budget. Two rows
+per height produced 312 forward images and 316 reverse images. The planner
+adjusted the strip lengths for the tilted fields of view. All 628 frames
+passed readback. Optical alignment and the second illumination path still
+need separate measurements.
 Both camera Timing Out 2 connectors must be low and laser inputs isolated
 for scope-only tests. An oscilloscope trace cannot qualify a laser driver
 under load or an independent inhibit.
@@ -190,6 +193,38 @@ with the profile and timing below.
    Recover the hardware and use a new run if the journal cannot be verified.
    Earlier physical runs without the paired resume version remain read-only.
 
+Run one camera on the paired instrument
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+1. Keep Camera A as the active Navigate camera for frame-grabber discovery.
+   Choose **Camera A** or **Camera B** in the slab window. **Default** uses
+   the separate conventional profile.
+2. Choose a new run folder. Enter **37.5 Hz**, 1 ms exposure, 1.4 µm
+   mechanical pitch and 2,000 ms velocity settling. Keep the same stage
+   limits, encoder, row SYNC, feedback wiring and scope isolation as for
+   interleaving. Both independent rows and native raster support this mode.
+3. Preview the selected camera and view. Each encoder pulse triggers the
+   selected camera after 10 µs. Camera B alone omits the 10.42 ms delay
+   between arms. Its saved geometry uses the single-camera timing.
+4. Check the run evidence. The active trigger, exposure and frame counts
+   must match the encoder count. The inactive trigger and exposure inputs
+   must both count zero. Only the selected arm generates a scope waveform.
+   Start a new acquisition after cancelling a single-camera run. Physical
+   resume is available only for interleaved batches.
+
+We tested each camera separately in both directions at 37.5 Hz. Each
+single-row run saved 48 images. The forward A and reverse B native
+rasters each saved 72 images across two rows. All 336 images passed
+readback and the inactive path had zero trigger and exposure edges.
+
+For this instrument the X encoder increment is 10 nm. The stage adapter
+rounds the starting position to the nearest encoder increment and applies
+the same shift to the end of the line. This preserves the pulse count and
+pitch. The hardware evidence records the shift under
+:code:`fast_axis_command_quantization`. The saved image transform uses the
+planned trajectory. The controller still checks the endpoints and pulse
+count before triggering.
+
 Monitor a paired run
 ~~~~~~~~~~~~~~~~~~~~
 
@@ -231,6 +266,26 @@ the exposure delay of each arm. The row entry in **Preview** includes
 the segment number and total. Each segment has its own disk destination,
 Neuroglancer sources and BigStitcher tile. Verify the stage travel and
 velocity settling at every segment before using a new installation.
+
+A full-length Camera A test covered 49.1246 mm of the 49.4031 mm X
+window on 22 December 2026. A temporary profile allowed 36,000 frames.
+The scan ran at 37.49 Hz with no host stop. Encoder, trigger, exposure
+and saved frame counts all reached 35,090. The inactive B inputs counted
+zero. All 662.30 GB of pixels passed readback. The minimum gap between
+any-row exposure windows was 14.73 ms.
+
+On two long positioning moves the controller reported Y busy after X
+reached the approach point. The idle check blocked arming. Both retries
+started from a fresh preview after confirming all axes were idle and the
+position was within limits. Keep the idle and travel checks enabled.
+
+A sustained full-frame run at 75 Hz requires about 1,416 MB/s before
+metadata and filesystem overhead. On the test workstation a reverse
+strip stopped after 23,448 saved images per camera. The last sampled
+writer rate fell to 1,055 MB/s before the camera rings overran. Navigate
+marked the attempts incomplete and verified cleanup after recovery.
+Check sustained write performance over the intended duration. The
+free-space check and short test runs cannot establish that performance.
 
 A 300 mm strip at 1.4 µm pitch needs about 214,300 pairs, or 8.1 TB
 of full-resolution 16-bit pixels for a single row at one height. The

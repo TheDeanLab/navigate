@@ -216,8 +216,6 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         from navigate.model.slab_interleaving import compile_path_plan
 
         if value["backend"] == "physical":
-            if value["path_mode"] != "interleaved":
-                raise ValueError("Physical camera pairing requires interleaved views")
             if settling != 2000:
                 raise ValueError("Set velocity settling to 2000 ms for the Quest pair")
         instrument = SlabInstrument.from_dict(value.get("instrument", {}))
@@ -291,11 +289,7 @@ def _summary(plan: SlabPlan) -> dict[str, Any]:
     from navigate.model.devices.APIs.asi.native_raster import native_raster_candidates
 
     groups = plan_sweep_groups(plan)
-    native = (
-        native_raster_candidates(plan)
-        if not plan.view_timings or plan.request.view_groups
-        else ()
-    )
+    native = native_raster_candidates(plan)
     return _snapshot(
         {
             "sweep_count": len(plan.sweeps),
@@ -761,7 +755,7 @@ class SlabAcquisitionService:
                 preview["native_raster_execution_enabled"] = not blockers
                 if not blockers:
                     preview["pass_count"] = len(backend.execution_groups(plan))
-                    if plan.view_timings:
+                    if normalized.get("path_mode") == "interleaved":
                         preview["interleaved_pass_count"] = preview["pass_count"]
             preview.update(
                 normalized_settings=_snapshot(normalized),
@@ -831,7 +825,13 @@ class SlabAcquisitionService:
                     + abs(plan.sweeps[g[-1]].slow_um - plan.sweeps[g[0]].slow_um) / 100
                     for g in groups
                 )
-            paired = bool(plan.view_timings)
+            elif plan.view_timings:
+                # The Tiger returns to the start even for a single line.
+                # Both camera tasks remain armed until that return is idle.
+                # Budget a return at imaging speed, as for a native row.
+                # The fixed cleanup allowance alone cannot cover long lines.
+                duration *= 2
+            paired = len(plan.view_timings) == 2
             options = CoordinatorOptions(
                 ring_capacity=16 if paired else 32,
                 # Qualified at 75 Hz with full-resolution Quest 2 frames.
@@ -1016,7 +1016,7 @@ class SlabAcquisitionService:
                         total_frames - live["completed_frames"] - sum(live["cameras"])
                     )
                     live["imaging_seconds_left"] = max(0, remaining) / (
-                        2 * plan.sampling.frame_rate_hz
+                        len(live["cameras"]) * plan.sampling.frame_rate_hz
                     )
                 fields["sweep_status"] = fields.pop("status")
                 self._publish(self._payload("acquire", "progress", **fields))

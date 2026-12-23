@@ -1233,10 +1233,11 @@ class Model:
 
                 backend_type = PhysicalEncoderBackend
                 native_options = {}
-                if settings.get("path_mode") == "interleaved":
+                if settings.get("path_mode") in ("interleaved", "path_a", "path_b"):
                     from navigate.model.physical_pair import PhysicalPairBackend
 
                     backend_type = PhysicalPairBackend
+                    native_options["path_mode"] = settings["path_mode"]
                     native_options["native_raster"] = (
                         settings.get("scan_execution") == "native"
                     )

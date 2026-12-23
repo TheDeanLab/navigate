@@ -1592,7 +1592,11 @@ class ContinuousSlabController:
         cameras = (
             [instrument["camera"]]
             if "camera" in instrument
-            else [path["camera"] for path in instrument["paths"].values()]
+            else [
+                path["camera"]
+                for name, path in instrument["paths"].items()
+                if report.get("path_mode", "interleaved") in ("interleaved", name)
+            ]
         )
         lines = [
             "",

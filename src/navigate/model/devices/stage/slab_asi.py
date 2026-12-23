@@ -537,18 +537,44 @@ class ASISlabMotion(SlabMotionSession):
             extra_margin_mm=self.motion["extra_margin_um"] / 1000,
             expected_encoder_pulses=sweep.frame_count,
         )
+        program = self._encoder_aligned_program(program)
         margin_um = b._run_in_um(sweep) + self.motion["extra_margin_um"]
-        low, high = sorted((sweep.fast_start_um, end))
+        low, high = sorted((program.start_mm * 1000, program.stop_mm * 1000))
         if low - margin_um < limits[0] or high + margin_um > limits[1]:
             raise ValueError("Physical scan envelope exceeds configured limits")
         self._prepare_approach()
         try:
             self.scan = self.tiger.prepare_scan(caps, program)
+            if self.fixed_axes:
+                self.evidence["physical_fast_program"] = asdict(program)
         except BaseException:
             candidate = getattr(self.tiger, "_scan_sessions", {}).get(self.backend.card)
             if candidate is not None and candidate.program is program:
                 self.scan = candidate
             raise
+
+    def _encoder_aligned_program(self, program: ScanProgram) -> ScanProgram:
+        """Place paired SCANR endpoints on the measured encoder lattice.
+
+        Sub-count coordinates can round twice in the controller, especially
+        far from zero. Apply one common displacement to the line so its
+        pitch, direction, pulse count and terminal margin all stay unchanged.
+        The ordinary endpoint and pulse readback checks still apply.
+        """
+        if not self.fixed_axes:
+            return program
+        resolution = self.backend.config["stage"]["encoder_counts_per_mm"]
+        start = round(program.start_mm * resolution) / resolution
+        shift = start - program.start_mm
+        if abs(shift) > 5e-6 + 1e-12:
+            raise RuntimeError("Fast endpoint would move more than 5 nm")
+        self.evidence["fast_axis_command_quantization"] = {
+            "encoder_counts_per_mm": resolution,
+            "requested_start_mm": program.start_mm,
+            "commanded_start_mm": start,
+            "shift_um": 1000 * shift,
+        }
+        return replace(program, start_mm=start, stop_mm=program.stop_mm + shift)
 
     def _prepare_approach(self) -> None:
         """Set the same verified retrace policy before either scan mode."""
@@ -1062,7 +1088,9 @@ class ASISlabMotion(SlabMotionSession):
 
     def _prepare_native_scan(self) -> None:
         plan = self.backend.plan
-        width = 2 if self.fixed_axes else 1
+        # A fixed-height pass can have one active arm or two. Use the
+        # frozen camera schedule to group sweeps into physical lines.
+        width = 2 if len(plan.view_timings) == 2 else 1
         indices = {s.sweep_id: i for i, s in enumerate(plan.sweeps)}
         groups = tuple(
             tuple(indices[s.sweep.sweep_id] for s in self.specs[i : i + width])
@@ -1086,6 +1114,7 @@ class ASISlabMotion(SlabMotionSession):
                 for v in self.backend._limits(plan, plan.calibration.roles.slow)
             ),
         )
+        program = replace(program, fast=self._encoder_aligned_program(program.fast))
         fast = self.tiger.discover_scan_capabilities(
             self.fast,
             encoder_output=self.backend.encoder_output,

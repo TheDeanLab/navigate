@@ -353,7 +353,12 @@ class SweepCoordinator:
                     )
                     for index in indices
                 )
-                if len(indices) == 1:
+                # A single selected arm still needs the installed Quest
+                # backend's trigger owner and inactive-path monitors.
+                use_group = len(indices) > 1 or (
+                    self.allow_physical and bool(plan.view_timings)
+                )
+                if not use_group:
                     index, spec = indices[0], specs[0]
                     path = journal.begin(index, spec)
                     results = (
@@ -391,7 +396,7 @@ class SweepCoordinator:
                         preview_publisher=self.preview_publisher,
                     )
                 try:
-                    if len(indices) == 1:
+                    if not use_group:
                         journal.finish_attempt(results[0])
                     else:
                         journal.finish_group(results)

@@ -782,9 +782,10 @@ def run_group_attempt(
                 # A paired row correction can still observe Cancel after the
                 # writers close. Record the cause without releasing ownership
                 # until Recover confirms that the new motion has stopped.
-                if isinstance(exc, _Cancelled):
+                reason = exc.__cause__ if isinstance(exc.__cause__, _Cancelled) else exc
+                if isinstance(reason, _Cancelled):
                     was_cancelled = True
-                    issue_all("cancelled", str(exc))
+                    issue_all("cancelled", str(reason))
                 cleanup_errors.append(f"finalize_position: {exc}")
                 error = error or cleanup_errors[-1]
                 issue_all("cleanup_failed", cleanup_errors[-1])

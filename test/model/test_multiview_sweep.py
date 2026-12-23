@@ -671,3 +671,63 @@ def test_retained_serpentine_groups_move_shared_stage_once_per_pass(tmp_path):
     assert summary["distance_um"]["fast"] == pytest.approx(planned_dark_travel)
     assert sum(event[1] == "start_scan" for event in backend.trace) == len(groups)
     assert sum(event[1] == "restore_stage" for event in backend.trace) == len(groups)
+
+
+def test_cancel_during_row_correction_preserves_failed_stop(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from navigate.model.physical_pair import PairSession
+
+    backend = SyntheticMultiViewBackend()
+    backend.physical_interleaved = True
+    specs, caps, indices = members(grouped_plan(), backend)
+    paths = tuple(tmp_path / spec.stream.camera_id for spec in specs)
+    create = backend.create_group_session
+    correcting = False
+
+    def create_pair(group: tuple[SweepSpec, ...], capacity: int) -> Any:
+        session = create(group, capacity)
+
+        def bind(check: Callable[[], None]) -> None:
+            def correction() -> None:
+                nonlocal correcting
+                correcting = True
+                check()
+
+            def finalize(*, success: bool) -> None:
+                owner = SimpleNamespace(
+                    inhibited=True,
+                    stopped=True,
+                    stage_restored=True,
+                    natural=True,
+                    motion=SimpleNamespace(restore_pair_row=correction),
+                    evidence={},
+                    stop_stage=Mock(side_effect=RuntimeError("stop failed")),
+                    restore_stage=Mock(),
+                )
+                PairSession.finalize_position(owner, success=success)
+
+            session.finalize_position = finalize
+
+        session.set_cancel_check = bind
+        return session
+
+    backend.create_group_session = create_pair
+    results = run_group_attempt(
+        backend,
+        specs,
+        tuple(replace(c, simulation=False) for c in caps),
+        paths,
+        CoordinatorOptions(),
+        _simulation_writer,
+        sweep_indices=indices,
+        physical_pair=True,
+        cancelled=lambda: correcting,
+    )
+    for item, path in zip(results, paths):
+        assert item.status == "cancelled" and not item.complete
+        assert "stop failed" in item.cleanup_errors[0]
+        assert (
+            json.loads((path / "attempt_result.json").read_bytes())["status"]
+            == "cancelled"
+        )

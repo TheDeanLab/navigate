@@ -17,6 +17,20 @@ if "telnetlib" not in sys.modules:
 import navigate.model.devices.stage.newport as newport_module
 
 
+def test_esp302_uses_mapped_move_settings_and_no_reply_for_writes():
+    api = newport_module.NewportESP302API("example", logger_func=lambda *args: None)
+    api.tn = _FakeTelnet()
+    stage = newport_module.NewportStage.__new__(newport_module.NewportStage)
+    stage.stage = api
+    stage.axes_mapping = {"z": 3}
+    api.tn.read_queue = [b"5.5\r\n", b"1\r\n", b"0\r\n", b"25\r\n"]
+    with stage.motion_settings("z") as settings:
+        assert settings["velocity"].read() == 5.5
+        settings["acceleration"].write(25.0)
+        assert settings["acceleration"].read() == 25
+    assert api.tn.writes == [b"3VA?\r", b"3MD?\r", b"3AC25.0\r", b"TE?\r", b"3AC?\r"]
+
+
 def _build_newport_configuration(axes=("x", "y"), axes_mapping=(1, 2)):
     stage_block = {
         "hardware": [
@@ -388,6 +402,7 @@ def test_newport_stage_connect_error_wrapped(monkeypatch):
     monkeypatch.setattr(newport_module, "NewportESP302API", _FakeAPI)
 
     with pytest.raises(
-        UserWarning, match="Could not communicate with Newport ESP302 at 192.168.0.7:5001"
+        UserWarning,
+        match="Could not communicate with Newport ESP302 at 192.168.0.7:5001",
     ):
         newport_module.NewportStage.connect("192.168.0.7", baudrate=5001, timeout=9)

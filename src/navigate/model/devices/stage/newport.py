@@ -33,12 +33,20 @@
 # by conforming to the host software's device architecture, using asi.py as a template.
 
 # Standard Library Imports
+from contextlib import contextmanager
 import logging
+from threading import RLock
 import time
 import telnetlib
-from typing import Any, Dict
+from typing import Any, Iterator, Dict
 
 # Local Imports
+from navigate.model.devices.stage.motion import (
+    MotionSetting,
+    StageMotionSettings,
+    command_fields,
+)
+
 try:
     from navigate.model.devices.stage.base import StageBase
     from navigate.model.devices.device_types import SerialDevice, IntegratedDevice
@@ -88,6 +96,7 @@ class NewportESP302API:
     def __init__(
         self, host, port: int = 5001, timeout: int = 10, logger_func=logging.info
     ):
+        self.comm_lock = RLock()
         self.host = host
         self.port = port
         self.timeout = timeout
@@ -124,7 +133,11 @@ class NewportESP302API:
             self.tn = None
             self.logger("Disconnected from ESP302.", "INFO")
 
-    def _send_and_read(self, command_str: str) -> str:
+    def _send_and_read(self, command_str: str, *, reply: bool = True) -> str:
+        with self.comm_lock:
+            return self._exchange(command_str, reply)
+
+    def _exchange(self, command_str: str, reply: bool) -> str:
         if not self.tn:
             raise NewportESP302Error("Not connected to the controller.")
         # ESP302 commands are terminated with a single carriage return
@@ -132,6 +145,8 @@ class NewportESP302API:
         self.logger(f"CMD > {command_str.strip()}", "DEBUG")
         try:
             self.tn.write(full_command_bytes)
+            if not reply:
+                return ""
             # The response is terminated with both carriage return and line feed
             response_bytes = self.tn.read_until(b"\r\n", timeout=self.timeout)
             response = response_bytes.decode("ascii").strip()
@@ -215,7 +230,7 @@ class NewportESP302API:
 
 
 @log_initialization
-class NewportStage(StageBase, SerialDevice, IntegratedDevice):
+class NewportStage(StageBase, SerialDevice, IntegratedDevice, StageMotionSettings):
     """
     Newport ESP302 Stage Class.
     """
@@ -295,6 +310,26 @@ class NewportStage(StageBase, SerialDevice, IntegratedDevice):
             logger.error(f"Communication Error: {e}")
             raise UserWarning(
                 f"Could not communicate with Newport ESP302 at {host_ip}:{network_port}: {e}"
+            )
+
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Use the ESP302 move parameters, leaving the configured ceilings intact."""
+        motor = self.axes_mapping[axis]
+        device = self.stage
+
+        def write(command: str, value: float) -> None:
+            if not device.is_motion_done(motor):
+                raise RuntimeError("Wait for the ESP302 axis to stop")
+            device._send_and_read(f"{motor}{command}{value}", reply=False)
+            device.check_controller_error()
+
+        with device.comm_lock:
+            yield command_fields(
+                ("VA", "AC"),
+                ("units/s", "units/s²"),
+                lambda cmd: float(device._send_and_read(f"{motor}{cmd}?")),
+                write,
             )
 
     def report_position(self) -> dict:

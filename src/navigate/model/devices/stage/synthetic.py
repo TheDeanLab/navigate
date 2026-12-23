@@ -30,15 +30,18 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 # Standard Imports
+from contextlib import contextmanager
 import logging
-import time
-from typing import Any
-
-from typing import Optional
+from typing import Any, Iterator, Optional
 
 # Third Party Imports
 
 # Local Imports
+from navigate.model.devices.stage.motion import (
+    MotionSetting,
+    StageMotionSettings,
+    motion_units,
+)
 from navigate.model.devices.stage.base import StageBase
 from navigate.model.devices.stage.readback import StagePositionReadback
 from navigate.tools.decorators import log_initialization
@@ -49,7 +52,7 @@ logger = logging.getLogger(p)
 
 
 @log_initialization
-class SyntheticStage(StageBase, StagePositionReadback):
+class SyntheticStage(StageBase, StagePositionReadback, StageMotionSettings):
     """Synthetically generated stage for testing purposes."""
 
     def __init__(
@@ -76,6 +79,11 @@ class SyntheticStage(StageBase, StagePositionReadback):
 
         #: float: The default speed of the stage in mm/s.
         self.default_speed = 7.68 * 0.67
+        #: dict: Simulated motion settings, independent for every logical axis.
+        self._motion = {
+            axis: dict(velocity=self.default_speed, acceleration=1.0)
+            for axis in self.axes
+        }
 
         # Default axes mapping
         axes_mapping = {"x": "X", "y": "Y", "z": "Z", "theta": "Theta", "f": "F"}
@@ -213,6 +221,21 @@ class SyntheticStage(StageBase, StagePositionReadback):
         """
         return getattr(self, f"{axis}_pos")
 
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Keep virtual edits in memory without adding delays to simulated moves."""
+        values = self._motion[axis]
+        yield {
+            key: MotionSetting(
+                unit,
+                lambda k=key: values[k],
+                lambda value, k=key: values.__setitem__(k, value),
+                note="Simulated",
+                simulated=True,
+            )
+            for key, unit in zip(("velocity", "acceleration"), motion_units(axis))
+        }
+
     def set_speed(self, velocity_dict: dict[str, float]) -> None:
         """Set the speed of the stage.
 
@@ -221,7 +244,8 @@ class SyntheticStage(StageBase, StagePositionReadback):
         velocity_dict : dict
             Dictionary containing the speed of the stage along each axis.
         """
-        pass
+        for axis, speed in velocity_dict.items():
+            self._motion[axis]["velocity"] = speed
 
     def get_speed(self, axis: str) -> float:
         """Get the speed of the stage.
@@ -237,7 +261,7 @@ class SyntheticStage(StageBase, StagePositionReadback):
             The speed of the stage along the specified axis.
         """
 
-        return 1
+        return self._motion[axis]["velocity"]
 
     def scanr(
         self,

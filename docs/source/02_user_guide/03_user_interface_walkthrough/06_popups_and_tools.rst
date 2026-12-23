@@ -130,32 +130,105 @@ fit and residuals, then accept or reject the result. Acceptance saves to the
 active configuration file and updates the current field of view.
 See :ref:`optical_pixel_size_calibration` for the procedure and accuracy checks.
 
+.. _ui_advanced_stage_parameters:
+
 Advanced Stage Parameters
 =========================
 
+Open :menuselection:`Stage Control --> Advanced Stage Parameters` or select
+:guilabel:`Advanced Parameters` on the :ref:`stage_control_notebook` tab.
+Choose a :guilabel:`Microscope` at the top of the window. Each row uses
+the :ref:`logical axis name <software_configuration_stages>` for that
+microscope. For example, a physical Y motor mapped to focus appears as F.
+
+Set travel limits and home positions
+------------------------------------
+
 .. image:: ../../images/popup_advanced_stage_parameters.png
    :align: center
-   :alt: Advanced Stage Parameters popup.
+   :alt: Stage Limits tab with minimum, maximum, home, offset and direction controls by axis.
 
-Open this popup from :menuselection:`Stage Control --> Advanced Stage Parameters`.
-It is useful for configuring stage limits, stage home/offset values, and axis
-flip flags used to align microscope coordinate behavior.
+1. Select :guilabel:`Stage Limits`. Enter the minimum and maximum coordinates
+   for each axis in micrometers, or degrees for Theta. Use the controller's
+   coordinate system. A long-travel stage can have most of its travel on
+   one side of zero. The fields support stages with 400 mm of travel.
+2. To copy the current position into a minimum, maximum or home field,
+   select :guilabel:`Update` beside that field. This reads the position
+   without moving the stage. The field expands to accommodate a larger
+   reading. Leave :guilabel:`Home Position` blank if you do not need a
+   software destination.
+   Select :guilabel:`Revert limits` to discard pending minimum, maximum and
+   home edits without moving the stage.
+3. Keep :guilabel:`Stage Limits Enabled` selected to enforce travel limits
+   across the experiment. Select :guilabel:`Save` to store the selected
+   microscope's bounds in :file:`configuration.yaml`. Closing the window
+   or selecting another microscope also saves the Stage Limits settings.
+   Each save checks the minimum, maximum and home together before applying them.
 
-The minimum, maximum and home fields support 400 mm stages. Select
-:guilabel:`Update` to copy the current position into a field. The field
-can expand to show a larger readback. Use :guilabel:`Revert limits` to
-discard pending minimum, maximum and home edits without moving the stage.
-Saving or closing validates these fields together before applying them.
+Leave clearance from physical switches and any obstacles. After changing
+limits or the controller origin, check the current position, saved stack
+endpoints and multiposition coordinates before starting an acquisition.
+
+Use :guilabel:`Stage Offsets` to align positions between microscopes and
+:guilabel:`Reverse Direction` to change a movement control's direction.
+See :ref:`coordinate_system`, :ref:`idle_stage_position_refresh` and
+:ref:`stage_editor_range` for setup details.
+
+.. _stage_velocity_settings:
+
+Set velocity and acceleration
+-----------------------------
+
+.. image:: ../../images/popup_stage_velocity.png
+   :align: center
+   :alt: Stage Velocity tab with allowed ranges, live velocity and acceleration, Save Limits and Apply.
+
+1. Stop acquisition and wait for the stage to stop. Select :guilabel:`Stage Velocity`
+   to read the controller. Record the current values if you plan to restore them.
+   Unavailable settings are disabled. In Virtual Devices mode the values are
+   simulated.
+2. To limit the speeds you can apply, enter the minimum on the left and the
+   maximum on the right under :guilabel:`Allowed Velocity Range`. Use the units
+   shown beside :guilabel:`Maximum Velocity`. Leave a bound blank to remove it.
+   Select :guilabel:`Save Limits` to save all edited ranges for this microscope
+   before applying a change on an edited row.
+   This leaves the controller settings unchanged, even when the current speed
+   falls outside the new range.
+3. Check :guilabel:`Notes` and the units beside each field. Enter a positive
+   maximum velocity, acceleration, or both for one axis. Use values appropriate
+   for the mounted load. For ASI, enter a whole number of milliseconds for
+   the ramp. A longer ramp gives a gentler start at the same maximum speed.
+4. Select :guilabel:`Apply` in that row. **navigate** checks the speed against
+   the available bounds, then reads back both supported settings. It reports
+   any mismatch, including a change to a setting you left alone. A controller
+   may round to a speed or ramp time it can represent.
+5. If a write fails, check the returned values. One change may already
+   have taken effect. :guilabel:`Refresh` reloads the current settings and
+   discards unsaved ranges and unapplied edits on all rows. To restore a
+   previous setting, enter the recorded value, apply it and check the readback.
+
+If :guilabel:`Notes` shows **Live speed outside limits**, choose a speed
+within the displayed range and apply it before moving. If a setting is
+unavailable, check the controller connection and support for that axis, then
+select :guilabel:`Refresh`. A shared speed can have just one editable row.
+
+Applying settings does not move the stage. Changes affect subsequent moves on
+the same physical controller, including moves from other microscopes sharing
+it. Some controllers retain settings after power cycling. Device startup
+settings can also override them. Closing the popup, switching microscopes and
+saving limits never apply these edits.
+
+See :ref:`stage_motion_units` for controller-specific units and restrictions.
+
+Servo profiles
+--------------
 
 For connected Zaber stages that support servo presets, an additional
-:guilabel:`Servo profiles` section shows LIVE tuning, stored startup tuning and
+:guilabel:`Servo Profiles` tab shows LIVE tuning, stored startup tuning and
 comparison with an approved profile. Backup, approval and preset actions are
-explicit; the ordinary :guilabel:`Save` button and closing the popup never write
-hardware tuning. See :ref:`zaber_servo_profiles` for commissioning and recovery.
-Home coordinates in this popup are software destinations, not hardware homing
-commands.
-
-For coordinate-system setup guidance, see :ref:`coordinate_system`.
+explicit. The ordinary :guilabel:`Save` button and closing the popup never
+write hardware tuning. See :ref:`zaber_servo_profiles` for commissioning,
+hardware referencing and recovery.
 
 .. _ui_multiposition_tiling_wizard:
 

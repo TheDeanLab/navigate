@@ -76,7 +76,9 @@ This menu groups stage and positioning actions:
 2. Multiposition utilities, including :ref:`Tiling Wizard <ui_multiposition_tiling_wizard>` launch and :guilabel:`Append Current Position` to add the current stage coordinates to the :ref:`multi-position table <ui_multiposition_table>`. Positions can then be removed from the table using its row context menu.
 3. :guilabel:`Export Positions` saves the current multi-position table to disk.
 4. :guilabel:`Load Positions` imports multi-position entries from ``.csv``, ``.yml``, or ``.txt`` files.
-5. :guilabel:`Advanced Stage Parameters` opens stage-level controls for flip flags and stage limits for each configured stage axis.
+5. :ref:`ui_advanced_stage_parameters` lets you configure travel limits, home
+   positions, offsets, direction, polling and :ref:`velocity and acceleration
+   <stage_velocity_settings>` for the selected microscope.
 6. :guilabel:`Disable Stage Limits` / :guilabel:`Enable Stage Limits` toggle stage-limit enforcement.
 
 .. _ui_autofocus_menu:

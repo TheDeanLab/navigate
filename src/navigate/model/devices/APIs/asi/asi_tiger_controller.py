@@ -32,6 +32,7 @@
 # Standard Imports
 import threading
 import math
+import re
 import time
 import logging
 
@@ -140,6 +141,8 @@ class TigerController(ASIScanMixin):
 
         #: list[str]: Default axes sequence of the Tiger Controller
         self.default_axes_sequence = None
+        #: dict: Firmware axis types distinguish motors from piezos and mirrors.
+        self.axis_types: dict[str, str] = {}
 
         #: list[float]: Maximum speeds of the Tiger Controller
         self._max_speeds = None
@@ -263,6 +266,7 @@ class TigerController(ASIScanMixin):
         if len(motor_axes) != len(axis_types):
             raise ASIException(":N-5")
 
+        self.axis_types = dict(zip(motor_axes, axis_types))
         for i in range(len(axis_types) - 1, -1, -1):
             if axis_types[i] not in ["x", "z", "t", "p"]:
                 motor_axes.pop(i)
@@ -750,6 +754,45 @@ class TigerController(ASIScanMixin):
         self.read_response()
         if self.verbose:
             print("ASI Stages stopped successfully")
+
+    def velocity_limits(self, motor: str) -> "tuple[float, float | None, str]":
+        """Read one speed increment and any previously measured speed ceiling.
+
+        The ASI maximum-speed probe changes settings. Only use results already
+        obtained at startup. MFC's legacy cache uses a different scale.
+        """
+        step, maximum, note = 0.000001, None, ""
+        if self._max_speeds and self.scan_family != "mfc":
+            axes = [a for a in self.default_axes_sequence if a != "P"]
+            if len(axes) == len(self._max_speeds) and motor in axes:
+                maximum = self._max_speeds[axes.index(motor)]
+        try:
+            info = self._scan_exchange(f"INFO {motor}", multiline=True)
+        except ScanError as error:
+            if not str(error).startswith(":N"):
+                raise
+            return step, maximum, note
+        # Keep the full increment until the final SPEED command. Rounding each
+        # step to six places accumulates error over thousands of encoder counts.
+        speed = re.search(r"Run Speed\s*:\s*(\d+(?:\.\d+)?)\s*\[S\]", info)
+        counts = re.search(r"vmax_enc\*(\d+)\s*:\s*(\d+)", info)
+        if speed and counts and int(counts[2]) and float(speed[1]) > 0:
+            run_speed, ticks = float(speed[1]), int(counts[2])
+            step = run_speed / ticks
+            # INFO often prints fewer digits than SPEED?. Prefer the servo
+            # timing and encoder scale when they agree with that display.
+            loop = re.search(r"Servo Lp Time\s*:\s*(\d+(?:\.\d+)?)\s*ms", info)
+            encoder = re.search(r"Enc Cnts/mm\s*:\s*(\d+(?:\.\d+)?)", info)
+            if loop and encoder:
+                scale = float(loop[1]) * float(encoder[1]) * int(counts[1])
+                decimals = len(speed[1].partition(".")[2])
+                if scale > 0 and round(1000 * ticks / scale, decimals) == run_speed:
+                    step = 1000 / scale
+        limit = re.search(r"Limits Status:\s*([UL])\b", info)
+        if limit:
+            side = "upper" if limit[1] == "U" else "lower"
+            note = f"{motor} {side} limit active."
+        return step, maximum, note
 
     def set_speed(self, speed_dict: dict) -> None:
         """Set speed

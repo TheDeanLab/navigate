@@ -114,6 +114,8 @@ class MP285:
         # commands must complete or the MP-285A completely locks up and has
         # to be power cycled.
 
+        #: threading.RLock: Keep status, velocity and confirmation together.
+        self.settings_lock = threading.RLock()
         #: threading.Event: Event to prevent writing to the serial port
         self.safe_to_write = threading.Event()
         self.safe_to_write.set()
@@ -163,22 +165,25 @@ class MP285:
         idx : int
             Index of the command in the buffer.
         """
-        self.safe_to_write.wait()
-        self.safe_to_write.clear()
-        self.write_done_flag.acquire()
-        if self.top_command_idx == self.last_command_idx:
-            waiting_bytes = min(self.serial.in_waiting, self.unreceived_bytes)
-            if waiting_bytes > 0:
-                self.serial.read(waiting_bytes)
-                self.unreceived_bytes -= waiting_bytes
-                # self.n_waits -= 5
-        self.serial.write(command)
-        logger.debug(f"MP285 send command {command}")
-        self.commands_buffer[self.last_command_idx] = response_num
-        idx = self.last_command_idx
-        self.last_command_idx = (self.last_command_idx + 1) % self.commands_num
-        self.write_done_flag.release()
-        return idx
+        with self.settings_lock:
+            self.safe_to_write.wait()
+            self.safe_to_write.clear()
+        try:
+            with self.write_done_flag:
+                if self.top_command_idx == self.last_command_idx:
+                    waiting_bytes = min(self.serial.in_waiting, self.unreceived_bytes)
+                    if waiting_bytes > 0:
+                        self.serial.read(waiting_bytes)
+                        self.unreceived_bytes -= waiting_bytes
+                self.serial.write(command)
+                logger.debug(f"MP285 send command {command}")
+                self.commands_buffer[self.last_command_idx] = response_num
+                idx = self.last_command_idx
+                self.last_command_idx = (self.last_command_idx + 1) % self.commands_num
+                return idx
+        except BaseException:
+            self.safe_to_write.set()
+            raise
 
     def read_response(self, idx: int) -> Union[bytes, str, None]:
         """Read the response from the MP-285 stage.
@@ -196,29 +201,37 @@ class MP285:
         if idx != self.top_command_idx:
             return None
 
-        l = self.commands_buffer[self.top_command_idx]  # noqa
+        length = self.commands_buffer[idx]
+        try:
+            return self._read_packet(length)
+        except Exception:
+            # A failed read may leave a late reply ahead of the next packet.
+            self.unreceived_bytes += length
+            raise
+        finally:
+            self.top_command_idx = (idx + 1) % self.commands_num
+            self.safe_to_write.set()
+
+    def _read_packet(self, length: int) -> Union[bytes, str]:
+        """Read one response, tolerating late command acknowledgements."""
         r = ""
         for _ in range(self.n_waits):
-            if self.unreceived_bytes > 0 and self.serial.in_waiting > l:
-                unreceived = min(self.unreceived_bytes, self.serial.in_waiting - l)
-                r = self.serial.read(l + unreceived)
+            waiting = self.serial.in_waiting
+            if self.unreceived_bytes > 0 and waiting > length:
+                unreceived = min(self.unreceived_bytes, waiting - length)
+                r = self.serial.read(length + unreceived)
                 self.unreceived_bytes -= unreceived
-                logger.debug(f"MP285 read response {r}")
-                start, end = 0, l + unreceived
-                while unreceived > 0:
-                    if r[start] == 13:  # b'\r'
-                        start += 1
-                        unreceived -= 1
-                while unreceived > 0 and end - 2 >= start:
-                    if r[end - 1] == 13 and r[end - 2] == 13:
-                        end -= 1
-                        unreceived -= 1
-                r = r[start:end]
+                if r.startswith(b"\r" * unreceived):
+                    r = r[unreceived:]
+                elif r.endswith(b"\r" * (unreceived + 1)):
+                    r = r[:-unreceived]
+                else:
+                    return b""
                 logger.debug(f"MP285 valid response: {r}")
-                self.n_waits -= 5
+                self.n_waits = max(1, self.n_waits - 5)
                 break
-            elif self.serial.in_waiting == l:
-                r = self.serial.read(l)
+            elif waiting == length:
+                r = self.serial.read(length)
                 logger.debug(f"MP285 read response {r}")
                 break
             time.sleep(self.wait_time)
@@ -228,15 +241,11 @@ class MP285:
                 "Haven't received any responses from MP285! "
                 "Please check the stage device!"
             )
-            self.unreceived_bytes += self.commands_buffer[self.top_command_idx]
+            self.unreceived_bytes += length
             logger.error(f"MP285 unreceived bytes: {self.unreceived_bytes}")
             # let the waiting time a little bit longer
             self.n_waits += 5
-        self.top_command_idx = (self.top_command_idx + 1) % self.commands_num
-        self.safe_to_write.set()
         return r
-        # raise TimeoutError("Haven't received any responses
-        # from MP285! Please check the stage device!")
 
     def connect_to_serial(self) -> None:
         """Connect to the serial port of the MP-285 stage.
@@ -591,6 +600,18 @@ class MP285:
         else:
             command_complete = False
         return command_complete
+
+    def get_velocity(self) -> tuple[int, str]:
+        """Decode XSPEED at offsets 28 and 29 of the MP-285 status packet."""
+        response = self.read_response(self.send_command(b"s\r", response_num=33))
+        if (
+            not isinstance(response, bytes)
+            or len(response) != 33
+            or not response.endswith(b"\r")
+        ):
+            raise RuntimeError("Incomplete MP-285 status packet")
+        xspeed = int.from_bytes(response[28:30], "little")
+        return xspeed & 0x7FFF, "high" if xspeed & 0x8000 else "low"
 
     def get_controller_status(self) -> bool:
         """Get the status of the MP-285 controller.

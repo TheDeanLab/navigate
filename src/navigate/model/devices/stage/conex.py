@@ -33,16 +33,24 @@
 # by conforming to the host software's device architecture, using asi.py as a template.
 
 # Standard Library Imports
+from contextlib import contextmanager
 import logging
 import time
 import re
 import threading
-from typing import Any, Dict
+from typing import Any, Iterator, Dict
 
 # Third Party Imports
 from serial import Serial, SerialException
 
 # Local Imports
+from navigate.model.devices.stage.motion import (
+    MotionSetting,
+    StageMotionSettings,
+    command_fields,
+    motion_units,
+)
+
 try:
     from navigate.model.devices.stage.base import StageBase
     from navigate.model.devices.device_types import SerialDevice, IntegratedDevice
@@ -93,7 +101,7 @@ class ConexCCAPI:
         self.port = port
         self.logger = logger_func
         self.ser = None
-        self.comm_lock = threading.Lock()
+        self.comm_lock = threading.RLock()
         self.CONTROLLER_ADDRESS = 1
         self.STATE_MAP = {
             "0A": "NOT REFERENCED",
@@ -171,7 +179,7 @@ class ConexCCAPI:
         else:
             self.logger("Controller already initialized. Skipping homing.", "INFO")
 
-    def query(self, command):
+    def query(self, command: str, *, reply: bool = True) -> str:
         with self.comm_lock:
             if not (self.ser and self.ser.is_open):
                 raise ConexCCError("Not connected.")
@@ -180,6 +188,8 @@ class ConexCCAPI:
                 full_command = f"{self.CONTROLLER_ADDRESS}{command}\r\n".encode("ascii")
                 self.logger(f"CMD > {command}", "DEBUG")
                 self.ser.write(full_command)
+                if not reply:
+                    return ""
                 response = self.ser.readline().decode("ascii").strip()
                 self.logger(f"RSP < {response}", "DEBUG")
                 return response
@@ -240,7 +250,7 @@ class ConexCCAPI:
 
 
 @log_initialization
-class ConexStage(StageBase, SerialDevice, IntegratedDevice):
+class ConexStage(StageBase, SerialDevice, IntegratedDevice, StageMotionSettings):
     """
     CONEX-CC Stage Class.
     This class controls a single-axis Newport CONEX-CC stage via Serial.
@@ -308,6 +318,32 @@ class ConexStage(StageBase, SerialDevice, IntegratedDevice):
             raise UserWarning(
                 f"Could not communicate with CONEX-CC via port {port}: {e}"
             )
+
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Use the active CONEX parameters without entering configuration mode."""
+        device = self.stage
+
+        def read(command: str) -> float:
+            prefix = f"{device.CONTROLLER_ADDRESS}{command}"
+            response = device.query(command + "?")
+            if not response.startswith(prefix):
+                raise ConexCCError(f"Invalid {command} reply")
+            return float(response[len(prefix) :])
+
+        def write(command: str, value: float) -> None:
+            # VA/AC in CONFIGURATION would instead change the hardware ceilings.
+            status = device.query("TS")
+            if not re.fullmatch(
+                rf"{device.CONTROLLER_ADDRESS}TS0000(3[234CD])", status
+            ):
+                raise ConexCCError("CONEX must be in READY or DISABLE without errors")
+            device.query(f"{command}{value}", reply=False)
+            if device.query("TE") != f"{device.CONTROLLER_ADDRESS}TE@":
+                raise ConexCCError(f"CONEX did not confirm {command}")
+
+        with device.comm_lock:
+            yield command_fields(("VA", "AC"), motion_units(axis), read, write)
 
     def report_position(self) -> dict:
         """Reports the position for the axis and converts it to microns."""

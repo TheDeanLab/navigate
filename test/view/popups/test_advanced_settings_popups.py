@@ -36,6 +36,7 @@ import pytest
 
 pytest.importorskip("pandastable")
 
+from navigate.config.stage_settings import stage_editor_bounds
 from navigate.view.popups.camera_setting_popup import AdvancedCameraSettingPopup
 from navigate.view.popups.stages_advanced_popup import AdvancedStageParametersPopup
 
@@ -92,3 +93,111 @@ def test_advanced_stage_popup_uses_typography_styles(tk_root):
     assert popup.stage_limits_enabled.cget("style") == "BodyBold.TCheckbutton"
 
     popup.popup.destroy()
+
+
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ({}, (-1000000, 1000000)),
+        ({"min": -400000}, (-400000, 1000000)),
+        ({"min": -500000, "max": 750000}, (-500000, 750000)),
+        ({"min": 2, "max": 1}, (-1000000, 1000000)),
+        ({"max": float("inf")}, (-1000000, 1000000)),
+    ],
+)
+def test_stage_editor_bounds(settings: dict, expected: tuple) -> None:
+    assert stage_editor_bounds({"stage_limits": settings}) == expected
+
+
+def test_stage_limits_long_travel_and_existing_coordinates(tk_root) -> None:
+    popup = AdvancedStageParametersPopup(tk_root)
+    try:
+        popup.populate_view(
+            ["z", "f", "theta"],
+            {"z": -100000, "f": -600000, "theta": 0},
+            {"z": 100000, "f": 100000, "theta": 360},
+            {},
+            {"f": "850000.2"},
+            {"f": None},
+            editor_bounds=(-500000, 750000),
+        )
+        for field in ("min", "max", "home", "offset"):
+            entry = popup.spinboxes[f"z_{field}"]
+            assert entry.cget("from") == -500000
+            assert entry.cget("to") == 750000
+            entry.delete(0, "end")
+            entry.insert(0, "-250000.5")
+            assert entry.get() == "-250000.5"
+            assert entry.trigger_focusout_validation()
+            assert popup.spinboxes[f"f_{field}"].cget("from") == -600000
+            assert popup.spinboxes[f"f_{field}"].cget("to") == 850000.2
+        assert popup.spinboxes["f_home"].get() == ""
+        assert popup.spinboxes["theta_max"].cget("to") == 100000
+    finally:
+        popup.popup.destroy()
+
+
+def test_stage_tabs_use_matching_boxed_columns_and_axis_labels(tk_root):
+    popup = AdvancedStageParametersPopup(tk_root)
+    axes = ["f", "theta", "x", "y", "z"]
+    try:
+        popup.populate_view(axes, {}, {}, {}, {}, {})
+        tk_root.update()
+        frames = popup.column_frames
+        for key in ("min", "max", "home"):
+            assert isinstance(frames[key], ttk.LabelFrame)
+            for axis in axes:
+                assert popup.spinboxes[f"{axis}_{key}"].master is frames[key]
+                assert popup.buttons[f"{axis}_{key}"].master is frames[key]
+
+        motion = popup.motion_frames
+        for axis in axes:
+            for entry in popup.velocity_limits[axis].values():
+                assert entry.master is motion["limits"]
+            for key in ("velocity", "acceleration"):
+                assert popup.motion_entries[axis][key].master is motion[key]
+                assert popup.motion_units[axis][key].master is motion[key]
+            assert popup.motion_notes[axis].master is motion["notes"]
+            assert popup.motion_buttons[axis].master is motion["actions"]
+
+        heights = set()
+        for tab, groups in ((popup.limits_tab, frames), (popup.velocity_tab, motion)):
+            popup.notebook.select(tab)
+            tk_root.update()
+            for group in groups.values():
+                assert isinstance(group, ttk.LabelFrame)
+                assert group.cget("style") == frames["stage"].cget("style")
+                heights.update(group.grid_bbox(0, i)[3] for i in range(len(axes)))
+            for row, axis in enumerate(axes):
+                label = groups["stage"].grid_slaves(row=row, column=0)[0]
+                assert label.cget("text") == axis.capitalize()
+                assert label.cget("style") == "BodyBold.TLabel"
+        assert len(heights) == 1
+        assert heights.pop() > popup.motion_buttons["f"].winfo_reqheight()
+    finally:
+        popup.popup.destroy()
+
+
+def test_stage_buttons_accommodate_their_full_labels(tk_root):
+    popup = AdvancedStageParametersPopup(tk_root)
+    try:
+        popup.populate_view(["x"], {}, {}, {}, {}, {})
+        probe = ttk.Button(popup.popup, width=0)
+        for tab in (popup.limits_tab, popup.velocity_tab):
+            popup.notebook.select(tab)
+            tk_root.update()
+            buttons = (
+                (popup.buttons["x_min"], popup.reset_limits_button, popup.save_button)
+                if tab is popup.limits_tab
+                else (
+                    popup.motion_buttons["x"],
+                    popup.motion_refresh,
+                    popup.save_velocity_limits,
+                )
+            )
+            for button in buttons:
+                probe.configure(text=button.cget("text"))
+                tk_root.update_idletasks()
+                assert button.winfo_width() >= probe.winfo_reqwidth()
+    finally:
+        popup.popup.destroy()

@@ -13,6 +13,10 @@ Stage Control
 
 The :guilabel:`Stage Control` notebook provides movement controls for ``X``, ``Y``, ``Z``, ``focus``, and ``Theta``, plus emergency stop and joystick controls.
 
+Select :guilabel:`Advanced Parameters` under :guilabel:`Stage Settings` to
+set :ref:`travel limits <ui_advanced_stage_parameters>` or change
+:ref:`velocity and acceleration <stage_velocity_settings>` for each axis.
+
 .. note::
 
    Stage axes loaded as synthetic devices appear with disabled motion buttons.

@@ -104,9 +104,10 @@ class StageServoController:
     def _controls(self, busy: bool) -> None:
         self.busy = busy
         active = bool(self.homing and self.homing.get("active"))
+        motion = getattr(self.owner, "motion_controller", None)
         locked = busy or active
         self.view.microscope.widget.configure(
-            state="disabled" if locked else "readonly"
+            state="disabled" if locked or (motion and motion.busy) else "readonly"
         )
         self.view.servo_axis.configure(state="disabled" if locked else "readonly")
         self.view.servo_preset.configure(state="disabled" if locked else "readonly")
@@ -215,9 +216,9 @@ class StageServoController:
             return
         available = result.get("available_axes", [])
         if not available:
-            self.view.servo_frame.grid_remove()
             return
-        self.view.servo_frame.grid()
+        frame = self.view.servo_frame
+        frame.master.add(frame, text="Servo Profiles")
         self.view.servo_axis.configure(values=available)
         if self.view.servo_axis.get() not in available:
             self.view.servo_axis.set(available[0])

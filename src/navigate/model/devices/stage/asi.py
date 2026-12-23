@@ -30,12 +30,14 @@
 # POSSIBILITY OF SUCH DAMAGE.
 
 # Standard Imports
+from contextlib import contextmanager
 import logging
+import re
 import time
 from dataclasses import replace
 from math import isfinite
 from multiprocessing.managers import ListProxy
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 # Third Party Imports
 
@@ -48,8 +50,14 @@ from navigate.model.devices.APIs.asi.asi_tiger_controller import (
     ASIException,
 )
 from navigate.tools.decorators import log_initialization
+from navigate.model.devices.stage.motion import (
+    MotionSetting,
+    StageMotionSettings,
+    motion_units,
+)
 from navigate.model.devices.stage.readback import StagePositionReadback
 from navigate.model.devices.APIs.asi.scan_protocol import (
+    number_assignment,
     ScanCapabilities,
     ScanError,
     ScanProgram,
@@ -67,7 +75,13 @@ THETA_MOVE_TIMEOUT_SECONDS = 120.0
 
 
 @log_initialization
-class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback):
+class ASIStage(
+    StageBase,
+    SerialDevice,
+    IntegratedDevice,
+    StagePositionReadback,
+    StageMotionSettings,
+):
     """Applied Scientific Instrumentation (ASI) Stage Class
 
     ASI Documentation: https://asiimaging.com/docs/products/serial_commands
@@ -446,6 +460,69 @@ class ASIStage(StageBase, SerialDevice, IntegratedDevice, StagePositionReadback)
         except ASIException as e:
             print(f"ASI stage halt command failed: {e}")
             logger.exception("ASI Stage Exception", e)
+
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Use ASI's per-motor SPEED and ACCEL (ramp duration in ms)."""
+        controller = self.asi_controller
+        motor = self.axes_mapping[axis]
+        if not re.fullmatch("[A-Z]", motor) or (
+            controller.axis_types
+            and controller.axis_types.get(motor) not in {"x", "z", "t"}
+        ):
+            yield {}
+            return
+
+        def read(command: str) -> float:
+            return number_assignment(
+                controller._scan_exchange(f"{command} {motor}?"), motor
+            )
+
+        def write(command: str, value: str) -> None:
+            message = f"{command} {motor}={value}"
+            controller._guard_scan_mutation(message)
+            response = controller._scan_exchange(f"RS {motor}?")
+            if re.fullmatch(rf":A\s+(?:{motor}=)?B", response):
+                raise RuntimeError(
+                    f"ASI reports {motor} busy. Wait for the axis to be idle."
+                )
+            if not re.fullmatch(rf":A\s+(?:{motor}=)?N", response):
+                raise RuntimeError(f"Cannot confirm that {motor} is idle")
+            controller._scan_ack(message)
+
+        with controller.scan_transaction():
+            step, maximum, note = controller.velocity_limits(motor)
+
+            def normalize_speed(value: float) -> float:
+                """Snap to a whole encoder increment before checking user limits."""
+                return round(round(value / step) * step, 6)
+
+            def speed_matches(target: float, actual: float) -> bool:
+                """Allow one last-place difference in SPEED? for the same tick."""
+                return (
+                    abs(round(target * 1e6) - round(actual * 1e6)) <= 1
+                    and normalize_speed(actual) == target
+                )
+
+            yield {
+                "velocity": MotionSetting(
+                    motion_units(axis)[0],
+                    lambda: read("SPEED"),
+                    lambda v: write("SPEED", f"{v:.6f}"),
+                    normalize=normalize_speed,
+                    readback_matches=speed_matches,
+                    minimum=max(0.000001, round(step, 6)),
+                    maximum=maximum,
+                    note=note,
+                ),
+                "acceleration": MotionSetting(
+                    "ms ramp",
+                    lambda: read("ACCEL"),
+                    lambda v: write("ACCEL", str(int(v))),
+                    note="Longer ramps give gentler starts and stops.",
+                    integer=True,
+                ),
+            }
 
     def set_speed(
         self,

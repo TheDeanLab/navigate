@@ -4,15 +4,14 @@ See Thorlabs.MotionControl.KCube.StepperMotor.h for more functions to implement.
 
 TODO:
 Tested on Thorlabs KST101.
-"""
 
-"""
 2024/04/11 Sheppard: Initialized to load StepperMotor device driver
 """
 
 import ctypes
 import ctypes.wintypes
 from enum import IntEnum
+from typing import Optional
 
 # from System import Decimal  # necessary for real world units
 
@@ -623,10 +622,10 @@ def KST_HomeDevice(serial_no):
     return __dll.SCC_Home(serial_no.encode(CODING))
 
 
-def KST_SetVelocityParams(serial_no, velocity):
-    """Set velocity profile required for move"""
-    current_velocity = 0
-    current_accel = 0
-
-    __dll.SCC_GetVelParams(serial_no.encode(CODING), current_velocity, current_accel)
-    __dll.SCC_SetVelParams(serial_no.encode(CODING), current_accel, velocity)
+def KST_SetVelocityParams(
+    serial_no: str, velocity: int, acceleration: Optional[int] = None
+) -> None:
+    """Refuse legacy writes without fresh parameters and motor status."""
+    raise NotImplementedError(
+        "The KST101 DLL cannot confirm fresh velocity parameters and idle status."
+    )

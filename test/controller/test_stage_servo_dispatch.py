@@ -21,7 +21,8 @@ def controller():
     return c
 
 
-def test_model_io_and_tk_callback_use_their_own_threads(controller):
+@pytest.mark.parametrize("command", ["stage_servo_settings", "stage_motion_settings"])
+def test_model_io_and_tk_callback_use_their_own_threads(controller, command):
     c = controller
     main = get_ident()
     completed = Queue()
@@ -37,10 +38,11 @@ def test_model_io_and_tk_callback_use_their_own_threads(controller):
         assert get_ident() == main
 
     callback = Mock(side_effect=receive)
-    c.model.stage_servo_settings.side_effect = model_call
-    c.execute("stage_servo_settings", {"request_id": 1}, callback)
+    endpoint = getattr(c.model, command)
+    endpoint.side_effect = model_call
+    c.execute(command, {"request_id": 1}, callback)
     assert c._stage_servo_pending == 1
-    c.model.stage_servo_settings.assert_not_called()
+    endpoint.assert_not_called()
     resource, worker = c.threads_pool.createThread.call_args.args
     assert resource == "model"
     thread = Thread(target=worker)
@@ -50,6 +52,7 @@ def test_model_io_and_tk_callback_use_their_own_threads(controller):
     callback.assert_not_called()
     fn, args = completed.get_nowait()
     fn(*args)
+    endpoint.assert_called_once()
     callback.assert_called_once()
     assert c._stage_servo_pending == 0
 

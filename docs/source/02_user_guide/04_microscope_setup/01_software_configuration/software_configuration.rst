@@ -185,8 +185,14 @@ not present, define it as a ``SyntheticStage`` (as shown for ``Theta``).
 The ``joystick_axes`` entry defines which logical axes may be controlled by a
 joystick.
 
-Axis bounds (``*_min`` and ``*_max``) define safe software movement limits to
-help prevent collisions.
+Axis bounds (``*_min`` and ``*_max``) define the permitted destinations when
+stage limits are enabled. Set them in :ref:`ui_advanced_stage_parameters`.
+The experiment's ``StageParameters.limits`` flag controls enforcement across
+all axes. Each microscope has its own travel limits.
+
+The separate ``*_velocity_min`` and ``*_velocity_max`` settings restrict
+which maximum speeds an operator can apply from :ref:`stage_velocity_settings`.
+See :ref:`stage_motion_units` for the YAML keys and controller units.
 
 Axis offsets (``*_offset``) are used to register microscopes relative to each
 other. If ``microscope1`` is the reference microscope, an inherited microscope
@@ -235,6 +241,35 @@ If a microscope's hardware ``Z`` axis corresponds to optical ``Y`` and hardware
 
    axes: [x, y, z, theta, f]
    axes_mapping: [x, z, y, r, f]
+
+.. _stage_editor_range:
+
+Editing Range for Long-Travel Stages
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The :guilabel:`Stage Limits` tab accepts linear coordinates from
+−1,000,000 to +1,000,000 µm by default. These bounds apply to the editor
+across microscopes. Changing them leaves the actual travel limits unchanged.
+The editor also accommodates existing coordinates outside that range.
+
+To change the editing range, open :menuselection:`Window --> Graphical User
+Interface Settings`, find :guilabel:`Stage Limits` and edit :guilabel:`min`
+and :guilabel:`max`. Select :guilabel:`Apply` and reopen the stage popup.
+You can also set these values at the top level of :file:`gui_configuration.yml`
+while **navigate** is closed. Older configurations receive these defaults
+when loaded.
+
+.. code-block:: yaml
+
+   stage_limits:
+     min: -1000000
+     max: 1000000
+
+For example, a controller that reports −250 mm on its Y motor displays
+−250,000 µm in the F row when ``axes: [z, f]`` maps to
+``axes_mapping: [X, Y]``. In this case use ``f_min`` and ``f_max`` for travel
+and ``f_velocity_min`` and ``f_velocity_max`` for speed. Use the velocity
+units displayed in the F row.
 
 Joystick Axes Definition
 ^^^^^^^^^^^^^^^^^^^^^^^^

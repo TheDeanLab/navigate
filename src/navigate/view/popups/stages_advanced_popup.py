@@ -33,18 +33,22 @@ import tkinter as tk
 from tkinter import ttk
 
 # Local Imports
+from navigate.config.stage_settings import DEFAULT_STAGE_EDITOR_BOUNDS
 from navigate.view.custom_widgets.popup import PopUp
 from navigate.view.custom_widgets.validation import ValidatedSpinbox, ValidatedCombobox
 from navigate.view.custom_widgets.LabelInputWidgetFactory import LabelInput
 from navigate.view.custom_widgets.hover import HoverButton, HoverCheckButton
 from navigate.view.theme import get_theme_space_px
 
+# A negative ttk width is a minimum. Longer labels expand to fit the font.
+_BUTTON_WIDTH = -6
+
 
 class AdvancedStageParametersPopup:
     """Class creates the popup to set advanced stage parameters."""
 
     def __init__(self, root, *args, **kwargs):
-        """Initialize the CameraSettingPopup class.
+        """Initialize the stage settings popup.
 
         Parameters
         ----------
@@ -55,7 +59,7 @@ class AdvancedStageParametersPopup:
         kwargs : dict
             Dictionary of keyword arguments.
         """
-        #: PopUp: Popup window for the camera view.
+        #: PopUp: Popup window for the selected microscope.
         self.popup = PopUp(
             root,
             name="Advanced Stage Parameters",
@@ -109,20 +113,56 @@ class AdvancedStageParametersPopup:
         self.microscope.grid(
             row=0,
             column=0,
-            columnspan=3,
             padx=get_theme_space_px(5),
             pady=get_theme_space_px(5),
             sticky="ew",
         )
 
-        #: dict: Holder for column frames (LabelFrames)
+        #: dict: Boxed columns on the Stage Limits tab.
         self.column_frames = {}
+        #: dict: Boxed columns on the Stage Velocity tab.
+        self.motion_frames = {}
 
-        #: dict: Hold per-row widgets to normalize row heights across LabelFrames
-        self._row_widgets = {}
+        self.frame.columnconfigure(0, weight=1)
+        self.frame.rowconfigure(1, weight=1)
+        #: ttk.Notebook: The scope selector applies to every tab.
+        self.notebook = ttk.Notebook(self.frame)
+        self.notebook.grid(row=1, column=0, sticky="nsew", padx=5, pady=5)
+        self._row_pad = get_theme_space_px(5)
+        inset = (self._row_pad, get_theme_space_px(10))
+        self.limits_tab = ttk.Frame(self.notebook, padding=inset)
+        self.velocity_tab = ttk.Frame(self.notebook, padding=inset)
+        self.notebook.add(self.limits_tab, text="Stage Limits")
+        self.notebook.add(self.velocity_tab, text="Stage Velocity")
+        self.motion_entries = {}
+        #: dict: Per-axis lower and upper bounds saved independently of live settings.
+        self.velocity_limits = {}
+        self.motion_units = {}
+        self.motion_buttons = {}
+        self.motion_notes = {}
 
-        #: int: Fixed row height (px) to ensure perfect alignment across columns
-        self.row_minsize = 34
+    def _stage_columns(
+        self, tab: ttk.Frame, stages: list[str], columns: dict[str, str]
+    ) -> dict[str, ttk.LabelFrame]:
+        """Group related controls and align axis labels across both tabs."""
+        pad = self._row_pad
+        frames = {}
+        for column, (key, title) in enumerate(columns.items()):
+            frame = ttk.LabelFrame(tab, text=title)
+            frame.grid(
+                row=0, column=column, padx=pad, pady=(pad, 3 * pad), sticky="nsew"
+            )
+            frame.columnconfigure(0, weight=1)
+            for row in range(len(stages)):
+                frame.rowconfigure(row, weight=1, uniform="axis")
+            tab.columnconfigure(column, weight=1)
+            frames[key] = frame
+
+        for row, axis in enumerate(stages):
+            ttk.Label(
+                frames["stage"], text=axis.capitalize(), style="BodyBold.TLabel"
+            ).grid(row=row, column=0, padx=pad, sticky="w")
+        return frames
 
     def populate_view(
         self,
@@ -132,6 +172,7 @@ class AdvancedStageParametersPopup:
         flip_axes: dict,
         offsets: dict,
         home_dict: dict,
+        editor_bounds: tuple[float, float] = DEFAULT_STAGE_EDITOR_BOUNDS,
     ) -> None:
         """Populate the view with the stages.
 
@@ -151,265 +192,78 @@ class AdvancedStageParametersPopup:
             A dictionary containing the flip flags for each stage.
         offsets : dict
             A dictionary containing the offsets for each stage.
+        home_dict : dict
+            Optional software home coordinates by axis.
+        editor_bounds : tuple of float, optional
+            Minimum and maximum editable linear coordinates in micrometers.
         """
-        button_width = 6
-
-        # Sort stages alphabetically
-        sorted_stages = sorted(stages)
-
-        # Create column LabelFrames to group each functional area
-        self.column_frames = {
-            "stage": ttk.LabelFrame(self.frame, text="Stage"),
-            "min": ttk.LabelFrame(self.frame, text="Minimum Stage Limit"),
-            "max": ttk.LabelFrame(self.frame, text="Maximum Stage Limit"),
-            "home": ttk.LabelFrame(self.frame, text="Home Position"),
-            "offset": ttk.LabelFrame(self.frame, text="Stage Offsets"),
-            "flip": ttk.LabelFrame(self.frame, text="Reverse Direction"),
+        pad = self._row_pad
+        stages = sorted(stages)
+        columns = {
+            "stage": "Stage",
+            "min": "Minimum Stage Limit",
+            "max": "Maximum Stage Limit",
+            "home": "Home Position",
+            "offset": "Stage Offsets",
+            "flip": "Reverse Direction",
         }
-
-        # Grid the LabelFrames in one row so they look like columns
-        self.column_frames["stage"].grid(
-            row=1,
-            column=0,
-            padx=get_theme_space_px(5),
-            pady=get_theme_space_px(5),
-            sticky="nsew",
-        )
-        self.column_frames["min"].grid(
-            row=1,
-            column=1,
-            padx=get_theme_space_px(5),
-            pady=get_theme_space_px(5),
-            sticky="nsew",
-        )
-        self.column_frames["max"].grid(
-            row=1,
-            column=2,
-            padx=get_theme_space_px(5),
-            pady=get_theme_space_px(5),
-            sticky="nsew",
-        )
-        self.column_frames["home"].grid(
-            row=1,
-            column=3,
-            padx=get_theme_space_px(5),
-            pady=get_theme_space_px(5),
-            sticky="nsew",
-        )
-        self.column_frames["offset"].grid(
-            row=1,
-            column=4,
-            padx=get_theme_space_px(5),
-            pady=get_theme_space_px(5),
-            sticky="nsew",
-        )
-        self.column_frames["flip"].grid(
-            row=1,
-            column=5,
-            padx=get_theme_space_px(5),
-            pady=get_theme_space_px(5),
-            sticky="nsew",
-        )
-
-        # Make the columns expand nicely
-        for c in range(6):
-            self.frame.grid_columnconfigure(c, weight=1)
-
-        # Inside each framed column, set reasonable inner column weights
-        # (min/max/home groups have two inner columns: value + Update button)
-        for key in ("min", "max", "home"):
-            self.column_frames[key].grid_columnconfigure(0, weight=1)
-            self.column_frames[key].grid_columnconfigure(1, weight=0)
-        self.column_frames["stage"].grid_columnconfigure(0, weight=1)
-        self.column_frames["offset"].grid_columnconfigure(0, weight=1)
-        self.column_frames["flip"].grid_columnconfigure(0, weight=1)
-
-        # Create a row for each stage
-        for i, stage_name in enumerate(sorted_stages):
-
-            # Preserve editing headroom while accommodating long-travel stages.
-            values = [
-                value
-                for value in (
-                    min_dict.get(stage_name),
-                    max_dict.get(stage_name),
-                    offsets.get(stage_name),
-                    home_dict.get(stage_name),
+        self.column_frames = self._stage_columns(self.limits_tab, stages, columns)
+        for row, axis in enumerate(stages):
+            values = {
+                "min": min_dict.get(axis, 0),
+                "max": max_dict.get(axis, 0),
+                "home": home_dict.get(axis, ""),
+                "offset": offsets.get(axis, 0),
+            }
+            # A missing home must stay blank, even for long-travel stages.
+            if values["home"] in (None, "None"):
+                values["home"] = ""
+            # Keep existing coordinates editable even outside a new GUI range.
+            bounds = list((-100000, 100000) if axis == "theta" else editor_bounds)
+            bounds.extend(float(v) for v in values.values() if v not in ("", None))
+            for key, value in values.items():
+                name = f"{axis}_{key}"
+                frame = self.column_frames[key]
+                entry = ValidatedSpinbox(
+                    frame,
+                    from_=min(bounds),
+                    to=max(bounds),
+                    width=13,
+                    format="%.3f",
+                    increment=1 if key == "offset" else 0.1,
+                    required=key != "home",
                 )
-                if isinstance(value, (int, float))
-            ]
-            lower = min([-400_000, *values])
-            upper = max([400_000, *values])
+                entry.set_precision(-3)
+                entry.set(value)
+                entry.grid(row=row, column=0, padx=pad, pady=pad)
+                label = columns[key].lower()
+                entry.hover.setdescription(
+                    f"The relative offset between microscope instances for {axis}."
+                    if key == "offset"
+                    else f"Set the {label} for {axis}."
+                )
+                self.spinboxes[name] = entry
+                if key != "offset":
+                    button = HoverButton(frame, text="Update", width=_BUTTON_WIDTH)
+                    button.grid(row=row, column=1, padx=pad, pady=pad)
+                    button.hover.setdescription(
+                        f"Use the current {axis} position as the {label}."
+                    )
+                    self.buttons[name] = button
 
-            # Capitalize the first letter of the stage name
-            display_name = stage_name.capitalize()
-
-            # Column 1: Stage name label
-            stage_lbl = ttk.Label(
-                self.column_frames["stage"],
-                text=display_name,
-                style="BodyBold.TLabel",
+            flag = tk.BooleanVar(
+                master=self.limits_tab, value=flip_axes.get(axis, False)
             )
-            stage_lbl.grid(
-                row=i,
-                column=0,
-                padx=get_theme_space_px(5),
-                pady=get_theme_space_px(0),
-                sticky="ew",
+            self.flip_flags[axis] = flag
+            button = HoverCheckButton(self.column_frames["flip"], variable=flag)
+            button.grid(row=row, column=0, padx=pad)
+            button.hover.setdescription(
+                f"Reverse the direction of movement for {axis}."
             )
-
-            # collect row widgets for height normalization
-            self._row_widgets.setdefault(i, []).append(stage_lbl)
-
-            # Column 2: Minimum limit spinbox
-            self.spinboxes[stage_name + "_min"] = ValidatedSpinbox(
-                self.column_frames["min"],
-                from_=lower,
-                to=upper,
-                width=10,
-                format="%.1f",
-                increment=0.1,
-            )
-            self.spinboxes[stage_name + "_min"].set(min_dict.get(stage_name, 0.0))
-            self.spinboxes[stage_name + "_min"].grid(
-                row=i, column=0, padx=get_theme_space_px(5), pady=get_theme_space_px(0)
-            )
-            self.spinboxes[stage_name + "_min"].hover.setdescription(
-                "The desired minimum limit for the stage."
-            )
-            self._row_widgets[i].append(self.spinboxes[stage_name + "_min"])
-
-            # Column 3: Update minimum button
-            self.buttons[stage_name + "_min"] = HoverButton(
-                self.column_frames["min"], text="Update", width=button_width
-            )
-            self.buttons[stage_name + "_min"].grid(
-                row=i, column=1, padx=get_theme_space_px(5), pady=get_theme_space_px(0)
-            )
-            self.buttons[stage_name + "_min"].hover.setdescription(
-                "Click to update the minimum limit for this stage to the current "
-                "position."
-            )
-            self._row_widgets[i].append(self.buttons[stage_name + "_min"])
-
-            # Column 4: Maximum limit spinbox
-            self.spinboxes[stage_name + "_max"] = ValidatedSpinbox(
-                self.column_frames["max"],
-                from_=lower,
-                to=upper,
-                width=10,
-                format="%.1f",
-                increment=0.1,
-            )
-            self.spinboxes[stage_name + "_max"].set(max_dict.get(stage_name, 0.0))
-            self.spinboxes[stage_name + "_max"].grid(
-                row=i, column=0, padx=get_theme_space_px(5), pady=get_theme_space_px(0)
-            )
-            self.spinboxes[stage_name + "_max"].hover.setdescription(
-                "The desired maximum limit for the stage."
-            )
-            self._row_widgets[i].append(self.spinboxes[stage_name + "_max"])
-
-            # Column 5: Update maximum button
-            self.buttons[stage_name + "_max"] = HoverButton(
-                self.column_frames["max"], text="Update", width=button_width
-            )
-            self.buttons[stage_name + "_max"].grid(
-                row=i, column=1, padx=get_theme_space_px(5), pady=get_theme_space_px(0)
-            )
-            self.buttons[stage_name + "_max"].hover.setdescription(
-                "Click to update the maximum limit for this stage to the current "
-                "position."
-            )
-            self._row_widgets[i].append(self.buttons[stage_name + "_max"])
-
-            # Column 6: Home position spinbox
-            self.spinboxes[stage_name + "_home"] = ValidatedSpinbox(
-                self.column_frames["home"],
-                from_=lower,
-                to=upper,
-                width=10,
-                format="%.1f",
-                increment=0.1,
-                required=False,
-            )
-
-            # If the home_dict does not have the stage, set it to an empty string. We
-            # want to make sure we don't by default set it to a position where there
-            # is a crash hazard. Replace None or "None" with "" just in case.
-            home_position = home_dict.get(stage_name, "")
-            if home_position is None or home_position == "None":
-                home_position = ""
-            self.spinboxes[stage_name + "_home"].set(home_position)
-            self.spinboxes[stage_name + "_home"].grid(
-                row=i, column=0, padx=get_theme_space_px(5), pady=get_theme_space_px(0)
-            )
-            self.spinboxes[stage_name + "_home"].hover.setdescription(
-                "The desired home position for the stage."
-            )
-            self._row_widgets[i].append(self.spinboxes[stage_name + "_home"])
-
-            # Column 7: Update home button
-            self.buttons[stage_name + "_home"] = HoverButton(
-                self.column_frames["home"], text="Update", width=button_width
-            )
-            self.buttons[stage_name + "_home"].grid(
-                row=i, column=1, padx=get_theme_space_px(5), pady=get_theme_space_px(0)
-            )
-            self.buttons[stage_name + "_home"].hover.setdescription(
-                "Click to update the home position for this stage to the current "
-                "position."
-            )
-            self._row_widgets[i].append(self.buttons[stage_name + "_home"])
-
-            # Column 8: Offsets
-            self.spinboxes[stage_name + "_offset"] = ValidatedSpinbox(
-                self.column_frames["offset"],
-                from_=lower,
-                to=upper,
-                width=10,
-                format="%.0f",
-                increment=1,
-            )
-            self.spinboxes[stage_name + "_offset"].set(offsets.get(stage_name, 0.0))
-            self.spinboxes[stage_name + "_offset"].grid(
-                row=i, column=0, padx=get_theme_space_px(5), pady=get_theme_space_px(0)
-            )
-            self.spinboxes[stage_name + "_offset"].hover.setdescription(
-                f"The relative offset between different microscope instances for the "
-                f"{stage_name} axis."
-            )
-            self._row_widgets[i].append(self.spinboxes[stage_name + "_offset"])
-
-            # Column 9: Flip flags.
-            self.flip_flags[stage_name] = tk.BooleanVar()
-            self.flip_button[stage_name] = HoverCheckButton(
-                self.column_frames["flip"],
-                variable=self.flip_flags[stage_name],
-            )
-            self.flip_button[stage_name].grid(
-                row=i,
-                column=0,
-                columnspan=1,
-                padx=get_theme_space_px(5),
-                pady=get_theme_space_px(0),
-                sticky="",
-            )
-            self.flip_button[stage_name].hover.setdescription(
-                f"Reverse the direction of the stage movement for the {stage_name} "
-                "axis. "
-            )
-            # Set the initial state of the flip flag.
-            self.flip_flags[stage_name].set(flip_axes.get(stage_name, False))
-            self._row_widgets[i].append(self.flip_button[stage_name])
-
-        # Enforce a fixed row height so rows line up exactly across columns
-        for r in self._row_widgets.keys():
-            for fr in self.column_frames.values():
-                fr.grid_rowconfigure(r, minsize=self.row_minsize)
+            self.flip_button[axis] = button
 
         # Provide a checkbox to disable the stage limits.
-        controls = ttk.Frame(self.frame)
+        controls = ttk.Frame(self.limits_tab)
         controls.grid(
             row=2,
             column=0,
@@ -459,7 +313,9 @@ class AdvancedStageParametersPopup:
         )
 
         # Save button.
-        self.save_button = HoverButton(self.frame, text="Save", width=button_width)
+        self.save_button = HoverButton(
+            self.limits_tab, text="Save", width=_BUTTON_WIDTH
+        )
         self.save_button.grid(
             row=2,
             column=5,
@@ -472,16 +328,74 @@ class AdvancedStageParametersPopup:
             "Click to save the limits for all stages."
         )
 
-        # Center the flip flag checkboxes inside their column
-        self.column_frames["flip"].grid_columnconfigure(0, weight=1)
+        self._create_motion_controls(stages)
         self._create_servo_controls()
 
-    def _create_servo_controls(self) -> None:
-        """Create optional profile controls; capability discovery controls visibility."""
-        self.servo_frame = ttk.LabelFrame(self.frame, text="Servo profiles")
-        self.servo_frame.grid(
-            row=3, column=0, columnspan=6, sticky="nsew", padx=10, pady=10
+    def _create_motion_controls(self, stages: list[str]) -> None:
+        """Build one common row per software axis, disabled until readback."""
+        tab = self.velocity_tab
+        pad = self._row_pad
+        columns = {
+            "stage": "Stage",
+            "limits": "Allowed Velocity Range",
+            "velocity": "Maximum Velocity",
+            "acceleration": "Acceleration",
+            "notes": "Notes",
+            "actions": "Actions",
+        }
+        self.motion_frames = self._stage_columns(tab, stages, columns)
+        tab.columnconfigure(4, minsize=240)
+        limits = self.motion_frames["limits"]
+        limits.columnconfigure(2, weight=1)
+        for row, axis in enumerate(stages):
+            self.velocity_limits[axis] = {}
+            for column, bound in ((0, "min"), (2, "max")):
+                entry = ttk.Entry(limits, width=9, state="disabled")
+                entry.grid(row=row, column=column, padx=pad, pady=pad, sticky="ew")
+                self.velocity_limits[axis][bound] = entry
+            ttk.Label(limits, text="to").grid(row=row, column=1)
+            self.motion_entries[axis] = {}
+            self.motion_units[axis] = {}
+            for name in ("velocity", "acceleration"):
+                frame = self.motion_frames[name]
+                entry = ttk.Entry(frame, width=13, state="disabled")
+                entry.grid(row=row, column=0, padx=pad, pady=pad, sticky="ew")
+                unit = ttk.Label(frame, width=10)
+                unit.grid(row=row, column=1, padx=pad, sticky="w")
+                self.motion_entries[axis][name] = entry
+                self.motion_units[axis][name] = unit
+            note = ttk.Label(self.motion_frames["notes"], wraplength=220)
+            note.grid(row=row, column=0, padx=pad, sticky="w")
+            self.motion_notes[axis] = note
+            button = ttk.Button(
+                self.motion_frames["actions"],
+                text="Apply",
+                width=_BUTTON_WIDTH,
+                state="disabled",
+            )
+            button.grid(row=row, column=0, padx=pad, pady=pad)
+            self.motion_buttons[axis] = button
+
+        ttk.Label(
+            tab,
+            text="Save Limits stores the allowed ranges for this microscope. "
+            "Apply changes the controller settings for one axis.",
+            wraplength=700,
+        ).grid(row=2, column=0, columnspan=4, padx=2 * pad, sticky="w")
+        self.save_velocity_limits = ttk.Button(
+            tab, text="Save Limits", width=_BUTTON_WIDTH, state="disabled"
         )
+        self.save_velocity_limits.grid(row=2, column=4, padx=pad, pady=pad, sticky="e")
+        self.motion_refresh = ttk.Button(tab, text="Refresh", width=_BUTTON_WIDTH)
+        self.motion_refresh.grid(row=2, column=5, padx=pad, pady=pad, sticky="e")
+        self.motion_status = tk.StringVar(master=tab)
+        ttk.Label(tab, textvariable=self.motion_status, wraplength=780).grid(
+            row=3, column=0, columnspan=6, padx=2 * pad, pady=pad, sticky="w"
+        )
+
+    def _create_servo_controls(self) -> None:
+        """Add this tab only when the selected microscope supports profiles."""
+        self.servo_frame = ttk.Frame(self.notebook, padding=10)
         self.servo_frame.columnconfigure(0, weight=1)
         controls = ttk.Frame(self.servo_frame)
         controls.grid(row=0, column=0, sticky="w")
@@ -536,45 +450,29 @@ class AdvancedStageParametersPopup:
             text="Preset writes are explicit. Ordinary Save and closing this window never write hardware tuning.",
             wraplength=850,
         ).grid(row=4, column=0, sticky="w", padx=5, pady=5)
-        self.servo_frame.grid_remove()
 
     def clear_view(self) -> None:
-        """Clear the view by destroying all widgets and resetting variables."""
+        """Rebuild tab contents without replacing the microscope selector."""
+        for tab in (self.limits_tab, self.velocity_tab):
+            for widget in tab.winfo_children():
+                widget.destroy()
         if getattr(self, "servo_frame", None) is not None:
             self.servo_frame.destroy()
             self.servo_frame = None
-        for widget_type in [self.spinboxes, self.buttons, self.flip_button]:
-            for widget in widget_type.values():
-                widget.destroy()
-            widget_type.clear()
-        self.flip_flags.clear()
-
-        # Destroy column frames (LabelFrames) if they exist
-        for fr in self.column_frames.values():
-            fr.destroy()
-        self.column_frames = {}
-
-        for widget_type in [
-            self.stage_limits_enabled,
-            self.stage_polling_enabled,
-            self.save_button,
-        ]:
-            if widget_type is not None:
-                widget_type.destroy()
-
-        # Clear all remaining widgets except the microscope dropdown
-        # This removes stage labels and headers that aren't stored in dictionaries
-        for widget in self.frame.winfo_children():
-            grid_info = widget.grid_info()
-            if grid_info and widget != self.microscope:
-                # Keep row 0 (microscope dropdown), clear everything else
-                if int(grid_info.get("row", 0)) > 0:
-                    widget.destroy()
-
-        # Reset per-row widgets
-        self._row_widgets = {}
-
-        # Reset the widget variables to None
+        for controls in (
+            self.spinboxes,
+            self.buttons,
+            self.flip_button,
+            self.flip_flags,
+            self.column_frames,
+            self.motion_frames,
+            self.motion_entries,
+            self.velocity_limits,
+            self.motion_units,
+            self.motion_buttons,
+            self.motion_notes,
+        ):
+            controls.clear()
         self.stage_limits_enabled = None
         self.stage_polling_enabled = None
         self.enable_stage_polling_var = None

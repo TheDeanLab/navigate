@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import logging
 import math
 import os
@@ -18,6 +20,11 @@ from weakref import WeakSet
 from navigate.config.configuration_schema import SettingSpec
 from navigate.model.devices.device_types import SerialDevice
 from navigate.model.devices.stage.base import StageBase
+from navigate.model.devices.stage.motion import (
+    MotionSetting,
+    StageMotionSettings,
+    motion_units,
+)
 from navigate.model.devices.stage.readback import StagePositionReadback
 from navigate.model.devices.stage.servo import StageServoSettings
 from navigate.model.devices.stage.zaber_servo import ZaberServoProfiles
@@ -146,7 +153,13 @@ class ZaberController:
                     manager.verify()
 
 
-class ZaberStage(StageBase, SerialDevice, StagePositionReadback, StageServoSettings):
+class ZaberStage(
+    StageBase,
+    SerialDevice,
+    StagePositionReadback,
+    StageServoSettings,
+    StageMotionSettings,
+):
     """Map Navigate axes to outputs on a Zaber ASCII controller.
 
     Positions use micrometres for linear axes and degrees for ``theta``. Startup
@@ -353,6 +366,93 @@ class ZaberStage(StageBase, SerialDevice, StagePositionReadback, StageServoSetti
         """Reject commands through a released wrapper."""
         if self._closed:
             raise RuntimeError("Zaber stage is closed.")
+
+    @contextmanager
+    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
+        """Read and write mapped outputs without changing servo approvals."""
+        with self.controller.lock:
+            self._check_open()
+            self.controller.require_motion_owner(None)
+            handle = self._axes[axis]
+            settings = handle.settings
+            units = self.controller.units
+            velocity, acceleration = motion_units(axis)
+            rotary = axis == "theta"
+            speed_unit = (
+                units.ANGULAR_VELOCITY_DEGREES_PER_SECOND
+                if rotary
+                else units.VELOCITY_MILLIMETRES_PER_SECOND
+            )
+            accel_unit = (
+                units.ANGULAR_ACCELERATION_DEGREES_PER_SECOND_SQUARED
+                if rotary
+                else units.ACCELERATION_MILLIMETRES_PER_SECOND_SQUARED
+            )
+            # Older firmware exposes only the combined acceleration/deceleration.
+            # Zaber Motion 7 exposes conversion support but lacks has_setting.
+            supports = (
+                getattr(settings, "has_setting", None)
+                or settings.can_convert_native_units
+            )
+            accel = "motion.accelonly" if supports("motion.accelonly") else "accel"
+
+            def setting(
+                name: str, unit: Any, label: str, warning: str = ""
+            ) -> MotionSetting:
+                minimum = maximum = None
+                if name == "maxspeed":
+                    minimum = settings.convert_from_native_units(name, 1, unit)
+                    if supports("maxspeed.max"):
+                        maximum = settings.convert_from_native_units(
+                            name, settings.get("maxspeed.max"), unit
+                        )
+
+                def normalize(value: float) -> float:
+                    native = round(settings.convert_to_native_units(name, value, unit))
+                    if native < 1:
+                        raise ValueError(f"{name} is below the device resolution")
+                    if name != "maxspeed" and native > 2**31 - 1:
+                        raise ValueError("Acceleration exceeds the controller range")
+                    return settings.convert_from_native_units(name, native, unit)
+
+                def write(value: float) -> None:
+                    self._servo_profiles._idle()
+                    if self.controller.servo_operation_error:
+                        raise RuntimeError(self.controller.servo_operation_error)
+                    self.controller.servo_revision += 1
+                    for manager in self.controller.servo_managers:
+                        manager.last_verification = None
+                    settings.set(name, value, unit)
+
+                return MotionSetting(
+                    label,
+                    lambda: settings.get(name, unit),
+                    write,
+                    warning=warning,
+                    normalize=normalize,
+                    minimum=minimum,
+                    maximum=maximum,
+                )
+
+            warning = "This changes acceleration on the controller."
+            if accel == "accel":
+                warning += " This firmware also changes deceleration."
+            if any(
+                not manager.stage._closed
+                and manager.stage.device_number == self.device_number
+                and self.axes_mapping[axis] in manager.stage.axes_mapping.values()
+                and manager.hardware.get("servo_profile")
+                for manager in self.controller.servo_managers
+            ):
+                warning += (
+                    " Acceleration is part of an approved servo profile. "
+                    "A mismatch blocks motion and acquisition until you restore "
+                    "the approved value or validate and approve a new profile."
+                )
+            yield {
+                "velocity": setting("maxspeed", speed_unit, velocity),
+                "acceleration": setting(accel, accel_unit, acceleration, warning),
+            }
 
     def servo_settings(self, request: dict[str, Any]) -> dict[str, Any]:
         """Delegate explicit preset operations to the shared-lock settings service."""

@@ -474,6 +474,13 @@ class Model:
             self._stage_position_monitor.start()
 
     @suspend_stage_polling
+    def stage_motion_settings(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Read or explicitly apply motion settings with idle polling suspended."""
+        from navigate.model.stage_motion_settings import stage_motion_settings
+
+        return stage_motion_settings(self, request)
+
+    @suspend_stage_polling
     def stage_servo_settings(self, request: dict[str, Any]) -> dict[str, Any]:
         """Route idle servo operations on existing stage connections.
 

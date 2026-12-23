@@ -772,6 +772,7 @@ def test_preload_repairs_gui_channel_count_and_defaults(loaded_configuration):
 
 def test_preload_adds_gui_popup_defaults_and_display_toggles(loaded_configuration):
     manager, configuration = loaded_configuration
+    configuration["gui"].pop("stage_limits", None)
     configuration["gui"].pop("stack_acquisition", None)
     configuration["gui"].pop("time", None)
     configuration["gui"].pop("histogram", None)
@@ -780,6 +781,8 @@ def test_preload_adds_gui_popup_defaults_and_display_toggles(loaded_configuratio
     report = preload_configuration(manager, configuration)
 
     assert configuration["gui"]["stack_acquisition"]["step_size"]["step"] == 0.01
+    assert configuration["gui"]["stage_limits"]["min"] == -1000000
+    assert configuration["gui"]["stage_limits"]["max"] == 1000000
     assert configuration["gui"]["time"]["timepoints"]["step"] == 1
     assert configuration["gui"]["histogram"]["enabled"] is True
     assert configuration["gui"]["mip_display"]["enabled"] is True

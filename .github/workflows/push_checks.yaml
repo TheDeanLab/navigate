@@ -17,8 +17,41 @@ on:
         type: boolean
 
 jobs:
+  windows-regression:
+    if: github.head_ref == 'codex/paired-camera-windows-tests' && github.event.pull_request.draft
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.10"
+            python-tag: py310
+          - python-version: "3.12"
+            python-tag: py312
+    env:
+      MPLBACKEND: Agg
+      PYTHONPATH: src
+      NAVIGATE_RUN_PLUGIN_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: constraints/windows-${{ matrix.python-tag }}.txt
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -c constraints/windows-${{ matrix.python-tag }}.txt -e ".[dev]"
+      - name: Check delayed Tk callback and paired disk cancellation and resume
+        run: >-
+          python -m pytest --durations=10
+          test/controller/sub_controllers/test_menus_additional.py::test_open_folder_reports_delayed_failure_on_tk_thread
+          test/model/test_paired_volume.py::test_grouped_disk_cancel_resume
+
   test:
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !(github.head_ref == 'codex/paired-camera-windows-tests' && github.event.pull_request.draft)
     runs-on: ${{ matrix.operating-system }}
     # The full Windows suite can exceed 75 minutes. Reserve time
     # beyond the test-step budget for dependency setup and cleanup.
@@ -119,7 +152,7 @@ jobs:
 
   neuroglancer:
     name: Neuroglancer client and GUI (Python ${{ matrix.python-version }})
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !(github.head_ref == 'codex/paired-camera-windows-tests' && github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
@@ -177,7 +210,7 @@ jobs:
 
   experimental-python:
     name: Experimental Python 3.12 (${{ matrix.operating-system }})
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !(github.head_ref == 'codex/paired-camera-windows-tests' && github.event.pull_request.draft)
     continue-on-error: true
     runs-on: ${{ matrix.operating-system }}
     strategy:

@@ -3,7 +3,6 @@
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
-import tkinter as tk
 
 import pytest
 
@@ -87,7 +86,7 @@ def test_checkbox_driver_and_saved_bounds_agree_after_save(
             "z_max": Mock(get=Mock(return_value="5.9")),
             "z_home": Mock(get=Mock(return_value="5.9" if enabled else "")),
         },
-        enable_stage_limits_var=tk.BooleanVar(master=tk.Tcl(), value=enabled),
+        enable_stage_limits_var=SimpleNamespace(get=lambda: enabled),
     )
 
     popup.toggle_limits()
@@ -99,7 +98,9 @@ def test_checkbox_driver_and_saved_bounds_agree_after_save(
 
     parent.stage_controller.refresh_position_limits.assert_called_once_with()
     parent._refresh_autofocus_bounds.assert_called_once_with()
-    assert popup.view.enable_stage_limits_var.get() is enabled
+    parent.menu_controller.disable_stage_limits.set.assert_called_once_with(
+        0 if enabled else 1
+    )
     assert parent.stage_controller.stage_limits is enabled
     assert stage.stage_limits is enabled
     assert configuration["experiment"]["StageParameters"]["limits"] is enabled

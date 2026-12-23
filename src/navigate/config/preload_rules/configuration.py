@@ -1474,17 +1474,21 @@ def validate_slab_instruments(context: PreloadContext) -> None:
     for name, microscope in context.configuration["configuration"][
         "microscopes"
     ].items():
-        if "continuous_slab" not in microscope:
-            continue
-        try:
-            SlabInstrument.from_dict(microscope["continuous_slab"])
-        except (KeyError, TypeError, ValueError) as error:
-            context.report.add_issue(
-                f"configuration.microscopes.{name}.continuous_slab",
-                "slab-instrument",
-                str(error),
-                fatal=True,
-            )
+        for key, parse in (
+            ("continuous_slab", SlabInstrument.from_dict),
+            ("continuous_slab_pair", SlabInstrument.from_pair_dict),
+        ):
+            if key not in microscope:
+                continue
+            try:
+                parse(microscope[key])
+            except (KeyError, TypeError, ValueError) as error:
+                context.report.add_issue(
+                    f"configuration.microscopes.{name}.{key}",
+                    "slab-instrument",
+                    str(error),
+                    fatal=True,
+                )
 
 
 def validate_slab_optical_geometry(context: PreloadContext) -> None:

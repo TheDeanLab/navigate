@@ -312,10 +312,10 @@ def test_stdin_eof_releases_cli_lease_on_all_platforms(tmp_path, stop_before_rea
 import sys, time
 from navigate.model import slab_neuroglancer, slab_reader
 original = slab_reader._verify_complete
-def slow_verify(*args):
+def slow_verify(*args, **kwargs):
     print('source lease held', flush=True)
     time.sleep(0.5)
-    return original(*args)
+    return original(*args, **kwargs)
 slab_reader._verify_complete = slow_verify
 raise SystemExit(slab_neuroglancer.main(sys.argv[1:]))
 """
@@ -646,7 +646,7 @@ import sys
 import threading
 from navigate.model import slab_neuroglancer, slab_reader
 
-def hold_verification(*args):
+def hold_verification(*args, **kwargs):
     print("source lease held", flush=True)
     threading.Event().wait()
 

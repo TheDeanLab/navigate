@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from navigate.model.devices.daq.encoder_program import EncoderProgram
     from navigate.model.devices.daq.ni_cyclic import NICyclicExecutor
     from navigate.model.devices.daq.ni_encoder import NIEncoderExecutor
+    from navigate.model.devices.daq.ni_pair import PairProgram, NIPairExecutor
 
 # Logger Setup
 p = __name__.split(".")[1]
@@ -83,7 +84,9 @@ _legacy_release_uncertain = False
 _encoder_reservations: "dict[object, NIDAQ]" = {}
 _daq_instances: "weakref.WeakSet[NIDAQ]" = weakref.WeakSet()
 _LegacyCallable = TypeVar("_LegacyCallable", bound=Callable[..., Any])
-_SweepExecutor = TypeVar("_SweepExecutor", bound="NIEncoderExecutor | NICyclicExecutor")
+_SweepExecutor = TypeVar(
+    "_SweepExecutor", bound="NIEncoderExecutor | NICyclicExecutor | NIPairExecutor"
+)
 
 
 def _legacy_static_operation(
@@ -266,9 +269,9 @@ class NIDAQ(DAQBase):
         #: object or None: Exclusive opt-in executor reservation shared by microscopes.
         self._encoder_owner = None
         #: NIEncoderExecutor or NICyclicExecutor or None: Retained until safe cleanup.
-        self._sweep_executor: "NIEncoderExecutor | NICyclicExecutor | None" = (
-            None  # noqa: UP037
-        )
+        self._sweep_executor: (
+            "NIEncoderExecutor | NICyclicExecutor | NIPairExecutor | None"
+        ) = None  # noqa: UP037
         self._sweep_mode: Optional[str] = None
         self._legacy_operations = 0
         self._legacy_task_refs: dict[int, weakref.ReferenceType[Any]] = {}
@@ -368,7 +371,9 @@ class NIDAQ(DAQBase):
             if isinstance(switch, str) and switch.strip():
                 yield switch, f"{name}.daq.laser_port_switcher"
 
-    def _check_sweep_resources(self, program: "EncoderProgram | CyclicProgram") -> None:
+    def _check_sweep_resources(
+        self, program: "EncoderProgram | CyclicProgram | PairProgram"
+    ) -> None:
         """Require dedicated devices for every declared sweep resource.
 
         A line name can alias a PFI terminal, and separate channels can share a
@@ -393,7 +398,17 @@ class NIDAQ(DAQBase):
                         f"{owner}: {resource.strip()}. Device handoff is not qualified."
                     )
 
-    def preflight_slab_program(self, program: "EncoderProgram") -> dict:
+    def create_pair_sweep(self, program: "PairProgram") -> "NIPairExecutor":
+        """Reserve all three NI boards using the ordinary exclusive slab lease."""
+        from navigate.model.devices.daq.ni_pair import NIPairExecutor, PairProgram
+
+        if not isinstance(program, PairProgram):
+            raise TypeError("Expected a commissioned camera pair program")
+        return self._create_owned_sweep(
+            program, NIPairExecutor, driver=None, mode="pair"
+        )
+
+    def preflight_slab_program(self, program: "EncoderProgram | PairProgram") -> dict:
         """Check resource conflicts and device capabilities without claiming tasks."""
         from navigate.model.devices.daq.ni_encoder import NIEncoderExecutor
         from navigate.model.devices.daq.ni_native_raster import (
@@ -417,6 +432,10 @@ class NIDAQ(DAQBase):
                 ):
                     raise RuntimeError("Legacy NI task release has not been confirmed")
                 daq._check_sweep_resources(program)
+            from navigate.model.devices.daq.ni_pair import PairProgram
+
+            if isinstance(program, PairProgram):
+                return {"pair_resources": program.resources}
             kind = (
                 NINativeRasterExecutor
                 if isinstance(program, NativeEncoderProgram)
@@ -515,7 +534,7 @@ class NIDAQ(DAQBase):
 
     def _create_owned_sweep(
         self,
-        program: "EncoderProgram | CyclicProgram",
+        program: "EncoderProgram | CyclicProgram | PairProgram",
         executor_factory: Callable[..., _SweepExecutor],
         *,
         driver: Any,
@@ -581,7 +600,9 @@ class NIDAQ(DAQBase):
             raise
 
     @property
-    def active_sweep(self) -> "NIEncoderExecutor | NICyclicExecutor | None":
+    def active_sweep(
+        self,
+    ) -> "NIEncoderExecutor | NICyclicExecutor | NIPairExecutor | None":
         """Return either retained executor, including unresolved cleanup sessions."""
         with self._encoder_ownership_lock:
             return self._sweep_executor

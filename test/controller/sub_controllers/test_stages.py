@@ -80,6 +80,7 @@ def initialize_controller():
             configuration_controller=config,
             configuration={"configuration": {"microscopes": {"scope": {"stage": {}}}}},
         )
+        controller.stage_limits = True
         controller.stage_setting_dict = {"scope": saved_steps or {}}
         controller.joystick_axes = []
         controller.disable_synthetic_stages = MagicMock()
@@ -379,12 +380,12 @@ def test_set_position(stage_controller):
     )
 
 
-def test_set_position_silent(stage_controller):
+def test_set_position_silent(stage_controller, monkeypatch):
 
     widgets = stage_controller.view.get_widgets()
     vals = {}
     for axis in AXES:
-        widgets[axis].widget.trigger_focusout_validation = MagicMock()
+        monkeypatch.setattr(widgets[axis].widget, "refresh_validation", MagicMock())
         vals[axis] = np.random.randint(0, 9)
 
     stage_controller.view.get_widgets = MagicMock(return_value=widgets)
@@ -397,7 +398,7 @@ def test_set_position_silent(stage_controller):
     stage_controller.set_position_silent(position)
     for axis in position.keys():
         assert float(stage_controller.widget_vals[axis].get()) == position[axis]
-        widgets[axis].widget.trigger_focusout_validation.assert_called_once()
+        widgets[axis].widget.refresh_validation.assert_called_once()
         assert stage_controller.stage_setting_dict[axis] == position.get(axis, 0)
     stage_controller.show_verbose_info.assert_has_calls([call("Set stage position")])
     assert (
@@ -669,3 +670,42 @@ def test_position_callback(stage_controller):
         callback()
         stage_controller.view.after.assert_called_once()
         stage_controller.view.after.reset_mock()
+
+
+def test_stage_warning_tracks_saved_limits_and_toggle_without_replaying_history(
+    tk_root, initialize_controller
+):
+    from navigate.view.custom_widgets.validation import ValidatedEntry
+
+    stage, widgets = initialize_controller(["x"], {})
+    var = tk.StringVar(master=tk_root)
+    entry = ValidatedEntry(tk_root, textvariable=var, required=True)
+    widgets["x"].widget = entry
+    stage.widget_vals = {"x": var}
+    stage.event_id = {"x": None}
+    stage.show_verbose_info = MagicMock()
+    stage.initialize()
+    stage.position_min["x"] = -37707.1
+    stage.position_max["x"] = -4707.1
+    stage.stage_limits = True
+    stage.refresh_position_limits()
+    entry.undo_history = ["-5000"]
+    stage.set_position_silent({"x": -4304.3})
+    assert "too high" in entry.error.get()
+    red = str(entry.cget("foreground"))
+    stage.stage_limits = False
+    stage.refresh_position_limits()
+    assert not entry.error.get()
+    assert str(entry.cget("foreground")) != red
+    assert entry.trigger_focusout_validation()
+    assert entry.get() == "-4304.3"
+    stage.stage_limits = True
+    stage.refresh_position_limits()
+    assert str(entry.cget("foreground")) == red
+    stage.position_max["x"] = -4304.3
+    stage.refresh_position_limits()
+    assert not entry.error.get()
+    assert entry.trigger_focusout_validation()
+    assert entry.get() == "-4304.3"
+    assert stage.event_id["x"] is None
+    entry.destroy()

@@ -337,6 +337,9 @@ class FrameLedger:
         Independent expected encoder count; None means this domain is not required.
     expected_frame_launches : int or None, optional
         Expected accepted launch count. Defaults to expected_frames.
+    indexed_planes : bool, optional
+        Require destination Z to equal the local ordinal. Drop heavyweight
+        records after writer acknowledgment and retain the exact ordinal set.
 
     Notes
     -----
@@ -353,6 +356,7 @@ class FrameLedger:
         expected_position_events: int | None = None,
         expected_frame_launches: int | None = None,
         expected_exposure_events: int | None = None,
+        indexed_planes: bool = False,
     ) -> None:
         if not isinstance(stream, FrameStream):
             raise TypeError("stream must be a FrameStream")
@@ -371,6 +375,7 @@ class FrameLedger:
         if expected_exposure_events is not None:
             _integer(expected_exposure_events, "expected_exposure_events", 1)
         self.expected_exposure_events = expected_exposure_events
+        self._indexed_planes = indexed_planes
         self._received: dict[int, FrameReceipt] = {}
         self._records: dict[int, FrameRecord] = {}
         self._destinations: set[FrameDestination] = set()
@@ -436,7 +441,7 @@ class FrameLedger:
             ordinal = receipt.camera_sequence - self.first_camera_sequence
             if not 0 <= ordinal < self.expected_frames:
                 self._fail("unexpected_frame", "Camera sequence is outside the sweep")
-            if ordinal in self._received:
+            if ordinal in self._received or ordinal in self._written:
                 self._fail("duplicate_frame", "Camera sequence was received twice")
             previous = self._generations.get(receipt.buffer_slot, -1)
             if receipt.buffer_generation <= previous:
@@ -471,6 +476,10 @@ class FrameLedger:
             self._fail(
                 "unvalidated_frame", "Validate receipt before assigning coordinates"
             )
+        if self._indexed_planes and destination.z != ordinal:
+            self._fail(
+                "write_identity", "Indexed destination does not match the frame ordinal"
+            )
         if ordinal in self._records or destination in self._destinations:
             self._fail(
                 "duplicate_destination", "Image or output destination already assigned"
@@ -500,6 +509,12 @@ class FrameLedger:
                 "write_identity", "Unknown, changed, or duplicate write acknowledgement"
             )
         self._written.add(ordinal)
+        if self._indexed_planes:
+            # Ordinal == destination.z, so the retained set protects both
+            # receipt and destination uniqueness even after retirement.
+            del self._received[ordinal]
+            del self._records[ordinal]
+            self._destinations.remove(record.destination)
 
     def reconcile(
         self,
@@ -539,12 +554,15 @@ class FrameLedger:
                     "Final camera count disagrees with receipt observations",
                 )
             )
-        if len(self._received) != self.expected_frames:
+        received = len(self._received) + (
+            len(self._written) if self._indexed_planes else 0
+        )
+        if received != self.expected_frames:
             self.report_issue(
                 FrameIssue(
                     "missing_frames",
                     "Planned camera images are missing",
-                    self.expected_frames - len(self._received),
+                    self.expected_frames - received,
                 )
             )
         if len(self._written) != self.expected_frames:
@@ -558,7 +576,7 @@ class FrameLedger:
         self._last_report = FrameReconciliation(
             self.stream,
             self.expected_frames,
-            len(self._received),
+            received,
             len(self._written),
             position_events,
             frame_launches,

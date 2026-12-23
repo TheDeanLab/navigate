@@ -447,3 +447,16 @@ def test_stopped_retained_buffers_block_new_acquisition_readiness(sdk):
     camera.copy_frame(frame, np.empty((2, 3), np.uint16))
     camera.disarm_frame_receipts()
     assert not camera.read_slab_readbacks().errors
+
+
+def test_multiple_open_cameras_refuse_restart_before_sdk_calls(
+    sdk, monkeypatch
+) -> None:
+    from navigate.model.devices.camera.quest_slab import DCAMRestartRefused
+
+    api, camera, _, calls, *_ = sdk
+    monkeypatch.setattr(api.camReg, "numCameras", 2)
+    before = list(calls)
+    with pytest.raises(DCAMRestartRefused):
+        camera.reinitialize()
+    assert calls == before

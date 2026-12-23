@@ -39,7 +39,14 @@ SWEEP_ORDER_LABELS = {
     "row_channel_view": "Row, channel, view",
 }
 
+PATH_LABELS = {
+    "path_a": "Camera A",
+    "path_b": "Camera B",
+    "interleaved": "Interleaved A + B",
+}
+
 DEFAULT_VALUES = {
+    "path_mode": "Default",
     "scan_execution": "Independent rows",
     "native_sync_confirmed": "no",
     "settling_time_ms": "100",
@@ -81,6 +88,7 @@ DEFAULT_VALUES = {
     "resume": "new",
     "acquisition_id": "",
     "exposure_time_ms": "1.0",
+    "compress_pixels": "no",
     "save_neuroglancer": "yes",
     "create_bigstitcher_project": "no",
 }
@@ -138,9 +146,23 @@ class ContinuousSlabController:
         settings = _plain(
             parent_controller.configuration["experiment"].get("ContinuousSlab", {})
         )
+        # A saved acknowledgement can predate the second wired output.
+        # Require a fresh check on open, retaining it across Preview.
+        microscope = (
+            parent_controller.configuration.get("configuration", {})
+            .get("microscopes", {})
+            .get(self._microscope_name(), {})
+        )
+        pair = microscope.get("continuous_slab_pair") or {}
+        if "scope_illumination" in pair.get("daq", {}):
+            settings = {**settings, "scope_only": False}
         self._populate(settings)
         for variable in self.view.variables.values():
             self._traces.append((variable, variable.trace_add("write", self._changed)))
+        backend = self.view.variables["backend"]
+        self._traces.append(
+            (backend, backend.trace_add("write", lambda *_: self._show_axis_summary()))
+        )
         for name, variable in self.view.optical_variables.items():
             callback = lambda *_args, name=name: self._optical_changed(name)
             self._traces.append((variable, variable.trace_add("write", callback)))
@@ -216,6 +238,10 @@ class ContinuousSlabController:
         ):
             if name in request:
                 values[name] = str(request[name])
+        path = settings.get("path_mode")
+        values["path_mode"] = PATH_LABELS.get(path, "Default")
+        if path == "interleaved" and "frame_rate_hz" in request:
+            values["frame_rate_hz"] = f"{2*float(request['frame_rate_hz']):.12g}"
         values["spacing_view"] = request.get("spacing_view") or ""
         values["direction"] = "+1" if request.get("direction", 1) == 1 else "-1"
         values["traversal"] = TRAVERSAL_LABELS.get(
@@ -258,7 +284,12 @@ class ContinuousSlabController:
         values["native_sync_confirmed"] = (
             "yes" if settings.get("native_sync_confirmed") is True else "no"
         )
+        if path:
+            values["view_ids"] = values["view_groups"] = ""
         values["scope_only"] = "yes" if settings.get("scope_only") is True else "no"
+        values["compress_pixels"] = (
+            "yes" if settings.get("compress_pixels") is True else "no"
+        )
         values["save_neuroglancer"] = (
             "yes" if settings.get("save_neuroglancer", True) is True else "no"
         )
@@ -373,21 +404,52 @@ class ContinuousSlabController:
             if self._optical_view_id in views
             else (views[0] if views else "")
         )
+        self._show_axis_summary()
+
+    def _show_axis_summary(self) -> None:
+        """Distinguish historical calibration bounds from live travel limits."""
+        calibration = self._calibration
         if not calibration:
             self.view.calibration_summary.set(
                 "No calibration loaded. Load measured axes and views first."
             )
             return
+        physical = self.view.variables["backend"].get() == "physical"
+        stage = {}
+        if physical:
+            microscope = self.parent_controller.configuration["configuration"][
+                "microscopes"
+            ].get(self._microscope_name(), {})
+            stage = microscope.get("stage", {})
         details = [f"Calibration: {calibration.get('calibration_id', '')}"]
-        for axis in axes:
+        details.append(
+            "Travel limits from Advanced Stage parameters"
+            if physical
+            else "Simulation limits from the calibration snapshot"
+        )
+        for axis in calibration.get("axes", ()):
+            name = axis["name"]
+            bounds = axis["limits_um"]
+            if physical:
+                bounds = [stage.get(name + suffix) for suffix in ("_min", "_max")]
+            limits = "not configured" if None in bounds else f"{bounds} µm"
             details.append(
-                f"{axis['name']}: {axis.get('controller', '')}/"
-                f"{axis.get('hardware_axis', '')}; limits {axis['limits_um']} µm; "
+                f"{name}: {axis.get('controller', '')}/"
+                f"{axis.get('hardware_axis', '')}; limits {limits}; "
                 f"reference {axis.get('reference_um', 0):g} µm; "
                 f"specimen direction {axis['direction']}"
             )
-        details.append("Views: " + ", ".join(views))
+        details.append(
+            "Views: " + ", ".join(v["view_id"] for v in calibration["views"])
+        )
         self.view.calibration_summary.set("\n".join(details))
+
+    def refresh_stage_limits(self) -> None:
+        """Invalidate a physical preview after saving Advanced Stage parameters."""
+        if self._closed or self.view.variables["backend"].get() != "physical":
+            return
+        self._show_axis_summary()
+        self._changed()
 
     def _show_optical_view(self, view_id: str) -> None:
         """Populate one view without changing its geometry or other views."""
@@ -810,8 +872,13 @@ class ContinuousSlabController:
         )
         if traversal is None or sweep_order is None:
             raise ValueError("Choose a traversal and acquisition order")
+        path = {label: key for key, label in PATH_LABELS.items()}.get(
+            values["path_mode"]
+        )
+        if not path and values["path_mode"] != "Default":
+            raise ValueError("Select a camera path")
         groups = []
-        if values["view_groups"]:
+        if not path and values["view_groups"]:
             for group in values["view_groups"].split(";"):
                 members = [member.strip() for member in group.split(",")]
                 if any(not member for member in members):
@@ -822,11 +889,12 @@ class ContinuousSlabController:
         request: dict[str, Any] = {
             "bounds": {"lower": lower, "upper": upper},
             "spacing_um": number("spacing_um"),
-            "frame_rate_hz": number("frame_rate_hz"),
+            "frame_rate_hz": number("frame_rate_hz")
+            / (2 if path == "interleaved" else 1),
             "spacing_mode": values["spacing_mode"],
             "spacing_view": values["spacing_view"] or None,
             "timing_mode": values["timing_mode"],
-            "view_ids": names("view_ids"),
+            "view_ids": [] if path else names("view_ids"),
             "channels": names("channels"),
             "slow_overlap": number("slow_overlap_percent") / 100,
             "height_overlap": number("height_overlap_percent") / 100,
@@ -865,6 +933,7 @@ class ContinuousSlabController:
             raise ValueError("Additional settling time must be nonnegative")
         return {
             "schema_version": 1,
+            **({"path_mode": path} if path else {}),
             "calibration_path": values["calibration_path"],
             "calibration": _snapshot(self._calibration) if self._calibration else None,
             "axis_roles": roles if any(roles.values()) else None,
@@ -894,6 +963,7 @@ class ContinuousSlabController:
             "optical_geometry": _snapshot(self._optical_document),
             "optical_geometry_source": self._optical_source,
             "optical_microscope": self._optical_microscope,
+            "compress_pixels": values["compress_pixels"] == "yes",
             "save_neuroglancer": values["save_neuroglancer"] == "yes",
             "create_bigstitcher_project": values["create_bigstitcher_project"] == "yes",
         }
@@ -907,7 +977,11 @@ class ContinuousSlabController:
         """Retain independent choices even while acquisition entries are invalid."""
         experiment = self.parent_controller.configuration["experiment"]
         settings = _snapshot(experiment.get("ContinuousSlab", {}))
-        for name in ("create_bigstitcher_project", "save_neuroglancer"):
+        for name in (
+            "create_bigstitcher_project",
+            "save_neuroglancer",
+            "compress_pixels",
+        ):
             value = self.view.variables[name].get()
             if value in ("yes", "no"):
                 settings[name] = value == "yes"
@@ -970,7 +1044,8 @@ class ContinuousSlabController:
                 # These feedback calculations do not plan or move through a volume.
                 bounds=Bounds3D((0, 0, 0), (1, 1, 1)),
                 spacing_um=float(values["spacing_um"]),
-                frame_rate_hz=float(values["frame_rate_hz"]),
+                frame_rate_hz=float(values["frame_rate_hz"])
+                / (2 if values["path_mode"] == PATH_LABELS["interleaved"] else 1),
                 spacing_mode=values["spacing_mode"],
                 spacing_view=values["spacing_view"] or None,
                 timing_mode=values["timing_mode"],
@@ -1343,6 +1418,12 @@ class ContinuousSlabController:
         if self._terminal_received:
             return
         status = payload.get("status")
+        if status == "progress" and isinstance(payload.get("telemetry"), dict):
+            self.view.show_telemetry(payload["telemetry"])
+        elif status in ("preview", "complete", "failed", "cancelled", "recovered") or (
+            status == "progress" and payload.get("sweep_status") == "preparing"
+        ):
+            self.view.show_telemetry(None)
         diagnostics = payload.get("geometry_diagnostics")
         if isinstance(diagnostics, dict):
             if self._sampling_after_id is not None:
@@ -1421,6 +1502,9 @@ class ContinuousSlabController:
                 **frozen,
                 "acquisition_id": self.view.variables["acquisition_id"].get(),
             }
+            # Hardware bindings belong to the frozen run and its provenance.
+            # Never persist a second stage configuration as editable settings.
+            editable.pop("instrument_bindings", None)
             self._populate(editable)
             self._persist(editable)
             self._render_preview(preview)
@@ -1514,11 +1598,22 @@ class ContinuousSlabController:
     def _instrument_summary(report: dict[str, Any]) -> list[str]:
         """Describe resolved bindings without exposing per-frame implementation details."""
         instrument = report["instrument"]
-        camera = instrument["camera"]
+        cameras = (
+            [instrument["camera"]]
+            if "camera" in instrument
+            else [
+                path["camera"]
+                for name, path in instrument["paths"].items()
+                if report.get("path_mode", "interleaved") in ("interleaved", name)
+            ]
+        )
         lines = [
             "",
             "Instrument: " + instrument["profile_id"],
-            f"Camera: {camera['serial_number']} via {camera['transport']}",
+            *[
+                f"Camera: {camera['serial_number']} via {camera['transport']}"
+                for camera in cameras
+            ],
             "Physical axes: "
             + str(report.get("axis_bindings", instrument["stage"]["axes"])),
             f"Interval: requested {report['nominal_period_ns']/1e6:g} ms; achievable {report['actual_period_ns']/1e6:.3f} ms",
@@ -1550,8 +1645,9 @@ class ContinuousSlabController:
             and math.isfinite(duration)
             else "?"
         )
+        passes = summary.get("pass_count", count)
         self.view.preview_summary.set(
-            f"{summary.get('pass_count', count)} passes · {count} camera sweeps · "
+            f"{passes} {'pass' if passes==1 else 'passes'} · {count} camera sweeps · "
             f"{summary.get('total_frames', '?')} frames · "
             f"{duration_text} s imaging time · "
             f"{summary.get('total_bytes', '?')} uncompressed bytes\n"
@@ -1562,6 +1658,11 @@ class ContinuousSlabController:
             f"{len(preview.get('blockers', []))} execution blockers; "
             "checked camera settings and qualification details are in Readiness."
         )
+        if "free_bytes" in preview:
+            self.view.preview_summary.set(
+                self.view.preview_summary.get()
+                + f"\nRaw images {summary['total_bytes']/1e9:.2f} GB · {preview['free_bytes']/1e9:.2f} GB free at destination"
+            )
         if isinstance(diagnostics, dict):
             self.view.preview_summary.set(
                 self.view.preview_summary.get() + "\n" + self.view.overlap_summary.get()
@@ -1590,7 +1691,42 @@ class ContinuousSlabController:
                     str(diagnostics.get("support_convention", "")),
                 )
             )
-        if "native_raster_eligible_count" in summary:
+        schedule = preview.get("camera_schedule")
+        if schedule:
+            rate = f"{schedule['aggregate_hz']:.6g} Hz combined · {schedule['per_camera_hz']:.6g} Hz per camera"
+            self.view.preview_summary.set(rate + "\n" + self.view.preview_summary.get())
+            readiness.extend(["", rate])
+            for path in schedule["paths"]:
+                delay = path["timing"].get("trigger_delay_ns", 0) / 1e6
+                motion = path["first_group_relative_motion_um"]
+                offsets = ", ".join(
+                    f"{'forward' if direction=='1' else 'reverse'} {offset:+.6g} µm"
+                    for direction, offset in motion.items()
+                )
+                readiness.append(
+                    f"{path['view_id']} ({path['camera_id']}) · {delay:.5g} ms after encoder · relative fast-axis offset {offsets}"
+                )
+                if "planned_clearance_ns" in path:
+                    readiness.append(
+                        f"  Planned clearance to next exposure {path['planned_clearance_ns']/1e6:.4g} ms at minimum period {schedule['minimum_period_ns']/1e6:.5g} ms."
+                    )
+            if not preview.get("simulation") and len(schedule["paths"]) == 2:
+                first, second = schedule["paths"]
+                phase_ms = (
+                    second["timing"]["trigger_delay_ns"]
+                    - first["timing"]["trigger_delay_ns"]
+                ) / 1e6
+                readiness.extend(
+                    [
+                        f"Global reset edge · 1 ms nominal exposure · {phase_ms:g} ms between camera triggers.",
+                        "Height stays fixed within each pass. Both camera Timing Out 2 ports must already be low.",
+                        "Paired volumes, native batches and resume require hardware qualification. Stage limits must stay enabled.",
+                        "The relative displacement uses planned speed. Actual exposure gaps are checked against a 1 ms minimum.",
+                    ]
+                )
+        if "native_raster_eligible_count" in summary and (
+            not schedule or preview.get("native_raster_execution_enabled")
+        ):
             readiness.extend(
                 (
                     "",
@@ -1629,7 +1765,11 @@ class ContinuousSlabController:
             rows.append(
                 (
                     sweep.get("height_index", ""),
-                    sweep.get("row_index", ""),
+                    (
+                        f"{sweep['row_index']} · {sweep['segment_index']+1}/{sweep['segment_count']}"
+                        if "segment_count" in sweep
+                        else sweep.get("row_index", "")
+                    ),
                     sweep.get("view_id", sweep.get("view", "")),
                     sweep.get("channel", ""),
                     sweep.get("frame_count", ""),

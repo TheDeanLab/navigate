@@ -4,8 +4,8 @@
 """Deterministic cameras driven by one shared stage/DAQ event timeline.
 
 Only the leader schedules motion, encoder crossings, waveform launches and the
-scan-start signal. Each launch fans out to independent camera busy/readout/ring
-state. Camera-only followers never call ``start_scan`` or own shared restoration.
+scan-start signal. Each launch fans out to independently phased camera pulses,
+busy/readout state and rings. Camera-only followers never own shared restoration.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from navigate.model.frame_pipeline import FrameReceipt, FrameStream
 from navigate.model.multiview_sweep import validate_group
 from navigate.model.sweep_contract import (
     CoordinatorOptions,
+    SweepCapabilities,
     SweepObservation,
     SweepSpec,
 )
@@ -31,7 +32,7 @@ from navigate.model.synthetic_sweep import (
     SyntheticSweepSession,
     VirtualClock,
 )
-from navigate.tools.slab_geometry import SlabPlan, plan_sweep_groups
+from navigate.tools.slab_geometry import SlabPlan, SweepPlan, plan_sweep_groups
 
 _SHARED_CONFIG = (
     "waveform_ns",
@@ -54,7 +55,7 @@ _CAMERA_METHODS = {
 
 
 class _SharedTriggerSession(SyntheticSweepSession):
-    """A single stage/DAQ owner, with all camera launches at one clock instant."""
+    """One stage/DAQ owner, with per-camera offsets on a common clock."""
 
     def __init__(
         self, backend: SyntheticSweepBackend, spec: SweepSpec, ring_capacity: int
@@ -62,10 +63,9 @@ class _SharedTriggerSession(SyntheticSweepSession):
         super().__init__(backend, spec, ring_capacity)
         self.followers: tuple[_CameraOnlySession, ...] = ()
 
-    def _camera_trigger(self, launch: int) -> None:
-        super()._camera_trigger(launch)
-        for camera in self.followers:
-            camera._camera_trigger(launch)
+    @property
+    def _trigger_receivers(self) -> tuple[SyntheticSweepSession, ...]:
+        return (self, *self.followers)
 
 
 class _CameraOnlySession(SyntheticSweepSession):
@@ -111,7 +111,7 @@ class _CameraOnlySession(SyntheticSweepSession):
 
 
 class SyntheticMultiViewBackend(SyntheticSweepBackend):
-    """Synthetic singleton and simultaneous groups with explicit per-view timing.
+    """Synthetic singleton, simultaneous and interleaved camera groups.
 
     Parameters
     ----------
@@ -126,6 +126,8 @@ class SyntheticMultiViewBackend(SyntheticSweepBackend):
     retain_stage_position : bool, optional
         Keep confirmed terminal positions between groups so only the leader
         performs the next dark approach and stationary-axis moves.
+    retain_diagnostics : bool, optional
+        Keep simulated camera traces, row histories and rings for inspection.
     """
 
     def __init__(
@@ -135,9 +137,13 @@ class SyntheticMultiViewBackend(SyntheticSweepBackend):
         view_configs: Mapping[str, SyntheticSweepConfig] | None = None,
         clock: VirtualClock | None = None,
         retain_stage_position: bool = False,
+        retain_diagnostics: bool = True,
     ) -> None:
         super().__init__(
-            config, clock=clock, retain_stage_position=retain_stage_position
+            config,
+            clock=clock,
+            retain_stage_position=retain_stage_position,
+            retain_diagnostics=retain_diagnostics,
         )
         if view_configs is not None and not isinstance(view_configs, Mapping):
             raise TypeError("View configurations must be a mapping")
@@ -191,6 +197,7 @@ class SyntheticMultiViewBackend(SyntheticSweepBackend):
             config,
             clock=self.clock,
             retain_stage_position=self.retain_stage_position,
+            retain_diagnostics=self.retain_diagnostics,
         )
         backend.trace = self.trace
         if shared:
@@ -198,11 +205,20 @@ class SyntheticMultiViewBackend(SyntheticSweepBackend):
             backend._stage_motion_state = self._stage_motion_state
         return backend
 
+    def describe(self, sweep: SweepPlan) -> SweepCapabilities:
+        """Bind the stream to the selected camera, including singleton runs."""
+        return self._adapter(sweep.view.view_id, shared=False).describe(sweep)
+
     def preflight(self, plan: SlabPlan) -> None:
         """Check every camera against the common frame rate before any allocation."""
         if not isinstance(plan, SlabPlan) or not plan.sweeps:
             raise ValueError("A nonempty slab plan is required")
+        timings = dict(plan.view_timings)
         for sweep in plan.sweeps:
+            if self.configuration_for(sweep.view.view_id).timing != timings.get(
+                sweep.view.view_id
+            ):
+                raise ValueError("Synthetic camera timing disagrees with the slab plan")
             self._adapter(sweep.view.view_id, shared=False)._validate_sweep(
                 sweep,
                 round(1_000_000_000 / plan.sampling.frame_rate_hz),
@@ -213,6 +229,11 @@ class SyntheticMultiViewBackend(SyntheticSweepBackend):
             if len(indices) < 2:
                 continue
             views = [plan.sweeps[index].view.view_id for index in indices]
+            identities = {
+                self.configuration_for(view).camera_id or view for view in views
+            }
+            if len(identities) != len(views):
+                raise ValueError("Grouped synthetic camera identities must be unique")
             for view in views[1:]:
                 config = self.configuration_for(view)
                 if view in self.view_configs and any(
@@ -292,6 +313,11 @@ class SyntheticMultiViewSession:
         return self.leader.clock
 
     @property
+    def trigger_offsets_ns(self) -> tuple[int, ...]:
+        """Return ordered encoder-to-trigger offsets for the group metadata."""
+        return tuple(member.config.trigger_delay_ns for member in self.members)
+
+    @property
     def restored(self) -> bool:
         """All camera and shared-resource cleanup must have completed."""
         return all(member.restored for member in self.members)
@@ -333,12 +359,11 @@ class SyntheticMultiViewSession:
             member._started = True
 
     def collect_status(self, stream: FrameStream, max_frames: int) -> SweepObservation:
-        """Keep member camera counts distinct and expose common launch counts."""
+        """Share encoder and motion state, keeping each pulse counter separate."""
         observed = self._member(stream).collect_status(max_frames)
         return replace(
             observed,
             position_events=self.leader.position_events,
-            frame_launches=self.leader.frame_launches,
             motion_done=self.leader.motion_done,
             daq_done=self.leader.daq_done,
         )

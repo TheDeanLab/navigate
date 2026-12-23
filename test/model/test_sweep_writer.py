@@ -348,3 +348,45 @@ def test_invalid_close_timeout_does_not_mutate_port(sink, stream, pool, timeout,
         port.submit(frame(pool, stream, 0))
     finally:
         assert port.close(3)
+
+
+@pytest.mark.parametrize("threaded", [False, True])
+def test_compressed_byte_totals_follow_acks(
+    tmp_path, stream, pool, threaded: bool
+) -> None:
+    """Account for compressed bytes only after a successful storage write."""
+    writer = IndexedFrameWriter(
+        tmp_path / "compressed",
+        stream,
+        (1, 1, 1, 4),
+        (2, 3),
+        "uint16",
+        compress_pixels=True,
+    )
+    port = (
+        ThreadedSweepWriter(writer, 2)
+        if threaded
+        else ScheduledSweepWriter(writer, 2, Clock(), latency_ns=0)
+    )
+    try:
+        assert port.poll().encoded_bytes == 0
+        for i in range(4):
+            image = frame(pool, stream, i)
+            port.submit(image)
+            if threaded:
+                wait_until(lambda: not image.active and port._active is None)
+            progress = port.poll()
+            assert len(progress.records) == 1
+            actual = sum(
+                chunk.stat().st_size for chunk in (writer.path / "pixels").glob("0.*")
+            )
+            assert progress.encoded_bytes == actual == port.poll().encoded_bytes
+        port.checkpoint(report(stream, range(4)), outstanding_leases=0)
+        assert (
+            json.loads((writer.path / "checkpoint.json").read_bytes())[
+                "encoded_pixel_bytes"
+            ]
+            == actual
+        )
+    finally:
+        assert port.close(2)

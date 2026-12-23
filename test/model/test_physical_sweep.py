@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import hashlib
 import threading
@@ -67,7 +67,12 @@ def setup(monkeypatch, request):
     }
     manual_inputs = {axis: 0 for axis in "XYZ"}
 
+    retrace = 67.0
+
     def acknowledge(command):
+        nonlocal retrace
+        if command.startswith("1SCANR R="):
+            retrace = float(command.split("=")[1])
         if command.startswith("J "):
             manual_inputs[command[2]] = int(command.split("=")[1])
         elif command.startswith("S "):
@@ -92,12 +97,16 @@ def setup(monkeypatch, request):
             return ":A N"
         if command.startswith("INFO "):
             return "enc_backlash: 0\nenc_overshoot: 0"
+        if command == "1SCANR R?":
+            return f":A R={retrace}"
         if command == "1SCANV T?":
             return ":A T=0"
         return ":A X=0"
 
     tiger._scan_exchange.side_effect = exchange
-    caps = SimpleNamespace(card_address="1", encoder_counts_per_mm=100000)
+    caps = SimpleNamespace(
+        card_address="1", encoder_counts_per_mm=100000, firmware_version="v3.60"
+    )
     tiger.discover_scan_capabilities.return_value = caps
     scan = MagicMock(closed=False, capabilities=caps, travel_envelope_mm=(-0.1, 0.1))
     scan.restore.side_effect = lambda: setattr(scan, "closed", True)
@@ -247,6 +256,54 @@ def test_additional_settling_reaches_scan_and_evidence(setup) -> None:
     assert program.settling_ms == 100.0
     assert program.expected_encoder_pulses == 10
     assert setup.backend.confirmed_context()["settling_time_ms"] == 100.0
+    cleanup(setup.session)
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+@pytest.mark.parametrize("direction", (1, -1))
+def test_encoder_approach_preserves_first_plane_and_count(
+    setup, direction: int
+) -> None:
+    session = setup.session
+    sweep = replace(
+        session.spec.sweep,
+        fast_start_um=12.0,
+        fast_end_um=12.0 + direction * 12.6,
+        speed_um_s=52.5,
+        signed_step_um=direction * 1.4,
+    )
+    session.motion.spec = session.spec = replace(session.spec, sweep=sweep)
+    session.motion.motion["acceleration_ms"] = 84
+    setup.positions["X"] = 12.0
+    session.prepare()
+    target = 12.0 - direction * 109.41
+    setup.tiger.move_axis.assert_called_once_with("X", target * 10)
+    assert session.motion.origin_um == 12.0
+    assert session.evidence["fast_approach"]["readback_um"] == target
+    program = setup.tiger.prepare_scan.call_args.args[1]
+    assert program.start_mm == 0.012
+    assert program.stop_mm == pytest.approx((12 + direction * 13.3) / 1000)
+    assert program.expected_encoder_pulses == 10
+    assert program.settling_ms == 2000
+    session.arm_camera()
+    session.arm_daq()
+    session.arm_receiver()
+    setup.positions["X"] = sweep.fast_start_um
+    with pytest.raises(RuntimeError, match="approach tolerance"):
+        session.start_scan()
+    setup.scan.start.assert_not_called()
+    cleanup(session)
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+def test_already_at_approach_rechecks_before_camera_arm(setup) -> None:
+    setup.positions["X"] = -27.8025
+    setup.session.prepare()
+    setup.tiger.move_axis.assert_not_called()
+    setup.positions["X"] += 0.4
+    with pytest.raises(RuntimeError, match="approach tolerance"):
+        setup.session.arm_camera()
+    setup.dcam.start_acquisition.assert_not_called()
     cleanup(setup.session)
 
 
@@ -1339,3 +1396,485 @@ def test_transition_allows_finite_slow_axis_settling(setup, monkeypatch):
     motion._move_transition("Y", 300, start=0)
     waiter.assert_called_once_with(300, start=0, timeout=pytest.approx(13), axis="Y")
     assert motion._transition_saved == {}
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_pair_run_in_readback_and_encoder_boundary(setup, direction: int) -> None:
+    """Keep the planned boundary and align only the transmitted encoder line."""
+    from navigate.model.physical_pair import PAIR_APPROACH_LEAD_UM
+
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    motion.approach_lead_um = PAIR_APPROACH_LEAD_UM
+    motion.motion.update(extra_margin_um=10, acceleration_ms=84)
+    sweep = replace(
+        motion.spec.sweep,
+        fast_start_um=0.037,
+        fast_end_um=0.037 + direction * 12.6,
+        speed_um_s=52.5,
+        signed_step_um=direction * 1.4,
+    )
+    motion.spec = replace(motion.spec, sweep=sweep)
+    motion.prepare()
+    program = setup.tiger.prepare_scan.call_args.args[1]
+    assert motion.spec.sweep.fast_start_um == 0.037
+    assert motion.evidence["fast_axis_command_quantization"][
+        "shift_um"
+    ] == pytest.approx(0.003)
+    assert program.start_mm == pytest.approx(0.000040)
+    assert program.stop_mm == pytest.approx((0.040 + direction * 13.3) / 1000)
+    events = setup.tiger.mock_calls
+    resets = [
+        i
+        for i, (name, args, _) in enumerate(events)
+        if name == "_scan_ack" and args == ("ES X-",)
+    ]
+    first_move = next(i for i, (name, _, _) in enumerate(events) if name == "move_axis")
+    assert len(resets) == 1 and resets[0] < first_move
+    assert motion.evidence["fast_sync_reset_before_approach"]
+    assert program.expected_encoder_pulses == 10
+    assert program.settling_ms == 2000
+    approach = motion.evidence["fast_approach"]
+    assert approach["run_in_um"] == pytest.approx(109.41)
+    assert approach["requested_lead_um"] == 8
+    assert 8 <= approach["measured_lead_um"] < 8.1
+    assert (sweep.fast_start_um - setup.positions["X"]) * direction > 117.4
+    setup.positions["X"] += direction * 0.3
+    motion.verify_ready()
+    assert 7.7 <= approach["measured_lead_um"] < 7.8
+    motion.motion["extra_margin_um"] = 7.5
+    with pytest.raises(RuntimeError, match="reserved approach margin"):
+        motion.start()
+    setup.scan.start.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["version", "busy", "ack"])
+def test_pair_sync_reset_failure_blocks_preposition(setup, failure: str) -> None:
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    tiger = setup.tiger
+    if failure == "version":
+        tiger.discover_scan_capabilities.return_value.firmware_version = "v3.45"
+    elif failure == "busy":
+        tiger.scan_state.return_value = "b"
+    else:
+        original = tiger._scan_ack.side_effect
+
+        def reject_reset(command: str) -> None:
+            if command == "ES X-":
+                raise RuntimeError("SYNC reset not acknowledged")
+            original(command)
+
+        tiger._scan_ack.side_effect = reject_reset
+    with pytest.raises(RuntimeError, match="SYNC reset"):
+        motion.prepare()
+    tiger.move_axis.assert_not_called()
+    tiger.prepare_scan.assert_not_called()
+    assert "fast_sync_reset_before_approach" not in motion.evidence
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+def test_pair_records_only_first_position_polled_after_sync(setup) -> None:
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    motion.approach_lead_um = 2.0
+    motion.motion["extra_margin_um"] = 10
+    setup.session.prepare()
+    sweep = setup.session.spec.sweep
+    assert motion.poll_idle()
+    assert "first_sync_poll_fast_um" not in motion.evidence
+    first = setup.positions["X"]
+    assert motion.poll_idle(sync_observed=True)
+    setup.positions["X"] = sweep.fast_start_um
+    assert motion.poll_idle(sync_observed=True)
+    assert motion.evidence["first_sync_poll_fast_um"] == first
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+def test_pair_approach_lead_is_bounded_and_preserves_imaging_start(setup):
+    motion = setup.session.motion
+    motion.approach_lead_um = 2.0
+    motion.fixed_axes = True
+    motion.motion["extra_margin_um"] = 10
+    setup.session.prepare()
+    program = setup.tiger.prepare_scan.call_args.args[1]
+    sweep = setup.session.spec.sweep
+    assert program.start_mm == pytest.approx(sweep.fast_start_um / 1000)
+    lead = abs(setup.positions["X"] - sweep.fast_start_um) - motion.backend._run_in_um(
+        sweep
+    )
+    assert 2 <= lead < 2.1
+    assert round(setup.positions["X"], 1) == setup.positions["X"]
+    motion.approach_lead_um = 11
+    with pytest.raises(ValueError, match="reserved margin"):
+        motion._position_for_scan()
+    setup.positions["Y"] = sweep.slow_um + 0.8
+    assert motion.poll_idle()
+    assert motion.evidence["fixed_axis_readback_um"]["Y"] == [setup.positions["Y"]] * 2
+    setup.positions["Y"] = sweep.slow_um + 1.2
+    with pytest.raises(RuntimeError, match="Fixed Y"):
+        motion.poll_idle()
+    with pytest.raises(RuntimeError, match="Fixed Y"):
+        motion.poll_idle(imaging=True)
+    assert motion.poll_idle(retracing=True)
+    with patch.object(
+        motion.backend, "_limits", return_value=(sweep.slow_um - 1, sweep.slow_um + 1)
+    ):
+        with pytest.raises(RuntimeError, match="calibrated stage limits"):
+            motion.poll_idle(retracing=True)
+    setup.positions["Y"] = sweep.slow_um + 1.6
+    with pytest.raises(RuntimeError, match="Fixed Y"):
+        motion.poll_idle(retracing=True)
+    setup.positions["Y"] = sweep.slow_um
+    cleanup(setup.session)
+
+
+def test_refused_shared_dcam_restart_leaves_recovery_possible(setup) -> None:
+    from navigate.model.devices.camera.quest_slab import DCAMRestartRefused
+
+    setup.camera.camera_parameters = {"reinitialize_on_restart": True}
+    setup.camera._capture_started_before = True
+    setup.dcam.reinitialize.side_effect = DCAMRestartRefused("other camera open")
+    session = setup.session
+    session.prepare()
+    with pytest.raises(DCAMRestartRefused):
+        session.arm_camera()
+    setup.camera.arm_frame_receipts.assert_not_called()
+    session.stop_camera()
+    session.restore_camera()
+    assert session._camera_restored
+
+
+@pytest.mark.parametrize("setup", [2000.0], indirect=True)
+def test_pair_retrace_verified_and_restored_on_start_failure(setup):
+    motion = setup.session.motion
+    motion.retrace_percent = 10.0
+    setup.session.prepare()
+    assert setup.exchange("1SCANR R?") == ":A R=10.0"
+    setup.tiger._scan_ack("1SCANR R=55")
+    with pytest.raises(RuntimeError, match="retrace changed"):
+        motion.start()
+    setup.scan.start.assert_not_called()
+    cleanup(setup.session)
+    assert setup.exchange("1SCANR R?") == ":A R=67.0"
+    assert motion.evidence["retrace_percent"]["restored"] == 67
+
+
+def test_retrace_restore_retry_after_lost_ack(setup):
+    motion = setup.session.motion
+    motion.retrace_percent = 10.0
+    setup.session.prepare()
+    motion.stop(natural=False)
+    ack = setup.tiger._scan_ack.side_effect
+
+    def fail_restore(command):
+        if command.startswith("1SCANR R=67"):
+            raise TimeoutError("lost ack")
+        ack(command)
+
+    setup.tiger._scan_ack.side_effect = fail_restore
+    with pytest.raises(TimeoutError, match="lost ack"):
+        motion.restore()
+    assert not motion._stage_restored
+    setup.tiger._scan_ack.side_effect = ack
+    motion.restore()
+    assert setup.exchange("1SCANR R?") == ":A R=67.0"
+
+
+@pytest.mark.parametrize("delta", [0.3, 0.6])
+def test_pair_drift_only_corrected_before_preparation(setup, delta):
+    motion = setup.session.motion
+    motion.evidence["fast_approach"] = {}
+    setup.positions["X"] = delta
+    if delta > 0.5:
+        with pytest.raises(RuntimeError, match="correction window"):
+            motion._settle_pair_approach(0.0)
+        setup.tiger.move_axis.assert_not_called()
+    else:
+        motion._settle_pair_approach(0.0)
+        setup.tiger.move_axis.assert_called_once_with("X", 0.0)
+        assert motion.evidence["fast_approach"]["corrections"] == 1
+        motion.evidence["fast_approach"]["target_um"] = 0.0
+        setup.positions["X"] = 0.4
+        with pytest.raises(RuntimeError, match="approach tolerance"):
+            motion._verify_approach()
+        assert setup.tiger.move_axis.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "drift,samples,allow",
+    [
+        (0.4, [0.0, 0.1], True),
+        (-0.5, [-0.2, 0.0], True),
+        (0.6, [0.0, 0.0], False),
+        (0.4, None, False),
+        (0.4, [-0.4, 0.2], False),
+    ],
+)
+def test_retrace_correction_only_after_clean_stationary_row(
+    setup, drift, samples, allow
+):
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    motion._claimed = motion._natural = True
+    motion._stage_stopped = motion._stage_restored = True
+    target = motion.spec.sweep.slow_um
+    setup.positions["Y"] = target + drift
+    setup.positions["Z"] = motion.spec.sweep.height_um
+    if samples:
+        motion.evidence["imaging_row_range_um"] = [
+            target + offset for offset in samples
+        ]
+    if allow:
+        motion.restore_pair_row()
+        setup.tiger.move_axis.assert_called_once_with("Y", target * 10)
+        assert motion.evidence["transitions"][-1]["speed_mm_s"] == 0.010
+        assert not motion._transition_saved
+        assert motion._stage_restored
+    else:
+        with pytest.raises(RuntimeError, match="drift"):
+            motion.restore_pair_row()
+        setup.tiger.move_axis.assert_not_called()
+
+
+def test_retrace_correction_refuses_unstopped_or_changed_height(setup):
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    with pytest.raises(RuntimeError, match="stopped"):
+        motion.restore_pair_row()
+    motion._claimed = motion._natural = True
+    motion._stage_stopped = motion._stage_restored = True
+    setup.positions["Z"] = motion.spec.sweep.height_um + 0.4
+    with pytest.raises(ValueError, match="Height changed"):
+        motion.restore_pair_row()
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_approach_cancels_before_micro_correction(setup):
+    motion = setup.session.motion
+    motion.evidence["fast_approach"] = {}
+    setup.positions["X"] = 0.3
+    check = MagicMock(side_effect=[None, RuntimeError("cancelled")])
+    motion.set_cancel_check(check)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        motion._settle_pair_approach(0.0)
+    setup.tiger.move_axis.assert_not_called()
+
+
+def test_approach_does_not_chase_a_persistent_offset(setup):
+    motion = setup.session.motion
+    motion.evidence["fast_approach"] = {}
+    setup.positions["X"] = 0.3
+    motion._move_position = MagicMock()
+    with pytest.raises(RuntimeError, match="did not settle"):
+        motion._settle_pair_approach(0.0)
+    motion._move_position.assert_called_once_with(0.0, start=0.3)
+
+
+def test_interrupted_pair_row_stops_before_restoring_settings(setup) -> None:
+    """Exercise the ASI correction path with an interrupted, busy Y motor."""
+    from navigate.model.physical_pair import PairSession
+
+    motion = setup.session.motion
+    motion.fixed_axes = True
+    motion._claimed = motion._natural = True
+    motion._stage_stopped = motion._stage_restored = True
+    motion.evidence["imaging_row_range_um"] = [0.0, 0.0]
+    setup.positions["Y"] = 0.4
+    setup.tiger._physical_sweep_owner = motion
+    pair = object.__new__(PairSession)
+    pair.motion = motion
+    pair.evidence = motion.evidence
+    pair.inhibited = pair.natural = pair.stopped = pair.stage_restored = True
+    pair.members = {}
+    pair.backend = MagicMock()
+    pair.specs = [setup.session.spec]
+    original = setup.tiger._scan_ack.side_effect
+    busy = False
+
+    def interrupt(axis: str, target: float) -> None:
+        nonlocal busy
+        assert axis == "Y" and target == 0
+        busy = True
+        raise TimeoutError("interrupted while correcting Y")
+
+    def ack(command: str) -> None:
+        nonlocal busy
+        if command == "HALT":
+            busy = False
+        assert not busy
+        original(command)
+
+    setup.tiger.move_axis.side_effect = interrupt
+    setup.tiger._scan_ack.side_effect = ack
+    setup.tiger._scan_exchange.side_effect = lambda cmd, **kw: (
+        ":A B" if busy and cmd == "RS Y?" else setup.exchange(cmd, **kw)
+    )
+    with pytest.raises(TimeoutError, match="correcting Y"):
+        pair.finalize_position(success=True)
+    assert not busy and pair.stopped and pair.stage_restored
+    assert not motion._transition_saved
+    assert motion.evidence["host_stop_issued"]
+    assert setup.exchange("S Y?") == ":A Y=1.34"
+    setup.tiger.move_axis.assert_called_once_with("Y", 0)
+
+
+@pytest.mark.parametrize("move_axes", [False, True])
+def test_paired_motion_only_moves_explicit_volume_axes(setup, move_axes: bool) -> None:
+    """A live stage readback alone must never grant transition permission."""
+    plan = multi_plan(setup)
+    adapter = setup.backend.motion_adapter
+    adapter.height_window_um = None
+    adapter.axis_windows_um = {}
+    setup.backend.preflight(plan)
+    motion = setup.session.motion
+    motion.spec = replace(motion.spec, sweep=plan.sweeps[-1])
+    motion.fixed_axes = True
+    if move_axes:
+        motion.transition_axes = frozenset(("Y", "Z"))
+        motion.prepare()
+        assert setup.positions["Y"] == 20
+        assert setup.positions["Z"] == 30
+        assert not motion._transition_saved
+        assert [value["axis"] for value in motion.evidence["transitions"]] == ["Y", "Z"]
+    else:
+        with pytest.raises(ValueError, match="Fixed Y"):
+            motion.prepare()
+        setup.tiger.move_axis.assert_not_called()
+    motion.stop(natural=False)
+    motion.restore()
+    motion.release()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_pair_scanr_aligns_fractional_count_without_changing_pulse_budget(
+    setup, sign: int
+) -> None:
+    from navigate.model.devices.APIs.asi.scan_protocol import ScanProgram
+
+    motion = setup.session.motion
+    p = ScanProgram(
+        sign * 21.343871713,
+        sign * 21.410371713,
+        0.0525,
+        (-30, 30),
+        encoder_divider=140,
+        expected_encoder_pulses=48,
+    )
+    assert motion._encoder_aligned_program(p) is p
+    motion.fixed_axes = True
+    q = motion._encoder_aligned_program(p)
+    assert q.start_mm == sign * 21.34387
+    assert q.stop_mm == pytest.approx(sign * 21.41037, abs=1e-12)
+    assert q.stop_mm - q.start_mm == pytest.approx(p.stop_mm - p.start_mm, abs=1e-12)
+    assert q.expected_encoder_pulses == 48
+    assert motion.evidence["fast_axis_command_quantization"][
+        "shift_um"
+    ] == pytest.approx(-sign * 0.001713)
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+@pytest.mark.parametrize("mode", ["interleaved", "path_a", "path_b"])
+def test_paired_native_staging_preserves_groups_and_retrace(
+    setup, monkeypatch, tmp_path, direction: int, mode: str
+) -> None:
+    """Compile paired raster commands with an emulated Tiger at both signs."""
+    from navigate.model.devices.stage import slab_asi
+    from navigate.model.slab_acquisition import _normalize
+    from navigate.tools.simulate_dual_slab import example_settings
+    from navigate.tools.slab_geometry import plan_sweep_groups
+
+    settings = example_settings(tmp_path, mode=mode, direction=direction)
+    for axis in settings["calibration"]["axes"]:
+        axis["limits_um"] = [-5000, 5000]
+    _, plan = _normalize(settings)
+    groups = plan_sweep_groups(plan)[:2]
+    specs = tuple(
+        replace(
+            setup.session.spec,
+            sweep=plan.sweeps[index],
+            destination_bounds=(4, 1, 1, 1000),
+        )
+        for group in groups
+        for index in group
+    )
+    adapter = setup.backend.motion_adapter
+    adapter.plan = plan
+    adapter.logical = dict(fast="x", slow="y", height="z")
+    adapter.motion.update(extra_margin_um=10, acceleration_ms=84)
+    adapter.native = True
+    adapter.set_settling_time(2000)
+    adapter.height_window_um = (-50, 50)
+    adapter.axis_windows_um = {"Z": (-50, 50)}
+    setup.scan.travel_envelope_mm = (-1, 1)
+    seen = []
+
+    def stage(tiger, fast, slow, program, *, terminal_margin_mm):
+        seen.append(program)
+        setup.scan.program = program.fast
+        return setup.scan
+
+    monkeypatch.setattr(slab_asi, "stage_native_raster", stage)
+    motion = adapter.create_session(specs, {"return_samples": []})
+    motion.fixed_axes = True
+    motion.approach_lead_um = 8
+    motion.retrace_percent = 10
+    motion.transition_axes = frozenset(("Y", "Z"))
+    motion.prepare()
+    motion.verify_ready()
+    assert seen[0].line_sweep_ids == tuple(
+        tuple(str(plan.sweeps[i].sweep_id) for i in g) for g in groups
+    )
+    assert seen[0].fast.settling_ms == 2000
+    assert motion.evidence["fast_sync_reset_before_approach"]
+    motion.start()
+    setup.scan.start.assert_called_once_with(receivers_ready=True)
+    assert motion.evidence["retrace_percent"]["armed"] == 10
+    setup.positions.update(Y=specs[-1].sweep.slow_um, X=0)
+    motion.poll_idle(imaging=True)
+    setup.positions["Z"] += 1
+    with pytest.raises(RuntimeError, match="Fixed Z"):
+        motion.poll_idle(imaging=True)
+    motion.stop(natural=False)
+    motion.restore()
+    motion.release()
+    assert motion.evidence["retrace_percent"]["restored"] == 67
+
+
+@pytest.mark.parametrize(
+    "response", ["transient", "persistent", "foreign", "malformed", "drift"]
+)
+def test_pair_approach_only_waits_for_owned_row_servo(setup, response: str) -> None:
+    motion = setup.session.motion
+    motion.evidence.update(fast_approach={}, transitions=[{"axis": "Y"}])
+    setup.positions.update(
+        X=0.0, Y=motion.spec.sweep.slow_um, Z=motion.spec.sweep.height_um
+    )
+    if response == "drift":
+        setup.positions["Y"] += 0.4
+    exchange = setup.tiger._scan_exchange.side_effect
+    calls = 0
+
+    def status(cmd: str, **kwargs) -> str:
+        nonlocal calls
+        if cmd == "RS Z?" and response == "foreign":
+            return ":A B"
+        if cmd == "RS Y?":
+            calls += 1
+            if response == "malformed":
+                return "?"
+            if calls == 1 or response == "persistent":
+                return ":A B"
+        return exchange(cmd, **kwargs)
+
+    setup.tiger._scan_exchange.side_effect = status
+    if response == "transient":
+        motion._settle_pair_approach(0.0)
+        assert motion.evidence["fast_approach"]["row_busy_polls"] == 1 and calls > 1
+    else:
+        with pytest.raises(
+            RuntimeError, match="drift|busy or unreadable|did not settle"
+        ):
+            motion._settle_pair_approach(0.0)
+    setup.tiger.move_axis.assert_not_called()

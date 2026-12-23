@@ -20,6 +20,7 @@ from typing import Any
 
 from navigate.model.devices.APIs.asi.asi_scan import ASIScanMixin, PreparedScan
 from navigate.model.devices.APIs.asi.scan_protocol import (
+    ENC_INT_2_MAX_FRAMES,
     ScanCapabilities,
     ScanError,
     ScanProgram,
@@ -175,7 +176,12 @@ def compile_native_raster(
 def _validated_groups(plan: SlabPlan) -> tuple[tuple[int, ...], ...]:
     if not isinstance(plan, SlabPlan):
         raise TypeError("Native compilation requires a SlabPlan")
-    if plan_slab(plan.calibration, plan.request) != plan:
+    if (
+        plan_slab(
+            plan.calibration, plan.request, view_timings=dict(plan.view_timings) or None
+        )
+        != plan
+    ):
         raise ValueError(
             "Native source plan differs from its frozen calibrated geometry"
         )
@@ -322,6 +328,7 @@ def native_raster_candidates(plan: SlabPlan) -> tuple[NativeRasterCandidate, ...
         sweep = plan.sweeps[group[0]]
         key = (
             sweep.height_index,
+            sweep.segment_index,
             sweep.focus_um,
             sweep.channel,
             tuple(plan.sweeps[index].view.view_id for index in group),
@@ -343,7 +350,11 @@ def native_raster_candidates(plan: SlabPlan) -> tuple[NativeRasterCandidate, ...
 
 
 def native_execution_groups(
-    plan: SlabPlan, *, max_rows: int = 8, max_frames: int = 2**32 - 1
+    plan: SlabPlan,
+    *,
+    max_rows: int = 8,
+    max_frames: int = 2**32 - 1,
+    paired: bool = False,
 ) -> tuple[tuple[int, ...], ...]:
     """Partition compatible rows within configured budgets, preserving identity.
 
@@ -359,6 +370,8 @@ def native_execution_groups(
         Configured row budget, capped at the receiver's eight-row bound.
     max_frames : int, optional
         Total frames permitted in each shared camera acquisition.
+    paired : bool, optional
+        Batch two timed views per row, counting frames per camera.
 
     Returns
     -------
@@ -367,13 +380,21 @@ def native_execution_groups(
     """
     max_rows = min(_integer(max_rows, "Native row budget", 2), 8)
     max_frames = min(_integer(max_frames, "Native frame budget", 4), 2**32 - 1)
-    if plan.request.traversal != "unidirectional" or plan.request.view_groups:
+    if paired and (len(plan.view_timings) != 2 or not plan.request.view_groups):
+        raise ValueError("Paired native rows require two timed views")
+    if plan.request.traversal != "unidirectional" or (
+        plan.request.view_groups and not paired
+    ):
         raise ValueError(
-            "Native scope commissioning requires one-direction, single-camera rows"
+            "Native scope commissioning requires one-direction paired rows"
+            if paired
+            else "Native scope commissioning requires one-direction, single-camera rows"
         )
     groups = []
     for candidate in native_raster_candidates(plan):
-        if not candidate.eligible or any(len(g) != 1 for g in candidate.line_groups):
+        if not candidate.eligible or any(
+            len(g) != (2 if paired else 1) for g in candidate.line_groups
+        ):
             raise ValueError(
                 "Every native batch requires uniformly spaced compatible rows"
             )
@@ -391,9 +412,20 @@ def native_execution_groups(
         offset = 0
         for batch in range(batch_count):
             count = size + (batch < larger)
-            groups.append(indices[offset : offset + count])
+            groups.append(
+                tuple(
+                    i
+                    for row in candidate.line_groups[offset : offset + count]
+                    for i in row
+                )
+            )
             offset += count
-    if tuple(i for g in groups for i in g) != tuple(range(len(plan.sweeps))):
+    # Storage can be view-major. Execute the frozen trajectory groups in
+    # acquisition order while retaining each original disk index.
+    expected = tuple(i for group in plan_sweep_groups(plan) for i in group)
+    if tuple(i for g in groups for i in g) != expected or sorted(expected) != list(
+        range(len(plan.sweeps))
+    ):
         raise ValueError("Native batches must cover the original plan in order")
     return tuple(groups)
 
@@ -434,6 +466,11 @@ class StagedNativeRaster(PreparedScan):
         except ScanError as error:
             resolution = self.slow_capabilities.encoder_counts_per_mm
             lines = values.get("Z", 0)
+            # During restore, firmware can round the saved single-line
+            # endpoint on the *outgoing* raster's interval count. Only
+            # retry our own snapshot, never an arbitrary one-line write.
+            if lines == 1 and values == dict(self.snapshot.scanv):
+                lines = len(self.raster_program.slow_positions_mm)
             if (
                 not str(error).startswith("ASI readback mismatch")
                 or command != "SCANV"
@@ -514,7 +551,7 @@ def stage_native_raster(
         fast.encoder_output,
     ) or slow.encoder_axis not in (None, fast.fast_axis):
         raise ScanError("Same-card encoder wiring declarations disagree")
-    if program.frames_per_line > 65534:
+    if program.frames_per_line > ENC_INT_2_MAX_FRAMES:
         raise ScanError("Native frames per line exceed the ENC_INT_2 firmware limit")
     with controller.scan_transaction():
         fresh = controller.discover_scan_capabilities(

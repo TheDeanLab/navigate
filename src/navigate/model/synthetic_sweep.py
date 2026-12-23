@@ -30,6 +30,7 @@ from navigate.model.frame_pipeline import (
 )
 from navigate.model.sweep_contract import SweepCapabilities, SweepObservation, SweepSpec
 from navigate.tools.slab_geometry import SlabPlan, SweepPlan
+from navigate.tools.slab_reconstruction import SweepTiming
 
 
 def _integer(value: object, name: str, minimum: int = 0) -> int:
@@ -130,6 +131,11 @@ class SyntheticSweepConfig:
     camera/DAQ timing rejects preflight; allow_busy_rejection enables deliberate
     runtime rejection tests. Fault attempt IDs scope injected faults, not normal
     configured exposure/readout durations.
+
+    An explicit ``timing`` models a camera trigger delayed from each encoder
+    pulse, then camera latency and native row integrations. These runs sample
+    a common virtual specimen and count exposure starts independently from
+    trigger pulses and received frames. Untimed runs retain the index pattern.
     """
 
     exposure_ns: int = 1_000_000
@@ -147,6 +153,8 @@ class SyntheticSweepConfig:
     fault_attempt_ids: tuple[int, ...] | None = None
     speed_scale: float = 1.0
     max_ring_bytes: int = 256 * 1024 * 1024
+    timing: SweepTiming | None = None
+    camera_id: str | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -163,6 +171,23 @@ class SyntheticSweepConfig:
                 1 if name in ("exposure_ns", "waveform_ns", "max_ring_bytes") else 0,
             )
             object.__setattr__(self, name, value)
+        if self.camera_id is not None and (
+            not isinstance(self.camera_id, str) or not self.camera_id.strip()
+        ):
+            raise ValueError("Synthetic camera identity must be nonempty")
+        if self.timing is not None:
+            if not isinstance(self.timing, SweepTiming):
+                raise TypeError("Synthetic camera timing must be a SweepTiming")
+            if self.timing.row_model == "linearized_grouped":
+                raise ValueError("Simulation requires native sensor row timing")
+            if (
+                self.exposure_ns != self.timing.exposure_ns
+                or self.row_interval_ns not in (0, self.timing.row_interval_ns)
+            ):
+                raise ValueError(
+                    "Synthetic exposure or row interval disagrees with timing"
+                )
+            object.__setattr__(self, "row_interval_ns", self.timing.row_interval_ns)
         if self.camera_busy_ns is not None:
             object.__setattr__(
                 self,
@@ -194,6 +219,11 @@ class SyntheticSweepConfig:
         ):
             raise ValueError("speed_scale must be finite and positive")
 
+    @property
+    def trigger_delay_ns(self) -> int:
+        """Return the delay from an encoder edge to this camera's trigger."""
+        return self.timing.trigger_delay_ns if self.timing is not None else 0
+
 
 @dataclass(frozen=True)
 class SyntheticExposure:
@@ -212,6 +242,8 @@ class SyntheticSweepBackend:
     ``retain_stage_position`` models consecutive passes without an implicit stage
     return during cleanup. Inter-pass moves are instantaneous in virtual time;
     aggregate distances describe simulated travel, not measured throughput.
+    Set ``retain_diagnostics=False`` for disk runs to discard diagnostic traces
+    and per-row exposure histories, and release the pixel ring after each pass.
     """
 
     def __init__(
@@ -220,6 +252,7 @@ class SyntheticSweepBackend:
         *,
         clock: VirtualClock | None = None,
         retain_stage_position: bool = False,
+        retain_diagnostics: bool = True,
     ) -> None:
         if config is None:
             config = SyntheticSweepConfig()
@@ -227,6 +260,9 @@ class SyntheticSweepBackend:
             raise TypeError("Expected SyntheticSweepConfig")
         if not isinstance(retain_stage_position, bool):
             raise TypeError("retain_stage_position must be boolean")
+        if not isinstance(retain_diagnostics, bool):
+            raise TypeError("retain_diagnostics must be boolean")
+        self.retain_diagnostics = retain_diagnostics
         self.config = config
         self.retain_stage_position = retain_stage_position
         self.clock = clock if clock is not None else VirtualClock()
@@ -278,7 +314,9 @@ class SyntheticSweepBackend:
                 "Synthetic sweep requires an unsigned 8/16/32/64-bit format"
             )
         return SweepCapabilities(
-            sweep.view.view_id, np.dtype(f"u{sweep.view.bytes_per_pixel}").name
+            self.config.camera_id or sweep.view.view_id,
+            np.dtype(f"u{sweep.view.bytes_per_pixel}").name,
+            exposure_feedback_required=self.config.timing is not None,
         )
 
     def _validate_sweep(
@@ -320,11 +358,21 @@ class SyntheticSweepBackend:
         self.describe(sweep)
         for dimension in sweep.view.shape:
             _integer(dimension, "Image dimension", 1)
-        latency = (
-            self.config.exposure_ns
-            + (sweep.view.shape[0] - 1) * self.config.row_interval_ns
-            + self.config.readout_ns
-        )
+        timing = self.config.timing
+        if timing is None:
+            latency = (
+                self.config.exposure_ns
+                + (sweep.view.shape[0] - 1) * self.config.row_interval_ns
+                + self.config.readout_ns
+            )
+        else:
+            if timing_mode != "encoder":
+                raise ValueError("Phased synthetic acquisition requires encoder timing")
+            end_ns = timing.exposure_end_ns(sweep.view.shape[0])
+            remaining_um = direction * (sweep.departure_um - sweep.fast_end_um)
+            if remaining_um + 1e-9 < end_ns * sweep.speed_um_s / 1e9:
+                raise ValueError("Motion would end before the last sensor integration")
+            latency = end_ns - timing.trigger_delay_ns + self.config.readout_ns
         busy = (
             self.config.camera_busy_ns
             if self.config.camera_busy_ns is not None
@@ -336,7 +384,10 @@ class SyntheticSweepBackend:
                     "Camera busy interval exceeds the planned frame period"
                 )
             rearm = self.config.rearm_ns if timing_mode == "encoder" else 0
-            if self.config.waveform_ns + rearm > period_ns:
+            if (
+                self.config.trigger_delay_ns + self.config.waveform_ns + rearm
+                > period_ns
+            ):
                 raise ValueError(
                     "DAQ waveform and rearm interval exceed the planned frame period"
                 )
@@ -347,7 +398,10 @@ class SyntheticSweepBackend:
             raise ValueError("Expected a nonempty SlabPlan")
         if plan.request.timing_mode not in ("encoder", "cyclic"):
             raise ValueError("Unsupported synthetic timing mode")
+        timings = dict(plan.view_timings)
         for sweep in plan.sweeps:
+            if timings.get(sweep.view.view_id) != self.config.timing:
+                raise ValueError("Synthetic camera timing disagrees with the slab plan")
             period_ns = round(
                 abs(sweep.signed_step_um) / sweep.speed_um_s * 1_000_000_000
             )
@@ -398,14 +452,15 @@ class SyntheticSweepSession:
         self.trace: list[tuple[int, str, int]] = []
         self.exposures: list[SyntheticExposure] = []
         self.position_events = self.frame_launches = self.camera_frames = 0
+        self._waveform_count = 0
         self.accepted_exposures = self.rejected_exposures = self.rejected_launches = 0
         self.motion_done = self.daq_done = False
-        self._prepared = (
-            self._camera_armed
-        ) = self._daq_armed = self._receiver_armed = False
-        self._started = (
-            self._inhibited
-        ) = self._stage_stopped = self._camera_stopped = False
+        self._prepared = self._camera_armed = self._daq_armed = self._receiver_armed = (
+            False
+        )
+        self._started = self._inhibited = self._stage_stopped = self._camera_stopped = (
+            False
+        )
         self._input_closed = False
         self._pending_exposures = 0
         self._camera_busy_until = self._daq_busy_until = self._waveform_until = 0
@@ -438,6 +493,8 @@ class SyntheticSweepSession:
         return (self.daq_done or self._camera_stopped) and self._pending_exposures == 0
 
     def _trace(self, event: str) -> None:
+        if not self.backend.retain_diagnostics:
+            return
         record = (self.clock.now_ns, event, self.spec.sweep.sweep_id)
         self.trace.append(record)
         self.backend.trace.append(record)
@@ -638,6 +695,11 @@ class SyntheticSweepSession:
             self._input_closed = True
             self._finish_daq_when_ready()
 
+    @property
+    def _trigger_receivers(self) -> tuple[SyntheticSweepSession, ...]:
+        """Return the independently triggered cameras sharing this waveform."""
+        return (self,)
+
     def _launch(self) -> None:
         if self._inhibited or not self._daq_armed:
             return
@@ -648,14 +710,33 @@ class SyntheticSweepSession:
                 "DAQ rejected a trigger before waveform completion and rearm",
             )
             return
-        launch = self.frame_launches
-        self.frame_launches += 1
-        self._waveform_until = self.clock.now_ns + self.config.waveform_ns
+        launch = self._waveform_count
+        self._waveform_count += 1
+        receivers = self._trigger_receivers
+        last_delay = max(member.config.trigger_delay_ns for member in receivers)
+        self._waveform_until = self.clock.now_ns + last_delay + self.config.waveform_ns
         self._daq_busy_until = self._waveform_until + (
             self.config.rearm_ns if self.spec.timing_mode == "encoder" else 0
         )
-        self._trace("frame_launch")
-        self._camera_trigger(launch)
+        for member in receivers:
+            delay = member.config.trigger_delay_ns
+            if delay:
+                self.clock.schedule_at(
+                    self.clock.now_ns + delay,
+                    lambda member=member: self._deliver_trigger(member, launch),
+                    priority=2,
+                )
+            else:
+                self._deliver_trigger(member, launch)
+
+    def _deliver_trigger(self, member: SyntheticSweepSession, launch: int) -> None:
+        # Cancellation between A and B suppresses only edges that have not
+        # occurred. An already accepted exposure can still complete and drain.
+        if self._inhibited or self._stage_stopped:
+            return
+        member.frame_launches += 1
+        member._trace("frame_launch")
+        member._camera_trigger(launch)
 
     def _finish_daq_when_ready(self) -> None:
         if self._input_closed:
@@ -688,32 +769,67 @@ class SyntheticSweepSession:
             self._trace("camera_rejected")
             return
         start = self.clock.now_ns
-        row_times = tuple(
-            start + row * self.config.row_interval_ns for row in range(self.shape[0])
-        )
-        finish = row_times[-1] + self.config.exposure_ns + self.config.readout_ns
+        timing = self.config.timing
+        rows = range(self.shape[0])
+        if timing is None:
+            row_times = tuple(start + row * self.config.row_interval_ns for row in rows)
+        else:
+            first = start + timing.trigger_latency_ns
+            row_times = tuple(
+                first + (row // timing.row_group_size) * timing.row_interval_ns
+                for row in (rows if timing.row_direction == 1 else reversed(rows))
+            )
+        finish = max(row_times) + self.config.exposure_ns + self.config.readout_ns
         busy = (
             self.config.camera_busy_ns
             if self.config.camera_busy_ns is not None
             else finish - start
         )
         self._camera_busy_until = start + busy
-        self.accepted_exposures += 1
+        if timing is not None and timing.trigger_latency_ns:
+            self.clock.schedule_at(
+                start + timing.trigger_latency_ns, self._exposure_started, priority=2
+            )
+        else:
+            self._exposure_started()
         self._pending_exposures += 1
         exposure = SyntheticExposure(
             launch,
             start,
             finish,
             row_times,
-            tuple(
-                self.position_at(value + self.config.exposure_ns // 2)
-                for value in row_times
-            ),
+            self._row_positions(row_times),
         )
-        self.exposures.append(exposure)
-        index = len(self.exposures) - 1
+        index = len(self.exposures)
+        if self.backend.retain_diagnostics:
+            self.exposures.append(exposure)
         self.clock.schedule_at(
             finish, lambda: self._frame_completed(exposure, index), priority=0
+        )
+
+    def _exposure_started(self) -> None:
+        if not self._camera_stopped:
+            self.accepted_exposures += 1
+            if self.config.timing is not None:
+                self._trace("exposure_start")
+
+    def _row_positions(self, starts: tuple[int, ...]) -> tuple[float, ...]:
+        """Sample actual stage motion at each row's illumination midpoint."""
+        timing = self.config.timing
+        if timing is None:
+            midpoint = self.config.exposure_ns // 2
+        else:
+            midpoint = (
+                timing.midpoint_ns - timing.trigger_delay_ns - timing.trigger_latency_ns
+            )
+        offset = int(midpoint)
+        if midpoint == offset:
+            return tuple(self.position_at(start + offset) for start in starts)
+        # An odd integration duration has a half-nanosecond midpoint.
+        return tuple(
+            (self.position_at(start + offset) + self.position_at(start + offset + 1))
+            / 2
+            for start in starts
         )
 
     def _frame_completed(self, exposure: SyntheticExposure, index: int) -> None:
@@ -722,12 +838,10 @@ class SyntheticSweepSession:
         self._pending_exposures -= 1
         exposure = replace(
             exposure,
-            row_positions_um=tuple(
-                self.position_at(value + self.config.exposure_ns // 2)
-                for value in exposure.row_start_ns
-            ),
+            row_positions_um=self._row_positions(exposure.row_start_ns),
         )
-        self.exposures[index] = exposure
+        if self.backend.retain_diagnostics:
+            self.exposures[index] = exposure
         if self._faults and exposure.launch_index in self.config.drop_launches:
             self._issue(
                 "frame_dropped",
@@ -741,16 +855,56 @@ class SyntheticSweepSession:
             sequence,
             sequence % self.ring_capacity,
             sequence // self.ring_capacity,
-            FrameTimestamp(exposure.trigger_ns, "synthetic_virtual", "exposure_start"),
+            FrameTimestamp(
+                min(exposure.row_start_ns), "synthetic_virtual", "exposure_start"
+            ),
             "synthetic_transfer_count",
         )
-        rows, columns = np.indices(self.shape, dtype=np.uint64)
-        # Integer casting provides modular wrap without a floating conversion.
-        pixels = (exposure.launch_index * 17 + rows * 3 + columns).astype(self.dtype)
+        if self.config.timing is None:
+            rows, columns = np.indices(self.shape, dtype=np.uint64)
+            # Integer casting provides modular wrap without a floating conversion.
+            pixels = (exposure.launch_index * 17 + rows * 3 + columns).astype(
+                self.dtype
+            )
+        else:
+            pixels = self._sample_specimen(exposure)
         pixels.flags.writeable = False
         self._ring[receipt.buffer_slot] = (receipt, pixels)
         self.camera_frames += 1
         self._trace("frame_complete")
+
+    def _sample_specimen(self, exposure: SyntheticExposure) -> npt.NDArray[Any]:
+        """Sample one continuous specimen in XYZ, independent of frame order.
+
+        Each row uses the simulated stage position, never a nominal frame
+        ordinal or reconstruction affine. Projecting a few oblique sinusoidal
+        gratings into the sensor avoids allocating a full frame of XYZ triples.
+        """
+        sweep = self.spec.sweep
+        height, width = self.shape
+        displacement = np.asarray(exposure.row_positions_um) - sweep.fast_start_um
+        axis = np.sign(sweep.signed_step_um) * np.asarray(sweep.fast_direction)
+        rows = np.arange(height) - (height - 1) / 2
+        centers = (
+            np.asarray(sweep.origin_um)
+            + displacement[:, None] * axis
+            + rows[:, None] * np.asarray(sweep.view.row_vector_um)
+        )
+        columns = np.arange(width) - (width - 1) / 2
+        frequencies = np.array(
+            ((0.81, 0.19, -0.32), (-0.48, 1.08, 0.53), (1.73, -0.67, 1.26))
+        )
+        row_phase = centers @ frequencies.T
+        column_phase = (frequencies @ sweep.view.column_vector_um)[:, None] * columns
+        scale = min(65535, np.iinfo(self.dtype).max) / (2 * len(frequencies))
+        pixels = np.empty(self.shape, dtype=self.dtype)
+        for start in range(0, height, 64):
+            block = pixels[start : start + 64]
+            signal = np.full(block.shape, len(frequencies), dtype=np.float64)
+            for index, phase in enumerate(column_phase):
+                signal += np.sin(row_phase[start : start + 64, index, None] + phase)
+            block[:] = np.rint(scale * signal)
+        return pixels
 
     def collect_status(self, max_frames: int) -> SweepObservation:
         """Return a bounded batch without advancing time or dropping queued IDs."""
@@ -795,6 +949,9 @@ class SyntheticSweepSession:
             self.motion_done,
             self.daq_done,
             self.camera_done,
+            exposure_events=(
+                self.accepted_exposures if self.config.timing is not None else None
+            ),
         )
 
     def copy_frame(self, receipt: FrameReceipt, target: npt.NDArray[Any]) -> None:
@@ -827,6 +984,11 @@ class SyntheticSweepSession:
         self._call("inhibit_outputs")
         self._inhibited = True
         self._input_closed = True
+        # Only the pulse already in progress can still need drain time. A
+        # suppressed future edge must not keep the DAQ busy until its phase.
+        self._waveform_until = min(
+            self._waveform_until, self.clock.now_ns + self.config.waveform_ns
+        )
         self._finish_daq_when_ready()
 
     def stop_stage(self) -> None:
@@ -862,6 +1024,8 @@ class SyntheticSweepSession:
         self._camera_armed = False
         self._pending_exposures = 0
         self.backend.settings["camera_armed"] = self._saved["camera_armed"]
+        if not self.backend.retain_diagnostics:
+            self._ring.clear()
         self._restored_parts.add("camera")
 
     def restore_daq(self) -> None:

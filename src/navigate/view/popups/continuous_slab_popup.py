@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import ttk
+from typing import Any
 
 from navigate.view.custom_widgets.popup import PopUp
 from navigate.view.theme import get_theme_color
+from navigate.view.popups.slab_help import HELP
 
 
 class ContinuousSlabPopup:
@@ -269,6 +271,11 @@ class ContinuousSlabPopup:
 
         acquisition = tabs["Acquisition"]
         fields = (
+            (
+                "path_mode",
+                "Camera paths",
+                ("Default", "Camera A", "Camera B", "Interleaved A + B"),
+            ),
             ("spacing_um", "Sampling pitch (µm)", None),
             ("spacing_mode", "Pitch coordinate", ("normal", "mechanical")),
             ("spacing_view", "Normal-pitch reference view", ()),
@@ -287,22 +294,24 @@ class ContinuousSlabPopup:
         )
         for row, (name, label, choices) in enumerate(fields):
             self._field(acquisition, row, name, label, choices)
+            if name == "frame_rate_hz":
+                self.rate_label = acquisition.grid_slaves(row=row, column=0)[0]
         self.buttons["browse_output"] = ttk.Button(acquisition, text="Browse…")
-        self.buttons["browse_output"].grid(row=12, column=2, padx=6)
+        self.buttons["browse_output"].grid(row=13, column=2, padx=6)
 
         self.variables["scope_only"] = tk.StringVar(master=frame, value="no")
         self.inputs["scope_only"] = ttk.Checkbutton(
             acquisition,
-            text="I confirm illumination TTL is connected only to the oscilloscope",
+            text="I confirm all illumination outputs are isolated from lasers and wired only to the scope",
             variable=self.variables["scope_only"],
             onvalue="yes",
             offvalue="no",
         )
         self.inputs["scope_only"].grid(
-            row=15, column=0, columnspan=3, sticky="w", pady=8
+            row=16, column=0, columnspan=3, sticky="w", pady=4
         )
         ttk.Label(acquisition, textvariable=self.sampling_summary, wraplength=900).grid(
-            row=16, column=0, columnspan=3, sticky="w", pady=8
+            row=17, column=0, columnspan=3, sticky="w", pady=4
         )
 
         data = tabs["Data"]
@@ -346,6 +355,25 @@ class ContinuousSlabPopup:
             wraplength=900,
         ).grid(row=4, column=0, columnspan=3, sticky="w", pady=6)
 
+        self.variables["compress_pixels"] = tk.StringVar(master=frame, value="no")
+        self.inputs["compress_pixels"] = ttk.Checkbutton(
+            data,
+            text="Compress Zarr images during acquisition (lossless Blosc LZ4 with bitshuffle)",
+            variable=self.variables["compress_pixels"],
+            onvalue="yes",
+            offvalue="no",
+        )
+        self.inputs["compress_pixels"].grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(18, 6)
+        )
+        ttk.Label(
+            data,
+            text="Compression uses CPU time and can limit acquisition speed. "
+            "Plan for the full uncompressed size shown in Preview. "
+            "Resume requires the original setting.",
+            wraplength=900,
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=6)
+
         scheduling = tabs["Scheduling"]
         self._field(
             scheduling,
@@ -357,7 +385,7 @@ class ContinuousSlabPopup:
         self.variables["native_sync_confirmed"] = tk.StringVar(master=frame, value="no")
         self.inputs["native_sync_confirmed"] = ttk.Checkbutton(
             scheduling,
-            text="Native raster: I have checked the row-SYNC wiring",
+            text="I have checked Tiger row-SYNC wiring for native raster or paired cameras",
             variable=self.variables["native_sync_confirmed"],
             onvalue="yes",
             offvalue="no",
@@ -399,7 +427,7 @@ class ContinuousSlabPopup:
             "Alternate rows reverses fast travel on every other spatial row, starting "
             "with the chosen initial direction at each height. Physical reverse "
             "scanning and simultaneous cameras still require instrument qualification. "
-            "Native raster uses one camera acquisition for 2–8 uniformly spaced "
+            "Native raster uses one acquisition per camera for 2–8 uniformly spaced "
             "rows per batch, within the configured frame budget. It requires a "
             "configured scope-only profile, one-direction traversal, and a separate "
             "stage row-SYNC connection to PXIe-6363 P0.0. Check that wiring before "
@@ -482,14 +510,35 @@ class ContinuousSlabPopup:
         readiness_scroll.grid(row=0, column=1, sticky="ns")
         self.readiness_text.configure(yscrollcommand=readiness_scroll.set)
 
-        footer = ttk.Frame(frame, padding=12)
+        self.help_text = tk.StringVar(
+            master=frame,
+            value="Select a field for guidance. Preview checks the complete plan before acquisition.",
+        )
+        self.variables["path_mode"].trace_add("write", self._update_path_controls)
+        for name, widget in {**self.inputs, **self.optical_inputs}.items():
+            for event in ("<FocusIn>", "<Button-1>", "<<ComboboxSelected>>"):
+                widget.bind(
+                    event,
+                    lambda _event, key=name: self.help_text.set(HELP[key]),
+                    add="+",
+                )
+        footer = ttk.Frame(frame, padding=(12, 4))
+        self.guidance = ttk.Label(
+            footer,
+            textvariable=self.help_text,
+            wraplength=940,
+            justify="left",
+            anchor="w",
+        )
+        self.guidance.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(2, 6))
+        self.live_summary = tk.StringVar(master=frame)
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
         self.status = tk.StringVar(
             master=frame, value="Load a calibration and preview the slab."
         )
         ttk.Label(footer, textvariable=self.status, wraplength=820).grid(
-            row=0, column=0, columnspan=6, sticky="w", pady=(0, 8)
+            row=1, column=0, columnspan=6, sticky="w", pady=(0, 8)
         )
         for column, (name, label) in enumerate(
             (
@@ -502,7 +551,38 @@ class ContinuousSlabPopup:
             )
         ):
             self.buttons[name] = ttk.Button(footer, text=label)
-            self.buttons[name].grid(row=1, column=column, padx=4, sticky="e")
+            self.buttons[name].grid(row=2, column=column, padx=4, sticky="e")
+
+    def show_telemetry(self, data: dict[str, Any] | None) -> None:
+        """Use the guidance area for live batch diagnostics during paired scans."""
+        if data is None:
+            self.guidance.configure(textvariable=self.help_text)
+            return
+        edges = data["edges"]
+        fps = data.get("fps")
+        cameras = []
+        for i, name in enumerate(data.get("arms", "AB")):
+            rate = f"{fps[i]:.1f} Hz" if fps else "sampling"
+            cameras.append(
+                f"{name} {rate} · {edges.get(name+'t',0)} triggers / {edges.get(name+'x',0)} exposures / {data['cameras'][i]} frames"
+            )
+        gap = data.get("min_gap_ms")
+        clearance = f"{gap:.2f} ms" if gap is not None else "pending"
+        rate = data.get("bytes_per_second")
+        speed = f"{rate/1e6:.0f} MB/s" if rate is not None else "sampling"
+        encoded = data.get("encoded_bytes_per_second")
+        if encoded is not None:
+            speed = f"{speed} raw · {encoded/1e6:.0f} MB/s compressed"
+        space = data.get("free_bytes")
+        free = f"{space/1e9:.1f} GB free" if space is not None else "free space unknown"
+        units = "pairs" if len(cameras) == 2 else "frames"
+        self.live_summary.set(
+            "     ".join(cameras)
+            + f"\nBatch · ENC {edges.get('enc',0)} · SYNC edges {edges.get('sync',0)} · min gap {clearance} ({data['verified_pairs']} verified {units})"
+            + f" · ~{data['imaging_seconds_left']:.1f} s imaging left"
+            + f"\nWriter {speed} · saved {data['saved']}/{data['batch_frames']} · queued {data['backlog']} · buffers {data['staging']}/{data['capacity']} · {free}"
+        )
+        self.guidance.configure(textvariable=self.live_summary)
 
     def _field(
         self,
@@ -513,7 +593,7 @@ class ContinuousSlabPopup:
         choices: tuple[str, ...] | None = None,
     ) -> None:
         """Create a labelled string entry or constrained choice."""
-        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=2)
         variable = tk.StringVar(master=self.popup)
         self.variables[name] = variable
         if choices is None:
@@ -523,8 +603,27 @@ class ContinuousSlabPopup:
                 frame, textvariable=variable, values=choices, state="readonly", width=24
             )
             self._choice_fields.add(name)
-        widget.grid(row=row, column=1, sticky="ew", padx=(10, 0), pady=4)
+        widget.grid(row=row, column=1, sticky="ew", padx=(10, 0), pady=2)
         self.inputs[name] = widget
+
+    def _update_path_controls(self, *_args: str) -> None:
+        """Let the installed profile own view selection on named paths."""
+        mode = self.variables["path_mode"].get()
+        self.rate_label.configure(
+            text=(
+                "Combined frame rate (Hz)"
+                if mode == "Interleaved A + B"
+                else "Requested frame rate (Hz)"
+            )
+        )
+        for key in ("view_ids", "view_groups"):
+            self.inputs[key].configure(
+                state=(
+                    "disabled"
+                    if self._busy or mode not in ("", "Default")
+                    else "normal"
+                )
+            )
 
     def set_busy(self, busy: bool) -> None:
         """Disable editable settings while a frozen acquisition is active."""
@@ -545,6 +644,7 @@ class ContinuousSlabPopup:
         ):
             self.buttons[name].configure(state="disabled" if busy else "normal")
         self._update_height_controls()
+        self._update_path_controls()
         self._update_optical_controls()
         for name in (
             "optical_preset",
@@ -572,7 +672,7 @@ class ContinuousSlabPopup:
         choices: tuple[str, ...] | None = None,
     ) -> None:
         """Create an optical editor field separate from acquisition settings."""
-        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=4)
+        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", pady=2)
         variable = tk.StringVar(master=self.popup)
         self.optical_variables[name] = variable
         if choices is None:

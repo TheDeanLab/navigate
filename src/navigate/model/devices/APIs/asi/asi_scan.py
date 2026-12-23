@@ -90,6 +90,8 @@ class ASIScanMixin:
                     "ACCEL",
                     "AC",
                     "TTL",
+                    "ES",
+                    "ENSYNC",
                     "MOVE",
                     "M",
                     "MOVREL",
@@ -117,6 +119,9 @@ class ASIScanMixin:
                 continue
             scan_toggle = verb in ("SCAN", "SN") and "?" not in body
             assignments = re.findall(r"\b([A-Z])\s*=", body)
+            if verb in ("ENSYNC", "ES"):
+                # The force-low form (ES X-) mutates SYNC without an '='.
+                assignments.extend(re.findall(r"\b([A-Z])\s*-(?=\s|$)", body))
             motion = verb in (
                 "MOVE",
                 "M",

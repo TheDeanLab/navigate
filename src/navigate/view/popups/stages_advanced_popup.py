@@ -238,8 +238,8 @@ class AdvancedStageParametersPopup:
                 )
                 if isinstance(value, (int, float))
             ]
-            lower = min([-100000, *values])
-            upper = max([100000, *values])
+            lower = min([-400_000, *values])
+            upper = max([400_000, *values])
 
             # Capitalize the first letter of the stage name
             display_name = stage_name.capitalize()
@@ -267,8 +267,8 @@ class AdvancedStageParametersPopup:
                 from_=lower,
                 to=upper,
                 width=10,
-                format="%.0f",
-                increment=1,
+                format="%.1f",
+                increment=0.1,
             )
             self.spinboxes[stage_name + "_min"].set(min_dict.get(stage_name, 0.0))
             self.spinboxes[stage_name + "_min"].grid(
@@ -298,8 +298,8 @@ class AdvancedStageParametersPopup:
                 from_=lower,
                 to=upper,
                 width=10,
-                format="%.0f",
-                increment=1,
+                format="%.1f",
+                increment=0.1,
             )
             self.spinboxes[stage_name + "_max"].set(max_dict.get(stage_name, 0.0))
             self.spinboxes[stage_name + "_max"].grid(
@@ -329,8 +329,8 @@ class AdvancedStageParametersPopup:
                 from_=lower,
                 to=upper,
                 width=10,
-                format="%.0f",
-                increment=1,
+                format="%.1f",
+                increment=0.1,
                 required=False,
             )
 
@@ -450,6 +450,12 @@ class AdvancedStageParametersPopup:
             sticky="w",
             padx=get_theme_space_px(5),
             pady=get_theme_space_px(5),
+        )
+
+        self.reset_limits_button = HoverButton(controls, text="Revert limits")
+        self.reset_limits_button.grid(row=0, column=2, padx=get_theme_space_px(5))
+        self.reset_limits_button.hover.setdescription(
+            "Restore the last saved minimum, maximum and home values without moving the stage."
         )
 
         # Save button.

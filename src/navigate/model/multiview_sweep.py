@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import asdict, dataclass, replace
 from numbers import Integral
 from pathlib import Path
@@ -131,6 +132,8 @@ def validate_group(
     specs: tuple[SweepSpec, ...],
     capabilities: tuple[SweepCapabilities, ...],
     options: CoordinatorOptions,
+    *,
+    physical_pair: bool = False,
 ) -> None:
     """Reject incompatible resources, offsets or aggregate image allocations.
 
@@ -146,7 +149,7 @@ def validate_group(
     """
     if (
         not isinstance(options, CoordinatorOptions)
-        or len(specs) < 2
+        or len(specs) < (1 if physical_pair else 2)
         or len(specs) != len(capabilities)
         or any(not isinstance(item, SweepSpec) for item in specs)
         or any(not isinstance(item, SweepCapabilities) for item in capabilities)
@@ -196,7 +199,7 @@ def validate_group(
     for spec, caps in zip(specs, capabilities):
         dtype = np.dtype(caps.dtype)
         if (
-            not caps.simulation
+            caps.simulation == physical_pair
             or not caps.stable_copy
             or spec.timing_mode not in caps.timing_modes
             or spec.stream.camera_id != caps.camera_id
@@ -227,7 +230,59 @@ class _Capture:
     reconciliation: FrameReconciliation | None = None
     received: int = 0
     saved: int = 0
+    encoded_bytes: int | None = None
     drain_failed: bool = False
+
+
+class _PairProgress:
+    """Sample the whole physical batch instead of alternating per-view events."""
+
+    def __init__(self, captures: list[_Capture]) -> None:
+        self.captures = captures
+        self.pools = {id(c.pool): c.pool for c in captures}
+        self.previous: tuple[float, list[int], int, int] | None = None
+        self.next_update = 0.0
+
+    def sample(self, session: Any, stamp: float) -> tuple[_Capture, dict[str, Any]]:
+        """Report camera delivery, acknowledged image bytes and shared staging."""
+        data = session.live_counts()
+        frames = data["cameras"]
+        n = self.captures[0].spec.sweep.frame_count
+        width = len(frames)
+        row = min(
+            len(self.captures) // width - 1,
+            max(0, data["edges"].get("enc", 0) - 1) // n,
+        )
+        saved = sum(c.saved for c in self.captures)
+        size = sum(
+            c.saved
+            * int(np.prod(c.spec.sweep.view.shape))
+            * np.dtype(c.caps.dtype).itemsize
+            for c in self.captures
+        )
+        data.update(
+            batch_frames=n * len(self.captures),
+            saved=saved,
+            backlog=sum(
+                c.writer.pending for c in self.captures if c.writer is not None
+            ),
+            staging=sum(p.outstanding for p in self.pools.values()),
+            capacity=sum(p.capacity for p in self.pools.values()),
+        )
+        encoded = sum(c.encoded_bytes or 0 for c in self.captures)
+        if self.previous:
+            then, counts, written, last_encoded = self.previous
+            dt = stamp - then
+            if dt > 0:
+                data.update(
+                    fps=[(a - b) / dt for a, b in zip(frames, counts)],
+                    bytes_per_second=(size - written) / dt,
+                )
+                if any(c.encoded_bytes is not None for c in self.captures):
+                    data["encoded_bytes_per_second"] = (encoded - last_encoded) / dt
+        self.previous = (stamp, frames, size, encoded)
+        self.next_update = stamp + 0.5
+        return self.captures[width * row], data
 
 
 class _Cancelled(RuntimeError):
@@ -245,11 +300,13 @@ def run_group_attempt(
     cancelled: Callable[[], bool] | None = None,
     progress: Callable[[SlabProgress], None] | None = None,
     sweep_indices: tuple[int, ...] | None = None,
+    completed_frames: int = 0,
     total_sweeps: int | None = None,
     native_raster: bool = False,
+    physical_pair: bool = False,
     preview_publisher: SlabPreviewPublisher | None = None,
 ) -> tuple[SweepAttemptResult, ...]:
-    """Run one simultaneous group; return separate, jointly valid attempt results.
+    """Run one shared trajectory; return separate, jointly valid attempt results.
 
     Writers and receipt ledgers are independent. Every camera is armed before
     the shared start, and every camera drains before shared restoration. A fault
@@ -257,12 +314,37 @@ def run_group_attempt(
     frame gap or lets a healthy sibling satisfy a later group retry by itself.
     Output paths must already be reserved in the caller's durable journal.
     """
+    width = (
+        2
+        if physical_pair
+        and getattr(backend, "path_mode", "interleaved") == "interleaved"
+        else 1
+    )
+    if physical_pair and not getattr(backend, "physical_interleaved", False):
+        raise ValueError("Physical camera grouping requires a paired backend")
     if native_raster:
         from navigate.model.physical_native_raster import validate_native_group
 
-        validate_native_group(specs, capabilities, options)
+        if width == 2:
+            if len(specs) % 2:
+                raise ValueError("Native pairing requires complete A/B rows")
+            for camera in (0, 1):
+                validate_native_group(
+                    specs[camera::2], capabilities[camera::2], options
+                )
+            for i in range(0, len(specs), 2):
+                validate_group(
+                    specs[i : i + 2],
+                    capabilities[i : i + 2],
+                    options,
+                    physical_pair=True,
+                )
+        else:
+            validate_native_group(specs, capabilities, options)
     else:
-        validate_group(specs, capabilities, options)
+        if physical_pair and len(specs) != width:
+            raise ValueError("Camera group does not match the selected path")
+        validate_group(specs, capabilities, options, physical_pair=physical_pair)
     paths = tuple(Path(path).expanduser().resolve() for path in paths)
     if len(paths) != len(specs) or len(set(paths)) != len(paths):
         raise ValueError("A group requires separate member output paths")
@@ -289,16 +371,19 @@ def run_group_attempt(
         raise TypeError("Progress and cancellation must be callable")
     # Native rows share one camera epoch and one bounded staging budget. Keep
     # row identity on every lease while allowing the active row to use all slots.
-    shared_pool = (
-        OwnedFramePool(
-            options.pool_capacity,
-            specs[0].sweep.view.shape,
-            capabilities[0].dtype,
-            streams=tuple(spec.stream for spec in specs),
-        )
-        if native_raster
-        else None
-    )
+    shared_pools = {}
+    if native_raster:
+        for spec, caps in zip(specs, capabilities):
+            camera = spec.stream.camera_id
+            if camera not in shared_pools:
+                shared_pools[camera] = OwnedFramePool(
+                    options.pool_capacity,
+                    spec.sweep.view.shape,
+                    caps.dtype,
+                    streams=tuple(
+                        s.stream for s in specs if s.stream.camera_id == camera
+                    ),
+                )
     captures = [
         _Capture(
             spec,
@@ -308,12 +393,13 @@ def run_group_attempt(
             FrameLedger(
                 spec.stream,
                 spec.sweep.frame_count,
+                indexed_planes=physical_pair,
                 expected_position_events=spec.sweep.frame_count,
                 expected_exposure_events=(
                     spec.sweep.frame_count if caps.exposure_feedback_required else None
                 ),
             ),
-            shared_pool
+            shared_pools.get(spec.stream.camera_id)
             or OwnedFramePool(options.pool_capacity, spec.sweep.view.shape, caps.dtype),
         )
         for spec, caps, path, index in zip(specs, capabilities, paths, indices)
@@ -332,11 +418,26 @@ def run_group_attempt(
         for capture in captures:
             capture.ledger.report_issue(FrameIssue(code, detail))
 
+    tracker = (
+        _PairProgress(captures) if physical_pair and progress is not None else None
+    )
+
     def report(capture: _Capture, status: str) -> None:
         if progress is None:
             return
-        spec = capture.spec
         try:
+            telemetry = None
+            if (
+                tracker is not None
+                and status == "running"
+                and hasattr(session, "live_counts")
+            ):
+                stamp = time.monotonic()
+                if stamp < tracker.next_update:
+                    return
+                capture, telemetry = tracker.sample(session, stamp)
+                telemetry["completed_frames"] = completed_frames
+            spec = capture.spec
             progress(
                 SlabProgress(
                     spec.stream.acquisition_id,
@@ -350,6 +451,7 @@ def run_group_attempt(
                     capture.saved,
                     spec.sweep.frame_count,
                     status,
+                    telemetry,
                 )
             )
         except Exception:  # noqa: BLE001, S110 - advisory observer
@@ -385,6 +487,7 @@ def run_group_attempt(
         if capture.writer is None:
             return
         value = capture.writer.poll()
+        capture.encoded_bytes = value.encoded_bytes
         for issue in value.issues:
             capture.ledger.report_issue(issue)
         for record in value.records:
@@ -423,7 +526,7 @@ def run_group_attempt(
                 FrameDestination(spec.position_index, spec.channel_index, 0, ordinal),
                 height_index=spec.sweep.height_index,
                 row_index=spec.sweep.row_index,
-                segment_index=0,
+                segment_index=spec.sweep.segment_index,
                 view_id=spec.sweep.view.view_id,
                 channel_id=spec.sweep.channel,
                 planned_position_um=spec.sweep.image_center(ordinal),
@@ -464,6 +567,35 @@ def run_group_attempt(
         if callable(bind_cancel):
             bind_cancel(check_cancel)
         started = now()
+        group = {
+            "schema_version": 1,
+            "group_token": token,
+            "members": streams,
+            "mode": (
+                "native_raster"
+                if native_raster
+                else ("single" if len(specs) == 1 else "simultaneous")
+            ),
+            "shared_start_ns": None,
+            "trigger_offsets_ns": None,
+            "native_global_sequence_offsets": (
+                [(i // width) * s.sweep.frame_count for i, s in enumerate(specs)]
+                if native_raster
+                else None
+            ),
+        }
+        if not native_raster or physical_pair:
+            offsets = list(getattr(session, "trigger_offsets_ns", (0,) * len(specs)))
+            if len(offsets) != len(specs) or any(
+                type(offset) is not int or not 0 <= offset < specs[0].period_ns
+                for offset in offsets
+            ):
+                raise ValueError(
+                    "Each camera trigger offset must be within the encoder period"
+                )
+            group["trigger_offsets_ns"] = offsets
+            if len(set(offsets)) > 1:
+                group["mode"] = "native_interleaved" if native_raster else "interleaved"
         for capture in captures:
             report(capture, "preparing")
             capture.writer = writer_factory(
@@ -478,22 +610,7 @@ def run_group_attempt(
                     "options": asdict(options),
                 },
             )
-            _atomic_json(
-                capture.path / "group.json",
-                {
-                    "schema_version": 1,
-                    "group_token": token,
-                    "members": streams,
-                    "mode": "native_raster" if native_raster else "simultaneous",
-                    "shared_start_ns": None,
-                    "trigger_offsets_ns": None if native_raster else [0] * len(specs),
-                    "native_global_sequence_offsets": (
-                        [i * s.sweep.frame_count for i, s in enumerate(specs)]
-                        if native_raster
-                        else None
-                    ),
-                },
-            )
+            _atomic_json(capture.path / "group.json", group)
         check_cancel()
         session.prepare()
         for capture in captures:
@@ -508,24 +625,9 @@ def run_group_attempt(
         if session.is_ready() is not True:
             raise RuntimeError("Not every grouped camera or shared resource is ready")
         check_cancel()
-        shared_start = now()
+        group["shared_start_ns"] = now()
         for capture in captures:
-            _atomic_json(
-                capture.path / "group.json",
-                {
-                    "schema_version": 1,
-                    "group_token": token,
-                    "members": streams,
-                    "mode": "native_raster" if native_raster else "simultaneous",
-                    "shared_start_ns": shared_start,
-                    "trigger_offsets_ns": None if native_raster else [0] * len(specs),
-                    "native_global_sequence_offsets": (
-                        [i * s.sweep.frame_count for i, s in enumerate(specs)]
-                        if native_raster
-                        else None
-                    ),
-                },
-            )
+            _atomic_json(capture.path / "group.json", group)
         check_cancel()
         session.start_scan()
         deadline = now() + options.sweep_timeout_ns
@@ -628,7 +730,7 @@ def run_group_attempt(
             cleanup("restore_camera", capture)
         for name in (
             ("restore_daq", "restore_stage")
-            if native_raster
+            if native_raster or physical_pair
             else ("restore_daq", "restore_stage", "restore_polling")
         ):
             cleanup(name)
@@ -662,7 +764,7 @@ def run_group_attempt(
                 detail = f"writer.close ({capture.spec.stream.camera_id}): {exc}"
                 cleanup_errors.append(detail)
                 issue_all("cleanup_failed", detail)
-        if native_raster and session is not None:
+        if (native_raster or physical_pair) and session is not None:
             try:
                 session.finalize_position(
                     success=(
@@ -677,7 +779,15 @@ def run_group_attempt(
                     )
                 )
             except Exception as exc:
+                # A paired row correction can still observe Cancel after the
+                # writers close. Record the cause without releasing ownership
+                # until Recover confirms that the new motion has stopped.
+                reason = exc.__cause__ if isinstance(exc.__cause__, _Cancelled) else exc
+                if isinstance(reason, _Cancelled):
+                    was_cancelled = True
+                    issue_all("cancelled", str(reason))
                 cleanup_errors.append(f"finalize_position: {exc}")
+                error = error or cleanup_errors[-1]
                 issue_all("cleanup_failed", cleanup_errors[-1])
             cleanup("restore_polling")
         if session is not None:

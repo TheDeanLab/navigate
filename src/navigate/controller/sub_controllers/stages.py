@@ -201,6 +201,16 @@ class StageController(GUIController):
             elif char == "d":
                 self.up_btn_handler(axis="x", large_step=False)()
 
+    def refresh_position_limits(self) -> None:
+        """Apply the active limit policy to existing entries without a move."""
+        widgets = self.view.get_widgets()
+        for axis in self.stage_axes:
+            entry = widgets[axis].widget
+            entry.min = self.position_min[axis] if self.stage_limits else float("-inf")
+            entry.max = self.position_max[axis] if self.stage_limits else float("inf")
+            if entry.get():
+                entry.refresh_validation()
+
     def initialize(self) -> None:
         """Initialize the Stage limits of steps and positions."""
         config = self.parent_controller.configuration_controller
@@ -219,14 +229,12 @@ class StageController(GUIController):
         # Get the minimum and maximum stage limits.
         self.position_min = config.get_stage_position_limits("_min")
         self.position_max = config.get_stage_position_limits("_max")
+        self.refresh_position_limits()
 
         widgets = self.view.get_widgets()
         step_dict = self.stage_setting_dict[config.microscope_name]
         step_settings = config.gui_setting.get("stage_movement", {})
         for axis in self.stage_axes:
-            # Set Stage Limits
-            widgets[axis].widget.min = self.position_min[axis]
-            widgets[axis].widget.max = self.position_max[axis]
             if axis == "x" or axis == "y":
                 step_axis = "xy"
             else:
@@ -385,9 +393,7 @@ class StageController(GUIController):
             if axis not in position:
                 continue
             self.widget_vals[axis].set(position[axis])
-            # validate position value if set through variable
-            if self.stage_limits:
-                widgets[axis].widget.trigger_focusout_validation()
+            widgets[axis].widget.refresh_validation()
             self.stage_setting_dict[axis] = position.get(axis, 0)
         self.show_verbose_info("Set stage position")
 
@@ -422,9 +428,9 @@ class StageController(GUIController):
             if key not in snapshot["positions"] or editing or self.event_id.get(axis):
                 continue
             value = snapshot["positions"][key]
-            # Do not run input validation: readbacks may legitimately be outside
-            # software movement limits, and must never turn into movement commands.
+            # Repaint the measured value without invoking edit history or moving.
             self.widget_vals[axis].set(value)
+            widget.refresh_validation()
             self.stage_setting_dict[axis] = value
         self._last_position_telemetry = snapshot
         self._position_refresh_received_at = time.monotonic()

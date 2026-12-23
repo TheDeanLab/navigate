@@ -12,6 +12,11 @@ from dataclasses import asdict, dataclass
 from numbers import Real
 from typing import Any
 
+
+class DCAMRestartRefused(RuntimeError):
+    """The shared DCAM runtime was left untouched before a restart."""
+
+
 QUEST_PROPERTIES = (
     "sensor_mode",
     "readout_speed",

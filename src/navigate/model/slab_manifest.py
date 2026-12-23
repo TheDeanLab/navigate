@@ -3,8 +3,8 @@
 
 """Versioned slab geometry and durable, conservative execution journals.
 
-Hashes protect metadata, frame identities and validity masks. Pixel chunks are
-checked for presence and expected size, not reread or hashed. These records do
+Hashes protect metadata, frame identities and validity masks. Compressed frames
+carry an additional decoded-pixel CRC checked on resume and read. These records do
 not qualify physical hardware or turn a raw-data checkpoint into safe execution.
 """
 
@@ -24,6 +24,7 @@ import numpy as np
 import zarr
 
 from navigate.model.frame_pipeline import FrameIssue, FrameReconciliation, FrameStream
+from navigate.model.slab_compression import FrameIntegrity, pixel_codec
 from navigate.model.sweep_contract import (
     CoordinatorOptions,
     SweepAttemptResult,
@@ -32,6 +33,7 @@ from navigate.model.sweep_contract import (
 )
 from navigate.tools.slab_calibration import SlabCalibration
 from navigate.tools.slab_geometry import Bounds3D, SlabPlan, SlabRequest, plan_slab
+from navigate.tools.slab_reconstruction import SweepTiming
 
 _SCHEMA = "navigate.slab_acquisition"
 _MAX_JSON_BYTES = 128 * 1024 * 1024
@@ -131,6 +133,13 @@ def plan_to_dict(plan: SlabPlan) -> dict[str, Any]:
     geometry = asdict(plan)
     del geometry["calibration"]
     del geometry["request"]
+    # Keep pre-interleaving plan hashes stable, including cancelled runs.
+    if plan.view_timings:
+        geometry["view_timings"] = {
+            name: timing.to_dict() for name, timing in plan.view_timings
+        }
+    else:
+        del geometry["view_timings"]
     request = asdict(plan.request)
     # Preserve phase-7/8 manifest identities for the original default schedule.
     # Optional phase-9 fields have exactly one canonical representation.
@@ -138,6 +147,7 @@ def plan_to_dict(plan: SlabPlan) -> dict[str, Any]:
         ("traversal", "unidirectional"),
         ("sweep_order", "channel_view_row"),
         ("view_groups", ()),
+        ("segment_frames", None),
     ):
         if request.get(name, default) == default:
             request.pop(name, None)
@@ -158,7 +168,18 @@ def plan_from_dict(value: Mapping[str, Any]) -> SlabPlan:
     calibration = SlabCalibration.from_dict(fields["calibration"])
     request_fields = dict(fields["request"])
     request_fields["bounds"] = Bounds3D(**request_fields["bounds"])
-    plan = plan_slab(calibration, SlabRequest(**request_fields))
+    geometry = fields["geometry"]
+    if not isinstance(geometry, Mapping) or not isinstance(
+        geometry.get("view_timings", {}), Mapping
+    ):
+        raise ValueError("Invalid slab geometry or camera timings")
+    timings = {
+        view: SweepTiming.from_dict(raw)
+        for view, raw in geometry.get("view_timings", {}).items()
+    }
+    plan = plan_slab(
+        calibration, SlabRequest(**request_fields), view_timings=timings or None
+    )
     if _canonical(plan_to_dict(plan)) != _canonical(fields):
         raise ValueError("Stored slab geometry differs from its calibration/request")
     return plan
@@ -195,6 +216,7 @@ class SlabProgress:
     saved_frames: int
     expected_frames: int
     status: str
+    telemetry: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         FrameStream(self.acquisition_id, self.sweep_id, self.attempt_id, "progress")
@@ -221,7 +243,10 @@ class SlabProgress:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a detached event payload suitable for the model event queue."""
-        return asdict(self)
+        event = asdict(self)
+        if self.telemetry is None:
+            event.pop("telemetry")
+        return event
 
 
 @dataclass(frozen=True)
@@ -343,11 +368,21 @@ class SlabManifest:
         """Return detached readbacks; absence is never treated as confirmation."""
         return json.loads(self.confirmed_context_json)
 
+    @property
+    def pixel_integrity(self) -> str:
+        """Describe the integrity policy encoded in the writer options."""
+        return "decoded_crc32" if self.options.compress_pixels else "not_hashed"
+
     def _identity(self) -> dict[str, Any]:
         return {
             "acquisition_id": self.acquisition_id,
             "plan": plan_to_dict(self.plan),
-            "options": asdict(self.options),
+            # Preserve the original identity of all uncompressed manifests.
+            "options": {
+                key: value
+                for key, value in asdict(self.options).items()
+                if key != "compress_pixels" or value
+            },
             "capabilities": [
                 {
                     key: value
@@ -374,7 +409,7 @@ class SlabManifest:
             "identity_hash": self.identity_hash,
             "attempts": [asdict(attempt) for attempt in self.attempts],
             "cancelled": self.cancelled,
-            "pixel_integrity": "not_hashed",
+            "pixel_integrity": self.pixel_integrity,
             "journal_file": "slab_journal.json",
         }
         return {"payload": payload, "sha256": _digest(payload)}
@@ -428,11 +463,7 @@ def load_slab_manifest(path: str | Path) -> SlabManifest:
         "manifest",
     )
     _version(fields["schema_version"])
-    if (
-        fields["schema"] != _SCHEMA
-        or fields["pixel_integrity"] != "not_hashed"
-        or fields["journal_file"] != "slab_journal.json"
-    ):
+    if fields["schema"] != _SCHEMA or fields["journal_file"] != "slab_journal.json":
         raise ValueError("Unsupported slab manifest schema or pixel integrity claim")
     if not isinstance(fields["cancelled"], bool):
         raise TypeError("Manifest cancellation must be boolean")
@@ -444,6 +475,8 @@ def load_slab_manifest(path: str | Path) -> SlabManifest:
         fields["requested_context"],
         fields["confirmed_context"],
     )
+    if fields["pixel_integrity"] != manifest.pixel_integrity:
+        raise ValueError("Unsupported slab manifest schema or pixel integrity claim")
     if manifest.identity_hash != fields["identity_hash"]:
         raise ValueError("Slab identity hash does not match")
     # Geometry is written once; only the smaller attempt journal is replaced
@@ -514,7 +547,13 @@ def _planned_groups(
             native_execution_groups,
         )
 
-        groups = native_execution_groups(plan)
+        limits = context.get("instrument", {}).get("motion", {})
+        groups = native_execution_groups(
+            plan,
+            max_rows=limits.get("max_native_rows", 8),
+            max_frames=limits.get("max_frames", 2**32 - 1),
+            paired=len(plan.view_timings) == 2,
+        )
         if context["native_raster_groups"] != [list(g) for g in groups]:
             raise ValueError("Native batch history differs from the frozen plan")
         return groups
@@ -594,9 +633,13 @@ def _checkpoint(path: Path, stream: FrameStream) -> tuple[bool, bool]:
 
 
 def _verify_complete(
-    path: Path, manifest: SlabManifest, attempt: ManifestAttempt
-) -> None:
-    """Verify saved identities, masks and pixel structure without reading pixels."""
+    path: Path,
+    manifest: SlabManifest,
+    attempt: ManifestAttempt,
+    *,
+    verify_pixels: bool = True,
+) -> tuple[FrameIntegrity, ...]:
+    """Verify storage and return CRCs for lazy reads. Resume checks all frames."""
     if _metadata_hashes(path) != attempt.metadata_hashes:
         raise ValueError("Attempt metadata integrity hash does not match")
     if _checkpoint(path, attempt.stream) != (True, True):
@@ -610,13 +653,9 @@ def _verify_complete(
         raise ValueError("Saved execution result differs from its manifest")
     index = attempt.sweep_index
     sweep = manifest.plan.sweeps[index]
-    positions = tuple(
-        dict.fromkeys(
-            (item.height_index, item.row_index) for item in manifest.plan.sweeps
-        )
-    )
+    positions = tuple(dict.fromkeys(item.position_key for item in manifest.plan.sweeps))
     channels = manifest.plan.request.channels
-    position = positions.index((sweep.height_index, sweep.row_index))
+    position = positions.index(sweep.position_key)
     channel = channels.index(sweep.channel)
     bounds = (len(positions), len(channels), 1, sweep.frame_count)
     expected_spec = SweepSpec(
@@ -639,6 +678,8 @@ def _verify_complete(
     # identity while requiring the explicit true flag for physical profiles.
     if isinstance(saved_sweep.get("capabilities"), dict):
         saved_sweep["capabilities"].setdefault("exposure_feedback_required", False)
+    if isinstance(saved_sweep.get("options"), dict):
+        saved_sweep["options"].setdefault("compress_pixels", False)
     if _canonical(saved_sweep) != _canonical(expected):
         raise ValueError(
             "Saved sweep geometry, settings or frame stream does not match"
@@ -673,6 +714,16 @@ def _verify_complete(
         or group.attrs["stream"] != asdict(attempt.stream)
     ):
         raise ValueError("Raw store layout differs from the acquisition plan")
+    compressed = manifest.options.compress_pixels
+    if (
+        tuple(pixels.chunks) != (1, 1, 1, 1, *sweep.view.shape)
+        or pixels.filters is not None
+        or pixels.order != "C"
+        or (pixels.compressor.get_config() if pixels.compressor is not None else None)
+        != (pixel_codec().get_config() if compressed else None)
+    ):
+        raise ValueError("Unsupported raw chunk layout or compression")
+    checks = []
     if not np.all(valid[position, 0, channel, :]):
         raise ValueError("Complete sweep contains invalid image destinations")
     frame_bytes = int(np.prod(sweep.view.shape)) * sweep.view.bytes_per_pixel
@@ -687,6 +738,7 @@ def _verify_complete(
             or record["frame_ordinal"] != ordinal
             or record["height_index"] != sweep.height_index
             or record["row_index"] != sweep.row_index
+            or record["segment_index"] != sweep.segment_index
             or record["view_id"] != sweep.view.view_id
             or record["channel_id"] != sweep.channel
             or record["destination"]
@@ -695,8 +747,38 @@ def _verify_complete(
         ):
             raise ValueError("Stored frame identity or planned coordinate differs")
         chunk = path / "pixels" / f"{position}.0.{channel}.{ordinal}.0.0"
-        if not chunk.is_file() or chunk.stat().st_size != frame_bytes:
+        if compressed:
+            if not isinstance(record.get("pixel_integrity"), dict):
+                raise ValueError("Missing compressed frame integrity record")
+            check = FrameIntegrity(**record["pixel_integrity"])
+            if verify_pixels:
+                check.decode(chunk, sweep.view.shape, np.dtype(pixels.dtype))
+            else:
+                check.check(chunk, frame_bytes)
+            checks.append(check)
+        elif not chunk.is_file() or chunk.stat().st_size != frame_bytes:
             raise ValueError("Complete sweep is missing a full pixel chunk")
+    return tuple(checks)
+
+
+def validate_pair_resume(manifest: SlabManifest) -> None:
+    """Only continue a cleanly closed, explicitly paired, partial acquisition."""
+    confirmed = manifest.confirmed_context
+    if (
+        not manifest.plan.view_timings
+        or manifest.requested_context.get("path_mode") != "interleaved"
+        or confirmed.get("paired_resume_version") != 1
+        or confirmed.get("simulation") is not False
+        or confirmed.get("scope_only") is not True
+        or any(c.simulation for c in manifest.capabilities)
+    ):
+        raise ValueError("Resume requires a matching physical paired run")
+    if any(a.result is None or a.result.cleanup_errors for a in manifest.attempts):
+        raise ValueError("Resume refused: interrupted or unresolved cleanup")
+    if len({a.sweep_index for a in manifest.attempts if a.execution_complete}) == len(
+        manifest.plan.sweeps
+    ):
+        raise ValueError("The paired run is already complete")
 
 
 class SlabManifestStore:
@@ -738,6 +820,7 @@ class SlabManifestStore:
         requested_context: Mapping[str, Any] | None = None,
         confirmed_context: Mapping[str, Any] | None = None,
         resume: bool = False,
+        allow_paired_resume: bool = False,
     ) -> SlabManifestStore:
         """Bind settings and validate existing completed attempts before motion."""
         expected = _new_manifest(
@@ -764,7 +847,9 @@ class SlabManifestStore:
                     "Resume plan, settings or acquisition identity changed"
                 )
             if any(not caps.simulation for caps in manifest.capabilities):
-                raise ValueError("Automatic physical slab resume is not qualified")
+                if not allow_paired_resume:
+                    raise ValueError("Automatic physical slab resume is not qualified")
+                validate_pair_resume(manifest)
             for attempt in manifest.attempts:
                 if attempt.result is None or attempt.result.cleanup_errors:
                     raise ValueError(

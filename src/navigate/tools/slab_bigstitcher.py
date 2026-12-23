@@ -276,6 +276,19 @@ def fiji_runtime(
     return jvms[0], jars
 
 
+def fiji_native_options(fiji: Path) -> tuple[str, ...]:
+    """Supply Fiji's bundled Blosc library path when starting Java via JPype."""
+    folder = {"linux": "linux64", "win32": "win64", "darwin": "macosx"}.get(
+        sys.platform
+    )
+    if folder is None:
+        return ()
+    native = fiji / "lib" / folder
+    if not native.is_dir():
+        return ()
+    return (f"-Djna.library.path={native}",)
+
+
 def clear_pairwise_results(data: Any) -> int:
     """Discard saved pair links before evaluating a new registration run.
 
@@ -325,6 +338,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     jpype.startJVM(
         str(jvm),
         "-Djava.awt.headless=true",
+        *fiji_native_options(fiji),
         f"-Xmx{args.heap_gb}g",
         f"-XX:ActiveProcessorCount={args.threads}",
         classpath=[str(p) for p in jars],

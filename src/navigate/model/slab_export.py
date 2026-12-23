@@ -181,12 +181,25 @@ def synthetic_reconstruction_profile(source: SavedSlab) -> ReconstructionProfile
             raise ValueError(
                 "Confirmed synthetic timing must cover every selected view"
             )
-    elif source.manifest.plan.request.view_groups:
+    elif source.manifest.plan.request.view_groups or source.manifest.plan.view_timings:
         raise ValueError(
             "Grouped acquisition requires confirmed per-view timing "
             "or an explicit profile"
         )
     timings = {}
+    planned = dict(source.manifest.plan.view_timings)
+    if planned:
+        for sweep, capability in zip(
+            source.manifest.plan.sweeps, source.manifest.capabilities
+        ):
+            settings = view_configs[sweep.view.view_id]
+            if (
+                not isinstance(settings, dict)
+                or settings.get("camera_id") != capability.camera_id
+            ):
+                raise ValueError(
+                    "Confirmed camera identity differs from the saved stream"
+                )
     for view, _ in keys:
         settings = config if view_configs is None else view_configs[view]
         if not isinstance(settings, dict) or not {
@@ -196,6 +209,17 @@ def synthetic_reconstruction_profile(source: SavedSlab) -> ReconstructionProfile
             raise ValueError(
                 "An explicit reconstruction profile is required for this source"
             )
+        if planned:
+            timing = SweepTiming.from_dict(settings.get("timing"))
+            if (
+                timing != planned[view]
+                or timing.provenance != "synthetic"
+                or timing.exposure_ns != settings["exposure_ns"]
+                or timing.row_interval_ns != settings["row_interval_ns"]
+            ):
+                raise ValueError("Confirmed camera timing differs from the saved plan")
+            timings[view] = timing
+            continue
         timings[view] = SweepTiming(
             exposure_ns=settings["exposure_ns"],
             row_interval_ns=settings["row_interval_ns"],
@@ -307,6 +331,15 @@ def _volume_description(
         "view_id": source.sweep.view.view_id,
         "channel_id": source.sweep.channel,
         "raw_shape_zyx": list(source.shape_zyx),
+        **(
+            {
+                "segment_sweep_indices": [
+                    part.attempt.sweep_index for part in source.segments
+                ]
+            }
+            if source.segments
+            else {}
+        ),
         "raw_dtype": source.dtype.str,
         "transform": transform.to_dict(),
         "grid": None if grid is None else grid.to_dict(),
@@ -507,6 +540,9 @@ def export_slab(
                     raise ValueError(
                         "Derived optical camera identity differs from acquired camera"
                     )
+        selected = source
+        if mode == "reconstructed":
+            source = replace(source, sweeps=source.reconstruction_sweeps())
         transforms, grids, descriptions = [], [], []
         total_bytes = 0
         for saved in source.sweeps:
@@ -595,7 +631,7 @@ def export_slab(
             "schema_version": 1,
             "format": format,
             "mode": mode,
-            "source": source.provenance(),
+            "source": selected.provenance(),
             "profile": profile.to_dict(),
             "derived_optics": (
                 None if derived_optics is None else derived_optics.to_dict()
@@ -604,12 +640,12 @@ def export_slab(
                 None if derived_optics is None else derived_optics.fingerprint
             ),
             "selected_sweep_indices": [
-                item.attempt.sweep_index for item in source.sweeps
+                item.attempt.sweep_index for item in selected.sweeps
             ],
             "excluded_sweep_indices": [
                 index
                 for index in available_indices
-                if index not in {item.attempt.sweep_index for item in source.sweeps}
+                if index not in {item.attempt.sweep_index for item in selected.sweeps}
             ],
             "volumes": descriptions,
             "raw_downsample_zyx": list(raw_downsample_zyx),
@@ -878,6 +914,7 @@ def _export_bdv(
             str(saved.sweep.sweep_id),
             saved.attempt.stream.attempt_id,
             provenance_json=json.dumps(description, allow_nan=False),
+            segment_index=saved.sweep.segment_index,
         )
         volume = BdvVolume(setup, dtype, read)
         factors = tuple(plan["raw_downsample_zyx"])

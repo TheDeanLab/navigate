@@ -141,6 +141,12 @@ Open this popup from :menuselection:`Stage Control --> Advanced Stage Parameters
 It is useful for configuring stage limits, stage home/offset values, and axis
 flip flags used to align microscope coordinate behavior.
 
+The minimum, maximum and home fields support 400 mm stages. Select
+:guilabel:`Update` to copy the current position into a field. The field
+can expand to show a larger readback. Use :guilabel:`Revert limits` to
+discard pending minimum, maximum and home edits without moving the stage.
+Saving or closing validates these fields together before applying them.
+
 For connected Zaber stages that support servo presets, an additional
 :guilabel:`Servo profiles` section shows LIVE tuning, stored startup tuning and
 comparison with an approved profile. Backup, approval and preset actions are

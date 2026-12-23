@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import threading
 import time
 from collections.abc import Mapping
@@ -44,6 +45,18 @@ def _snapshot(value: Any) -> Any:
 
 def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _simulated_settings(config: SyntheticSweepConfig) -> dict[str, Any]:
+    """Preserve the exact legacy context when optional path bindings are absent."""
+    fields = asdict(config)
+    if config.timing is None:
+        fields.pop("timing")
+    else:
+        fields["timing"] = config.timing.to_dict()
+    if config.camera_id is None:
+        fields.pop("camera_id")
+    return fields
 
 
 def _bind_stage_limits(value: dict[str, Any], current: dict[str, Any]) -> None:
@@ -93,6 +106,33 @@ def _read_calibration(value: Mapping[str, Any]) -> SlabCalibration:
     return SlabCalibration.from_dict(calibration_data)
 
 
+def _pair_storage(
+    plan: SlabPlan, settings: Mapping[str, Any]
+) -> tuple[int | None, str | None]:
+    """Check the raw pixel budget on the selected filesystem before new runs."""
+    if not (
+        settings.get("backend") == "physical"
+        and plan.view_timings
+        and settings.get("output_directory")
+    ):
+        return None, None
+    root = Path(settings["output_directory"])
+    while not root.exists() and root.parent != root:
+        root = root.parent
+    try:
+        free = shutil.disk_usage(root).free
+    except OSError as error:
+        return None, f"Cannot check free space on {root}: {error}"
+    # Prior attempts still occupy space, but verified completed groups need
+    # no new pixels. Never charge a resumed job for the entire volume again.
+    if not settings.get("resume") and free < plan.total_bytes:
+        return free, (
+            f"Raw paired images need {plan.total_bytes/1e9:.2f} GB plus metadata. "
+            f"Only {free/1e9:.2f} GB free on {root}."
+        )
+    return free, None
+
+
 def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
     """Read calibration on the worker and validate the entire request."""
     value = _snapshot(dict(settings))
@@ -111,6 +151,8 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         raise TypeError("Native row wiring confirmation must be boolean")
     if type(value.get("resume", False)) is not bool:
         raise ValueError("Resume must be boolean")
+    if type(value.get("compress_pixels", False)) is not bool:
+        raise TypeError("Pixel compression must be boolean")
     if type(value.get("save_neuroglancer", True)) is not bool:
         raise ValueError("Save Neuroglancer visualization must be boolean")
     if type(value.get("create_bigstitcher_project", False)) is not bool:
@@ -170,9 +212,37 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         raise ValueError("Explicit height list must not be empty")
     request_data["bounds"] = Bounds3D(**request_data["bounds"])
     request = SlabRequest(**request_data)
-    plan = plan_slab(calibration, request)
+    path_settings = {}
+    if "path_mode" in value:
+        from navigate.config.slab_instrument import SlabInstrument
+        from navigate.model.slab_interleaving import compile_path_plan
+
+        if value["backend"] == "physical":
+            if settling != 2000:
+                raise ValueError("Set velocity settling to 2000 ms for the Quest pair")
+        instrument = SlabInstrument.from_dict(value.get("instrument", {}))
+        plan, point = compile_path_plan(
+            calibration,
+            request,
+            instrument,
+            value["path_mode"],
+            exposure,
+            optical_geometry,
+            physical=value["backend"] == "physical",
+            native=value.get("scan_execution") == "native",
+        )
+        request = plan.request
+        path_settings = {
+            "path_mode": value["path_mode"],
+            "instrument": instrument.to_dict(),
+            "instrument_fingerprint": instrument.fingerprint,
+            "operating_point": point,
+        }
+    else:
+        plan = plan_slab(calibration, request)
     output = value.get("output_directory", "").strip()
     normalized: dict[str, Any] = {
+        **path_settings,
         "schema_version": 1,
         "calibration_path": path,
         "calibration": calibration.to_dict(),
@@ -191,6 +261,7 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         "request_id": value["request_id"],
         "acquisition_id": value.get("acquisition_id") or str(uuid4()),
         "optical_geometry": optical_geometry,
+        "compress_pixels": value.get("compress_pixels", False),
         "save_neuroglancer": value.get("save_neuroglancer", True),
         "create_bigstitcher_project": value.get("create_bigstitcher_project", False),
     }
@@ -206,6 +277,8 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         if not output:
             raise ValueError("Choose the existing slab directory to resume")
         manifest = load_slab_manifest(normalized["output_directory"])
+        if normalized["compress_pixels"] != manifest.options.compress_pixels:
+            raise ValueError("Resume requires the original Zarr compression setting")
         if manifest.plan != plan:
             raise ValueError("Resume geometry differs from the saved slab plan")
         acquisition_id = value.get("acquisition_id")
@@ -226,8 +299,12 @@ def _summary(plan: SlabPlan) -> dict[str, Any]:
         {
             "sweep_count": len(plan.sweeps),
             "pass_count": len(groups),
-            "simultaneous_group_count": sum(len(group) > 1 for group in groups),
-            "max_simultaneous_cameras": max(map(len, groups)),
+            "simultaneous_group_count": (
+                0 if plan.view_timings else sum(len(group) > 1 for group in groups)
+            ),
+            "max_simultaneous_cameras": (
+                1 if plan.view_timings else max(map(len, groups))
+            ),
             "traversal": plan.request.traversal,
             "sweep_order": plan.request.sweep_order,
             "view_groups": plan.request.view_groups,
@@ -252,6 +329,14 @@ def _summary(plan: SlabPlan) -> dict[str, Any]:
                     "sweep_id": sweep.sweep_id,
                     "height_index": sweep.height_index,
                     "row_index": sweep.row_index,
+                    **(
+                        {
+                            "segment_index": sweep.segment_index,
+                            "segment_count": sweep.segment_count,
+                        }
+                        if hasattr(sweep, "segment_count")
+                        else {}
+                    ),
                     "view_id": sweep.view.view_id,
                     "channel": sweep.channel,
                     "fast_start_um": sweep.fast_start_um,
@@ -504,6 +589,15 @@ class SlabAcquisitionService:
             message="Readback cleanup requires recovery before further acquisition",
         )
 
+    def _installed(self, settings: Mapping[str, Any]) -> dict[str, Any]:
+        """Select the installed profile, independently of caller-supplied routes."""
+        if self._instrument_configuration is None:
+            raise ValueError("Select a version-2 camera path profile")
+        current = self._instrument_configuration()
+        if "path_mode" in settings and current.get("pair_profile") is not None:
+            return {**current, "profile": current["pair_profile"]}
+        return current
+
     def preview(self, settings: Mapping[str, Any]) -> dict[str, Any]:
         """Freeze geometry and settings without moving, arming, or creating output."""
         with self._lock:
@@ -517,6 +611,26 @@ class SlabAcquisitionService:
             self._plan = None
             self._execution_allowed = False
             requested = _snapshot(dict(settings))
+            if "path_mode" in requested:
+                if requested.get("backend") == "physical":
+                    if "instrument" in requested or not self._instrument_configuration:
+                        raise ValueError(
+                            "Caller-supplied profiles are synthetic only. Install the Quest pair on the microscope."
+                        )
+                    if (
+                        requested.get("scope_only") is not True
+                        or requested.get("native_sync_confirmed") is not True
+                    ):
+                        raise ValueError(
+                            "Confirm scope-only illumination and Tiger row-SYNC wiring before physical pairing"
+                        )
+                elif "instrument" not in requested:
+                    requested["instrument"] = self._installed(requested)["profile"]
+            elif (
+                isinstance(requested.get("instrument"), dict)
+                and requested["instrument"].get("schema_version") == 2
+            ):
+                raise ValueError("A dual-path profile requires an explicit path_mode")
             configured_profile = (
                 requested.get("backend") == "physical"
                 and self._physical_backend_factory is not None
@@ -530,9 +644,14 @@ class SlabAcquisitionService:
                     raise ValueError(
                         "Configure the microscope's continuous_slab instrument profile first"
                     )
-                current = self._instrument_configuration()
+                current = self._installed(requested)
                 owner = current["microscope"]
                 instrument = SlabInstrument.from_dict(current["profile"])
+                if "path_mode" in requested:
+                    instrument.require_quest_pair()
+                    requested["instrument"] = instrument.to_dict()
+                else:
+                    instrument.require_physical()
                 _bind_stage_limits(requested, current)
                 # Resolve normal-distance requests and encoder-grid rounding
                 # before selecting a qualified mechanical operating point.
@@ -548,7 +667,10 @@ class SlabAcquisitionService:
             normalized, plan = _normalize(requested)
             normalized["scope_only"] = requested.get("scope_only") is True
             if instrument is not None:
-                if normalized.get("optical_geometry") is not None:
+                if (
+                    "path_mode" not in normalized
+                    and normalized.get("optical_geometry") is not None
+                ):
                     selected_views = {s.view.view_id for s in plan.sweeps}
                     serial = instrument.to_dict()["camera"]["serial_number"]
                     for view in normalized["optical_geometry"]["views"]:
@@ -611,14 +733,35 @@ class SlabAcquisitionService:
                             request_id=normalized["request_id"],
                         )
                         raise
+            free, storage_error = _pair_storage(plan, normalized)
+            if storage_error:
+                blockers.append(storage_error)
             self._execution_allowed = not blockers
             self._settings = normalized
             self._plan = plan
             preview = _summary(plan)
+            if free is not None:
+                preview["free_bytes"] = free
+            if plan.view_timings:
+                from navigate.config.slab_instrument import SlabInstrument
+                from navigate.model.slab_interleaving import timing_report
+
+                preview["camera_schedule"] = timing_report(
+                    plan,
+                    normalized["path_mode"],
+                    SlabInstrument.from_dict(normalized["instrument"]),
+                )
+                preview["interleaved_pass_count"] = (
+                    preview["pass_count"]
+                    if normalized["path_mode"] == "interleaved"
+                    else 0
+                )
             if normalized.get("scan_execution") == "native":
                 preview["native_raster_execution_enabled"] = not blockers
                 if not blockers:
                     preview["pass_count"] = len(backend.execution_groups(plan))
+                    if normalized.get("path_mode") == "interleaved":
+                        preview["interleaved_pass_count"] = preview["pass_count"]
             preview.update(
                 normalized_settings=_snapshot(normalized),
                 execution_allowed=not blockers,
@@ -639,16 +782,14 @@ class SlabAcquisitionService:
                 or settings.get("scope_only") is not True
             ):
                 raise ValueError("Physical slab acquisition remains unqualified")
-            if settings["resume"]:
+            if settings["resume"] and settings.get("path_mode") != "interleaved":
                 raise ValueError(
                     "Physical resume remains unqualified; choose a new run folder"
                 )
             from navigate.model.sweep_coordinator import threaded_sweep_writer
 
             current = (
-                self._instrument_configuration()
-                if self._instrument_configuration
-                else None
+                self._installed(settings) if self._instrument_configuration else None
             )
             if (
                 current is None
@@ -660,6 +801,12 @@ class SlabAcquisitionService:
             ):
                 raise ValueError("Instrument configuration changed; preview again")
             backend = self._physical_backend_factory(settings)
+            if settings["resume"]:
+                from navigate.model.slab_manifest import validate_pair_resume
+
+                saved = load_slab_manifest(settings["output_directory"])
+                validate_pair_resume(saved)
+                backend.restore_resume_windows(saved.confirmed_context)
             frozen_identity = settings.get("resolved_instrument_fingerprint")
             if (
                 frozen_identity is not None
@@ -683,14 +830,28 @@ class SlabAcquisitionService:
                     + abs(plan.sweeps[g[-1]].slow_um - plan.sweeps[g[0]].slow_um) / 100
                     for g in groups
                 )
+            elif plan.view_timings:
+                # The Tiger returns to the start even for a single line.
+                # Both camera tasks remain armed until that return is idle.
+                # Budget a return at imaging speed, as for a native row.
+                # The fixed cleanup allowance alone cannot cover long lines.
+                duration *= 2
+            paired = len(plan.view_timings) == 2
+            compress_pixels = settings.get("compress_pixels", False)
+            # Give each compressed stream headroom for transient storage stalls.
+            # Poll both cameras frequently while draining a backlog. The pool
+            # owns the queued frames, so the writer needs no second pixel copy.
+            ring, pool = (16, 10) if paired else (32, 16)
+            buffered_pair = paired and compress_pixels
+            if buffered_pair:
+                ring, pool = 32, 64
             options = CoordinatorOptions(
-                ring_capacity=32,
-                # Qualified at 75 Hz with full-resolution Quest 2 frames.
-                # Native rows share this pool; allocation does not grow with
-                # strip length. The combined camera/pool budget stays enforced.
-                pool_capacity=16,
-                writer_capacity=16,
-                max_buffer_bytes=1024 * 1024 * 1024,
+                compress_pixels=compress_pixels,
+                ring_capacity=ring,
+                pool_capacity=pool,
+                writer_capacity=pool,
+                max_batch_frames=4 if buffered_pair else 64,
+                max_buffer_bytes=(4 if buffered_pair else 1) * 1024**3,
                 sweep_timeout_ns=max(60_000_000_000, ceil((duration + 30) * 1e9)),
                 drain_timeout_ns=30_000_000_000,
                 writer_close_timeout_s=30.0,
@@ -704,7 +865,30 @@ class SlabAcquisitionService:
         config = SyntheticSweepConfig(
             exposure_ns=round(settings["exposure_time_ms"] * 1e6)
         )
-        if plan.request.view_groups and self._backend_factory is SyntheticSweepBackend:
+        if plan.view_timings:
+            from navigate.config.slab_instrument import SlabInstrument
+            from navigate.model.synthetic_multiview import SyntheticMultiViewBackend
+
+            if self._backend_factory is not SyntheticSweepBackend:
+                raise ValueError("Timed camera paths require the multiview simulator")
+            instrument = SlabInstrument.from_dict(settings["instrument"])
+            timings = dict(plan.view_timings)
+            backend = SyntheticMultiViewBackend(
+                config,
+                view_configs={
+                    path["view_id"]: replace(
+                        config,
+                        timing=timings[path["view_id"]],
+                        camera_id=path["camera"]["serial_number"],
+                    )
+                    for path in instrument.paths_for(settings["path_mode"])
+                },
+                retain_stage_position=True,
+                retain_diagnostics=False,
+            )
+        elif (
+            plan.request.view_groups and self._backend_factory is SyntheticSweepBackend
+        ):
             from navigate.model.synthetic_multiview import SyntheticMultiViewBackend
 
             backend = SyntheticMultiViewBackend(config, retain_stage_position=True)
@@ -721,8 +905,15 @@ class SlabAcquisitionService:
             for sweep in plan.sweeps
         )
         options = CoordinatorOptions(
-            sweep_timeout_ns=max(60_000_000_000, ceil((duration + 10) * 1e9))
+            compress_pixels=settings.get("compress_pixels", False),
+            sweep_timeout_ns=max(60_000_000_000, ceil((duration + 10) * 1e9)),
         )
+        if plan.view_timings:
+            # Two 4096 x 2304 uint16 cameras fit the shared budget with
+            # four ring and four staging slots each. Virtual writes are synchronous.
+            options = replace(
+                options, ring_capacity=4, pool_capacity=4, writer_capacity=4
+            )
         return backend, SweepCoordinator(backend, options)
 
     def start(self, settings: Mapping[str, Any]) -> dict[str, Any]:
@@ -750,6 +941,9 @@ class SlabAcquisitionService:
                 raise FileExistsError(
                     "Slab output exists; choose resume or a new directory"
                 )
+            _, storage_error = _pair_storage(plan, frozen)
+            if storage_error:
+                raise ValueError(storage_error)
             from uuid import uuid4
             from navigate.model.slab_preview import SlabPreviewPublisher
 
@@ -804,6 +998,23 @@ class SlabAcquisitionService:
     ) -> None:
         previous: tuple[str, int, str] | None = None
         last_event = 0.0
+        # Filesystem queries may block on an external volume. Neither the
+        # camera drain loop nor the Tk event loop waits on this sampler.
+        stop_space = threading.Event()
+        free_bytes: int | None = None
+        total_frames = plan.total_frames
+
+        def watch_storage() -> None:
+            nonlocal free_bytes
+            root = Path(settings["output_directory"])
+            while not stop_space.is_set():
+                try:
+                    free_bytes = shutil.disk_usage(
+                        root if root.exists() else root.parent
+                    ).free
+                except OSError:
+                    free_bytes = None
+                stop_space.wait(2)
 
         def progress(value: SlabProgress) -> None:
             nonlocal previous, last_event
@@ -811,6 +1022,15 @@ class SlabAcquisitionService:
             now = time.monotonic()
             if key != previous or now - last_event >= 0.1:
                 fields = value.to_dict()
+                if value.telemetry is not None:
+                    live = fields["telemetry"]
+                    live["free_bytes"] = free_bytes
+                    remaining = (
+                        total_frames - live["completed_frames"] - sum(live["cameras"])
+                    )
+                    live["imaging_seconds_left"] = max(0, remaining) / (
+                        len(live["cameras"]) * plan.sampling.frame_rate_hz
+                    )
                 fields["sweep_status"] = fields.pop("status")
                 self._publish(self._payload("acquire", "progress", **fields))
                 previous, last_event = key, now
@@ -845,6 +1065,14 @@ class SlabAcquisitionService:
             requested["optical_geometry"] = _snapshot(settings["optical_geometry"])
         if settings.get("scan_execution") == "native":
             requested["scan_execution"] = "native"
+        if plan.view_timings:
+            for key in (
+                "path_mode",
+                "instrument",
+                "instrument_fingerprint",
+                "operating_point",
+            ):
+                requested[key] = settings[key]
         if settings["backend"] == "physical":
             # Absent/zero retains the identity of earlier zero-settling runs.
             if settings.get("settling_time_ms", 0):
@@ -866,7 +1094,7 @@ class SlabAcquisitionService:
         try:
             confirmed.update(
                 {
-                    "synthetic_config": asdict(backend.config),
+                    "synthetic_config": _simulated_settings(backend.config),
                     "physical_camera_settings_confirmed": False,
                 }
                 if simulation
@@ -882,9 +1110,15 @@ class SlabAcquisitionService:
                     backend, "configuration_for", lambda _view: backend.config
                 )
                 confirmed["synthetic_view_configs"] = {
-                    sweep.view.view_id: asdict(configuration_for(sweep.view.view_id))
+                    sweep.view.view_id: _simulated_settings(
+                        configuration_for(sweep.view.view_id)
+                    )
                     for sweep in plan.sweeps
                 }
+            if getattr(backend, "physical_interleaved", False):
+                threading.Thread(
+                    target=watch_storage, name="slab-storage", daemon=True
+                ).start()
             result = coordinator.run_slab(
                 plan,
                 settings["output_directory"],
@@ -913,6 +1147,8 @@ class SlabAcquisitionService:
             recovery_required = any(
                 attempt.cleanup_errors for attempt in result.attempts
             )
+            if status == "cancelled" and recovery_required:
+                error = "Slab cancelled"
             device_cleanup = {
                 "inhibit_outputs",
                 "stop_stage",
@@ -935,6 +1171,7 @@ class SlabAcquisitionService:
         except Exception as exc:  # noqa: BLE001 - retain any failed worker outcome
             error = str(exc)
         finally:
+            stop_space.set()
             if (
                 not simulation
                 and backend.sessions

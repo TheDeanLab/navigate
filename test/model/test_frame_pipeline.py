@@ -606,3 +606,35 @@ def test_required_exposure_feedback_is_preserved_in_checkpoint(stream):
     )
     assert report.ready_for_checkpoint
     assert report.exposure_events == report.expected_exposure_events == 2
+
+
+@pytest.mark.parametrize("fault", ["receipt", "write", "destination", "none"])
+def test_indexed_frame_retirement_protects_identity(
+    stream: FrameStream, fault: str
+) -> None:
+    ledger = FrameLedger(stream, 3, indexed_planes=True)
+    first = receive_and_write(ledger, stream, 2)
+    assert not ledger._received and not ledger._records and not ledger._destinations
+    if fault == "receipt":
+        with pytest.raises(FrameIntegrityError, match="received twice"):
+            ledger.receive(FrameBatch((first[0].receipt,), camera_count=2))
+    elif fault == "write":
+        with pytest.raises(FrameIntegrityError, match="acknowledgement"):
+            ledger.mark_written(first[0])
+    else:
+        item = receipt(stream, 2)
+        ledger.receive(FrameBatch((item,), camera_count=3))
+        if fault == "destination":
+            with pytest.raises(FrameIntegrityError, match="ordinal"):
+                ledger.record(item, first[0].destination, view_id="v", channel_id="c")
+        else:
+            ledger.mark_written(
+                ledger.record(
+                    item, FrameDestination(7, 0, 0, 2), view_id="v", channel_id="c"
+                )
+            )
+            result = ledger.reconcile(
+                position_events=3, frame_launches=3, camera_frames=3
+            )
+            assert result.ready_for_checkpoint and result.written_ordinals == (0, 1, 2)
+            assert result.received_frames == result.written_frames == 3

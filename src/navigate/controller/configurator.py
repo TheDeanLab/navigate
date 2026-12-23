@@ -118,6 +118,7 @@ class Configurator:
             logger.exception("Failed to apply GUI theme in configurator.")
         self.view = ConfigurationAssistantWindow(root)
         self.slab_profiles: dict[str, dict] = {}
+        self.slab_pair_profiles: dict[str, dict] = {}
         self.slab_optics: dict[str, dict] = {}
         self.microscope_id = 1
         self.microscope_buttons: dict[str, ttk.Radiobutton] = {}
@@ -205,6 +206,7 @@ class Configurator:
         self.device_settings.clear()
         self.microscope_devices.clear()
         self.slab_profiles.clear()
+        self.slab_pair_profiles.clear()
         self.slab_optics.clear()
         self.value_variables.clear()
         self.collection_rows.clear()
@@ -248,6 +250,11 @@ class Configurator:
                     SlabInstrument.from_dict(microscope["continuous_slab"])
                 if (
                     isinstance(microscope, dict)
+                    and "continuous_slab_pair" in microscope
+                ):
+                    SlabInstrument.from_pair_dict(microscope["continuous_slab_pair"])
+                if (
+                    isinstance(microscope, dict)
                     and "slab_optical_geometry" in microscope
                 ):
                     OpticalGeometryDocument.from_dict(
@@ -289,6 +296,7 @@ class Configurator:
         self.device_settings.clear()
         self.microscope_devices.clear()
         self.slab_profiles.clear()
+        self.slab_pair_profiles.clear()
         self.slab_optics.clear()
         self.value_variables.clear()
         self.collection_rows.clear()
@@ -310,6 +318,12 @@ class Configurator:
             self.slab_profiles[microscope_name] = SlabInstrument.from_dict(
                 configuration["continuous_slab"]
             ).to_dict()
+        if "continuous_slab_pair" in configuration:
+            from navigate.config.slab_instrument import SlabInstrument
+
+            self.slab_pair_profiles[microscope_name] = SlabInstrument.from_pair_dict(
+                configuration["continuous_slab_pair"]
+            ).to_dict()
         if "slab_optical_geometry" in configuration:
             from navigate.tools.slab_optical_geometry import OpticalGeometryDocument
 
@@ -317,7 +331,11 @@ class Configurator:
                 configuration["slab_optical_geometry"]
             ).to_dict()
         for category, category_config in configuration.items():
-            if category in ("continuous_slab", "slab_optical_geometry"):
+            if category in (
+                "continuous_slab",
+                "continuous_slab_pair",
+                "slab_optical_geometry",
+            ):
                 continue
             if category == "stage" and isinstance(category_config, dict):
                 for hardware in category_config.get("hardware", []):
@@ -639,6 +657,10 @@ class Configurator:
             )
             if old_name in self.slab_profiles:
                 self.slab_profiles[new_name] = self.slab_profiles.pop(old_name)
+            if old_name in self.slab_pair_profiles:
+                self.slab_pair_profiles[new_name] = self.slab_pair_profiles.pop(
+                    old_name
+                )
             if old_name in self.slab_optics:
                 self.slab_optics[new_name] = self.slab_optics.pop(old_name)
             if self.displayed_microscope_name == old_name:
@@ -656,6 +678,7 @@ class Configurator:
         self.microscope_buttons.pop(name).destroy()
         self.microscope_devices.pop(name, None)
         self.slab_profiles.pop(name, None)
+        self.slab_pair_profiles.pop(name, None)
         self.slab_optics.pop(name, None)
         if self.selected_microscope.get() == name:
             self.selected_microscope.set(next(iter(self.microscope_buttons), ""))
@@ -1062,6 +1085,12 @@ class Configurator:
 
                 microscope["continuous_slab"] = SlabInstrument.from_dict(
                     self.slab_profiles[microscope_name]
+                ).to_dict()
+            if microscope_name in self.slab_pair_profiles:
+                from navigate.config.slab_instrument import SlabInstrument
+
+                microscope["continuous_slab_pair"] = SlabInstrument.from_pair_dict(
+                    self.slab_pair_profiles[microscope_name]
                 ).to_dict()
             if microscope_name in self.slab_optics:
                 from navigate.tools.slab_optical_geometry import OpticalGeometryDocument

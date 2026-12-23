@@ -436,6 +436,40 @@ scope-only profile described above. It does not establish optical calibration,
 independent illumination inhibition or qualification of other instruments;
 those acceptance requirements remain in ``QUEST_SLAB_QUALIFICATION.rst``.
 
+Choose lossless compression
+---------------------------
+
+Open :menuselection:`Window --> Continuous Slab`, select the :guilabel:`Data`
+tab and choose :guilabel:`Compress Zarr images during acquisition`. This
+optional setting starts off. It stays with the experiment when you close
+the popup. Save the experiment to reuse the setting in a later session.
+
+1. Choose compression before :guilabel:`Preview`. Changing it requires a new
+   preview. Leave enough space for the full uncompressed estimate plus
+   metadata. Savings depend on the specimen, camera noise and exposure.
+2. Run a short test with representative images. For a long strip, check that
+   the pending writes stay below capacity and the disk keeps up beyond its
+   initial cache. The paired dashboard reports raw and compressed pixel
+   rates in MB/s. These count frames acknowledged by the writer. The operating
+   system may still have pending disk writes.
+3. Keep the same setting if you resume. Choosing a different setting requires
+   a new run folder.
+
+The writer uses lossless Blosc LZ4 at level 1 with bitshuffle and one Zarr v2
+chunk per full frame. The camera format, frame order and calibration stay
+unchanged. The writer stores the compressed byte count and a CRC-32 checksum
+of the original pixel bytes in each frame record. It publishes the validity
+flag last. Frame records and masks remain independently readable.
+Compression supports frames up to 128 MiB each.
+
+For physical interleaved scans with compression, each camera has 32 capture
+slots and 64 staging slots. At 4096 × 2304 pixels and 16 bits per pixel the
+two cameras use 3.375 GiB of pixel buffers, within a combined 4 GiB budget.
+Allow additional memory for the application, codecs and operating system.
+These fixed buffers absorb brief stalls. Sustained slow writes can still
+stop the scan. If a camera risks overwriting an unread frame, Navigate
+stops the run and records the incomplete attempt.
+
 Saved data and resume
 ---------------------
 
@@ -450,8 +484,10 @@ preview the same calibration, geometry, timing, channels and exposure. Resume
 retains the acquisition identity and validates the stored plan/settings,
 metadata hashes, masks, frame records, and pixel-chunk structure. It skips only
 fully checkpointed, execution-complete sweeps and uses a new attempt identifier
-for a cleanly stopped incomplete sweep. It does not hash all pixel contents or
-provide detection of arbitrary pixel corruption.
+for a cleanly stopped incomplete sweep. For compressed data, resume also
+decodes and checks every completed frame against its checksum before new
+motion. This can take time on large acquisitions. Uncompressed data retain
+the original file-size checks without per-frame checksums.
 
 For simultaneous views, the journal reserves and completes all members in one
 atomic update. A retry repeats the entire group with a new shared attempt ID.

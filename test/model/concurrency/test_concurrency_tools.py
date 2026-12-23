@@ -518,13 +518,18 @@ def test_attribute_access():
     p = ObjectInSubprocess(DummyClass, "attribute", x=4)
     assert p.x == 4
     assert getattr(p, "arg_0") == "attribute"
-    try:
+    with pytest.raises(AttributeError, match="z"):
         p.z
-        del p
-    except Exception as e:  # Get __this__ specific error
-        print("Expected attribute error handled by parent process:\n ", e)
-    else:
-        raise AssertionError("Did not get the error we expected")
+    assert not hasattr(p, "z")
+    assert getattr(p, "z", 12) == 12
+    assert p.x == 4
+
+
+def test_missing_attribute_releases_resource_lock() -> None:
+    """A failed lookup must release the proxy before the next call."""
+    p = ObjectInSubprocess(DummyClass, with_lock=True)
+    assert not hasattr(p, "missing")
+    assert not p._.resource_lock.locked()
 
 
 def test_printing_in_child_processes():
@@ -548,13 +553,7 @@ def test_printing_in_child_processes():
 
 def test_setting_attribute_of_object_in_subprocess():
     p = ObjectInSubprocess(DummyClass)
-    try:
-        hasattr(p, "z")
-    except Exception:
-        pass
-    else:
-        # We already have z
-        assert False
+    assert not hasattr(p, "z")
     p.z = 10
     assert hasattr(p, "z")
     assert p.z == 10

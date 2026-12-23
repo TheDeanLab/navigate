@@ -46,6 +46,7 @@ HELP = {
     "acquisition_id": "Leave blank to generate a unique ID. An existing run keeps its original ID.",
     "scope_only": "Disconnect both lasers. For the optional paired scope test, use CH1 for A (P0.1), CH2 for A Timing Out 3, CH3 for B (PFI5), and CH4 for B Timing Out 3. Keep both Timing Out 2 signals low.",
     "save_neuroglancer": "Save a local viewer package with per-view placement and timing after a complete acquisition.",
+    "compress_pixels": "Save full-resolution pixels losslessly in one Zarr chunk per frame. Savings vary with image content. Test throughput at your target rate before a long scan.",
     "create_bigstitcher_project": "Create a relative-path XML project using the existing Zarr pixels. Keep the project and the raw data together.",
     "scan_execution": "Independent rows start separately. Native raster groups uniform rows per height. Paired batches restart both cameras together and require row SYNC.",
     "native_sync_confirmed": "Confirm Tiger SYNC reaches the NI row input. The physical pair checks both edges even for one independent row.",

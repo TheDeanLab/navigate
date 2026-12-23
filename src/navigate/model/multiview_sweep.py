@@ -230,6 +230,7 @@ class _Capture:
     reconciliation: FrameReconciliation | None = None
     received: int = 0
     saved: int = 0
+    encoded_bytes: int | None = None
     drain_failed: bool = False
 
 
@@ -239,7 +240,7 @@ class _PairProgress:
     def __init__(self, captures: list[_Capture]) -> None:
         self.captures = captures
         self.pools = {id(c.pool): c.pool for c in captures}
-        self.previous: tuple[float, list[int], int] | None = None
+        self.previous: tuple[float, list[int], int, int] | None = None
         self.next_update = 0.0
 
     def sample(self, session: Any, stamp: float) -> tuple[_Capture, dict[str, Any]]:
@@ -268,15 +269,18 @@ class _PairProgress:
             staging=sum(p.outstanding for p in self.pools.values()),
             capacity=sum(p.capacity for p in self.pools.values()),
         )
+        encoded = sum(c.encoded_bytes or 0 for c in self.captures)
         if self.previous:
-            then, counts, written = self.previous
+            then, counts, written, last_encoded = self.previous
             dt = stamp - then
             if dt > 0:
                 data.update(
                     fps=[(a - b) / dt for a, b in zip(frames, counts)],
                     bytes_per_second=(size - written) / dt,
                 )
-        self.previous = (stamp, frames, size)
+                if any(c.encoded_bytes is not None for c in self.captures):
+                    data["encoded_bytes_per_second"] = (encoded - last_encoded) / dt
+        self.previous = (stamp, frames, size, encoded)
         self.next_update = stamp + 0.5
         return self.captures[width * row], data
 
@@ -483,6 +487,7 @@ def run_group_attempt(
         if capture.writer is None:
             return
         value = capture.writer.poll()
+        capture.encoded_bytes = value.encoded_bytes
         for issue in value.issues:
             capture.ledger.report_issue(issue)
         for record in value.records:

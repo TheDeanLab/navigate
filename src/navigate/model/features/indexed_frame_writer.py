@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import zlib
 from dataclasses import asdict, replace
 from numbers import Integral
 from pathlib import Path
@@ -25,6 +26,7 @@ import zarr
 from numcodecs import VLenUTF8
 from zarr.storage import DirectoryStore
 
+from navigate.model.slab_compression import MAX_PLANE_BYTES, FrameIntegrity, pixel_codec
 from navigate.model.frame_pipeline import (
     FrameCheckpoint,
     FrameDestination,
@@ -50,6 +52,8 @@ class IndexedFrameWriter:
         Confirmed camera image shape in row, column order.
     dtype : str or numpy.dtype
         Confirmed native pixel dtype. Frames are never implicitly converted.
+    compress_pixels : bool, optional
+        Use lossless full-plane Blosc LZ4 with bitshuffle and per-frame CRCs.
 
     Notes
     -----
@@ -70,6 +74,8 @@ class IndexedFrameWriter:
         bounds: tuple[int, int, int, int],
         image_shape: tuple[int, int],
         dtype: str | np.dtype,
+        *,
+        compress_pixels: bool = False,
     ) -> None:
         if not isinstance(stream, FrameStream):
             raise TypeError("stream must be a FrameStream")
@@ -78,6 +84,17 @@ class IndexedFrameWriter:
         self.dtype = np.dtype(dtype)
         if self.dtype.kind not in "uif":
             raise ValueError("Pixel dtype must be an integer or floating-point type")
+        if type(compress_pixels) is not bool:
+            raise TypeError("Pixel compression must be boolean")
+        if (
+            compress_pixels
+            and self.image_shape[0] * self.image_shape[1] * self.dtype.itemsize
+            > MAX_PLANE_BYTES
+        ):
+            raise ValueError("Frame exceeds the compressed decode limit")
+        self.compress_pixels = compress_pixels
+        #: Compressed pixel payload accepted by Zarr, excluding metadata.
+        self.encoded_bytes = 0
         if "://" in os.fspath(path):
             raise ValueError("Indexed frame storage requires a local directory")
         self.path = Path(path)
@@ -104,7 +121,7 @@ class IndexedFrameWriter:
             shape=destination_shape + self.image_shape,
             chunks=(1, 1, 1, 1) + self.image_shape,
             dtype=self.dtype,
-            compressor=None,
+            compressor=pixel_codec() if compress_pixels else None,
             fill_value=0,
         )
         self.valid = self.group.create_dataset(
@@ -215,21 +232,32 @@ class IndexedFrameWriter:
             raise ValueError("Camera sequence has already been written")
         if pixels.shape != self.image_shape or pixels.dtype != self.dtype:
             raise ValueError("Frame pixels do not match the confirmed image format")
-        serialized = json.dumps(asdict(record), allow_nan=False, separators=(",", ":"))
+        document = asdict(record)
         index = (
             destination.position,
             destination.timepoint,
             destination.channel,
             destination.z,
         )
+        encoded_bytes = 0
         try:
             self.pixels[index] = pixels
-            self.records[index] = serialized
+            if self.compress_pixels:
+                chunk = self.path / "pixels" / (".".join(map(str, index)) + ".0.0")
+                encoded_bytes = chunk.stat().st_size
+                integrity = FrameIntegrity(
+                    encoded_bytes, zlib.crc32(np.ascontiguousarray(pixels))
+                )
+                document["pixel_integrity"] = asdict(integrity)
+            self.records[index] = json.dumps(
+                document, allow_nan=False, separators=(",", ":")
+            )
             self.valid[index] = True
         except Exception as error:
             self._storage_error = str(error)
             self._sealed = True
             raise
+        self.encoded_bytes += encoded_bytes
         self._written[destination] = record.frame_ordinal
         self._ordinals.add(record.frame_ordinal)
         self._sequences.add(record.receipt.camera_sequence)
@@ -300,6 +328,8 @@ class IndexedFrameWriter:
                 "written_frames": self.written_frames,
                 "written_ordinal_ranges": self._ordinal_ranges(),
             }
+            if self.compress_pixels:
+                manifest["encoded_pixel_bytes"] = self.encoded_bytes
             self._sealed = True
             temporary = self.path / "checkpoint.json.partial"
             try:

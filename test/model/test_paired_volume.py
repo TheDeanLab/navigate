@@ -419,8 +419,9 @@ def test_second_sync_gets_its_own_startup_timer(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["interleaved", "path_a", "path_b"])
+@pytest.mark.parametrize("compressed", [False, True])
 def test_long_independent_pair_timeout_includes_retrace(
-    monkeypatch, tmp_path, mode: str
+    monkeypatch, tmp_path, mode: str, compressed: bool
 ) -> None:
     """The controller returns after SYNC, long before the DAQ can be released."""
     from navigate.model.slab_acquisition import SlabAcquisitionService
@@ -447,13 +448,23 @@ def test_long_independent_pair_timeout_includes_retrace(
             instrument_microscope="bench",
             instrument=backend.config,
             settling_time_ms=2000,
+            **({"compress_pixels": True} if compressed else {}),
         ),
     )
     assert plan.sweeps[0].frame_count > 35000
     assert coordinator.options.sweep_timeout_ns > 1800e9
     assert coordinator.options.drain_timeout_ns == 30e9
-    assert coordinator.options.ring_capacity == (16 if mode == "interleaved" else 32)
-    assert coordinator.options.pool_capacity == (10 if mode == "interleaved" else 16)
+    options = coordinator.options
+    assert options.compress_pixels is compressed
+    if compressed and mode == "interleaved":
+        assert (options.ring_capacity, options.pool_capacity) == (32, 64)
+        assert options.max_buffer_bytes == 4 * 1024**3
+        assert options.max_batch_frames == 4
+    else:
+        assert options.ring_capacity == (16 if mode == "interleaved" else 32)
+        assert options.pool_capacity == (10 if mode == "interleaved" else 16)
+        assert options.max_buffer_bytes == 1024**3
+    assert options.writer_capacity == options.pool_capacity
 
 
 @pytest.mark.parametrize("arm", ["A", "B"])

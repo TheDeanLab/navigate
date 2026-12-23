@@ -1500,6 +1500,7 @@ def test_pair_dashboard_uses_help_area_and_restores_it(ui) -> None:
         capacity=20,
         free_bytes=1e12,
         bytes_per_second=1.4e9,
+        encoded_bytes_per_second=8.1e8,
         fps=[37.5, 37.5],
     )
     controller._apply_status(
@@ -1512,10 +1513,26 @@ def test_pair_dashboard_uses_help_area_and_restores_it(ui) -> None:
         "19/120",
         "queued 2",
         "2/20",
-        "1400 MB/s",
+        "1400 MB/s raw",
+        "810 MB/s compressed",
         "1000.0 GB",
         "12.3 s",
     ):
         assert part in view.live_summary.get()
     controller._apply_status(dict(request_id=controller._request_id, status="complete"))
     assert view.guidance.options["textvariable"] is view.help_text
+
+
+def test_lossless_compression_preference_invalidates_preview_and_persists(ui) -> None:
+    """Preserve the opt-in even when unrelated form edits prevent preview."""
+    controller, parent, view, _ = ui
+    assert not controller._collect_settings()["compress_pixels"]
+    ready(ui)
+    view.variables["compress_pixels"].set("yes")
+    assert controller._preview_settings is None
+    view.variables["exposure_time_ms"].set("")
+    controller.close_popup()
+    settings = parent.configuration["experiment"]["ContinuousSlab"]
+    assert settings["compress_pixels"] is True
+    reopened, _, _, _ = make_controller(settings)
+    assert reopened._collect_settings()["compress_pixels"] is True

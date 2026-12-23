@@ -3,8 +3,8 @@
 
 """Versioned slab geometry and durable, conservative execution journals.
 
-Hashes protect metadata, frame identities and validity masks. Pixel chunks are
-checked for presence and expected size, not reread or hashed. These records do
+Hashes protect metadata, frame identities and validity masks. Compressed frames
+carry an additional decoded-pixel CRC checked on resume and read. These records do
 not qualify physical hardware or turn a raw-data checkpoint into safe execution.
 """
 
@@ -24,6 +24,7 @@ import numpy as np
 import zarr
 
 from navigate.model.frame_pipeline import FrameIssue, FrameReconciliation, FrameStream
+from navigate.model.slab_compression import FrameIntegrity, pixel_codec
 from navigate.model.sweep_contract import (
     CoordinatorOptions,
     SweepAttemptResult,
@@ -367,11 +368,21 @@ class SlabManifest:
         """Return detached readbacks; absence is never treated as confirmation."""
         return json.loads(self.confirmed_context_json)
 
+    @property
+    def pixel_integrity(self) -> str:
+        """Describe the integrity policy encoded in the writer options."""
+        return "decoded_crc32" if self.options.compress_pixels else "not_hashed"
+
     def _identity(self) -> dict[str, Any]:
         return {
             "acquisition_id": self.acquisition_id,
             "plan": plan_to_dict(self.plan),
-            "options": asdict(self.options),
+            # Preserve the original identity of all uncompressed manifests.
+            "options": {
+                key: value
+                for key, value in asdict(self.options).items()
+                if key != "compress_pixels" or value
+            },
             "capabilities": [
                 {
                     key: value
@@ -398,7 +409,7 @@ class SlabManifest:
             "identity_hash": self.identity_hash,
             "attempts": [asdict(attempt) for attempt in self.attempts],
             "cancelled": self.cancelled,
-            "pixel_integrity": "not_hashed",
+            "pixel_integrity": self.pixel_integrity,
             "journal_file": "slab_journal.json",
         }
         return {"payload": payload, "sha256": _digest(payload)}
@@ -452,11 +463,7 @@ def load_slab_manifest(path: str | Path) -> SlabManifest:
         "manifest",
     )
     _version(fields["schema_version"])
-    if (
-        fields["schema"] != _SCHEMA
-        or fields["pixel_integrity"] != "not_hashed"
-        or fields["journal_file"] != "slab_journal.json"
-    ):
+    if fields["schema"] != _SCHEMA or fields["journal_file"] != "slab_journal.json":
         raise ValueError("Unsupported slab manifest schema or pixel integrity claim")
     if not isinstance(fields["cancelled"], bool):
         raise TypeError("Manifest cancellation must be boolean")
@@ -468,6 +475,8 @@ def load_slab_manifest(path: str | Path) -> SlabManifest:
         fields["requested_context"],
         fields["confirmed_context"],
     )
+    if fields["pixel_integrity"] != manifest.pixel_integrity:
+        raise ValueError("Unsupported slab manifest schema or pixel integrity claim")
     if manifest.identity_hash != fields["identity_hash"]:
         raise ValueError("Slab identity hash does not match")
     # Geometry is written once; only the smaller attempt journal is replaced
@@ -624,9 +633,13 @@ def _checkpoint(path: Path, stream: FrameStream) -> tuple[bool, bool]:
 
 
 def _verify_complete(
-    path: Path, manifest: SlabManifest, attempt: ManifestAttempt
-) -> None:
-    """Verify saved identities, masks and pixel structure without reading pixels."""
+    path: Path,
+    manifest: SlabManifest,
+    attempt: ManifestAttempt,
+    *,
+    verify_pixels: bool = True,
+) -> tuple[FrameIntegrity, ...]:
+    """Verify storage and return CRCs for lazy reads. Resume checks all frames."""
     if _metadata_hashes(path) != attempt.metadata_hashes:
         raise ValueError("Attempt metadata integrity hash does not match")
     if _checkpoint(path, attempt.stream) != (True, True):
@@ -665,6 +678,8 @@ def _verify_complete(
     # identity while requiring the explicit true flag for physical profiles.
     if isinstance(saved_sweep.get("capabilities"), dict):
         saved_sweep["capabilities"].setdefault("exposure_feedback_required", False)
+    if isinstance(saved_sweep.get("options"), dict):
+        saved_sweep["options"].setdefault("compress_pixels", False)
     if _canonical(saved_sweep) != _canonical(expected):
         raise ValueError(
             "Saved sweep geometry, settings or frame stream does not match"
@@ -699,6 +714,16 @@ def _verify_complete(
         or group.attrs["stream"] != asdict(attempt.stream)
     ):
         raise ValueError("Raw store layout differs from the acquisition plan")
+    compressed = manifest.options.compress_pixels
+    if (
+        tuple(pixels.chunks) != (1, 1, 1, 1, *sweep.view.shape)
+        or pixels.filters is not None
+        or pixels.order != "C"
+        or (pixels.compressor.get_config() if pixels.compressor is not None else None)
+        != (pixel_codec().get_config() if compressed else None)
+    ):
+        raise ValueError("Unsupported raw chunk layout or compression")
+    checks = []
     if not np.all(valid[position, 0, channel, :]):
         raise ValueError("Complete sweep contains invalid image destinations")
     frame_bytes = int(np.prod(sweep.view.shape)) * sweep.view.bytes_per_pixel
@@ -722,8 +747,18 @@ def _verify_complete(
         ):
             raise ValueError("Stored frame identity or planned coordinate differs")
         chunk = path / "pixels" / f"{position}.0.{channel}.{ordinal}.0.0"
-        if not chunk.is_file() or chunk.stat().st_size != frame_bytes:
+        if compressed:
+            if not isinstance(record.get("pixel_integrity"), dict):
+                raise ValueError("Missing compressed frame integrity record")
+            check = FrameIntegrity(**record["pixel_integrity"])
+            if verify_pixels:
+                check.decode(chunk, sweep.view.shape, np.dtype(pixels.dtype))
+            else:
+                check.check(chunk, frame_bytes)
+            checks.append(check)
+        elif not chunk.is_file() or chunk.stat().st_size != frame_bytes:
             raise ValueError("Complete sweep is missing a full pixel chunk")
+    return tuple(checks)
 
 
 def validate_pair_resume(manifest: SlabManifest) -> None:

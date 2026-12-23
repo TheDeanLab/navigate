@@ -511,7 +511,7 @@ def _export_package(
             "incomplete_policy": incomplete_policy,
             "skipped_sweep_indices": list(source.skipped_sweep_indices),
             "coordinate_convention": "voxel-cell centers k+0.5 map to specimen XYZ micrometers",
-            "pixel_integrity": "not_hashed",
+            "pixel_integrity": source.manifest.pixel_integrity,
             "warnings": warnings,
             "sources": descriptions,
         }
@@ -674,6 +674,7 @@ def start_viewer(
     try:
         source = open_saved_slab(
             root,
+            cache_bytes=256 * 1024 * 1024,
             incomplete_policy=(
                 "skip" if document["incomplete_policy"] == "skip" else "reject"
             ),

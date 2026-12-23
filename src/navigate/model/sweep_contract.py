@@ -51,8 +51,12 @@ class CoordinatorOptions:
     writer_close_timeout_s: float = 1.0
     max_batch_frames: int = 64
     max_buffer_bytes: int = 512 * 1024 * 1024
+    #: Store one lossless Blosc LZ4 chunk per image with a decoded CRC-32.
+    compress_pixels: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.compress_pixels) is not bool:
+            raise TypeError("Pixel compression must be boolean")
         for name in (
             "ring_capacity",
             "pool_capacity",
@@ -197,8 +201,12 @@ class WriterProgress:
 
     records: tuple[FrameRecord, ...] = ()
     issues: tuple[FrameIssue, ...] = ()
+    #: Cumulative compressed bytes through the last acknowledged frame.
+    encoded_bytes: int | None = None
 
     def __post_init__(self) -> None:
+        if self.encoded_bytes is not None:
+            _integer(self.encoded_bytes, "encoded_bytes")
         for name, kind in (("records", FrameRecord), ("issues", FrameIssue)):
             values = tuple(getattr(self, name))
             if any(not isinstance(value, kind) for value in values):

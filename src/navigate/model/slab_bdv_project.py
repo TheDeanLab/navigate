@@ -339,7 +339,7 @@ def export_bigstitcher_project(
             "selected_sweep_indices": [s.attempt.sweep_index for s in source.sweeps],
             "image_data_copied": False,
             "image_data_resampled": False,
-            "pixel_integrity": "not_hashed",
+            "pixel_integrity": source.manifest.pixel_integrity,
             "loader": "split.viewerimgloader over bdv.multimg.zarr",
             "loader_xml_version": "3.0",
             "array_axes": [

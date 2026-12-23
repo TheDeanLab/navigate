@@ -88,6 +88,7 @@ DEFAULT_VALUES = {
     "resume": "new",
     "acquisition_id": "",
     "exposure_time_ms": "1.0",
+    "compress_pixels": "no",
     "save_neuroglancer": "yes",
     "create_bigstitcher_project": "no",
 }
@@ -286,6 +287,9 @@ class ContinuousSlabController:
         if path:
             values["view_ids"] = values["view_groups"] = ""
         values["scope_only"] = "yes" if settings.get("scope_only") is True else "no"
+        values["compress_pixels"] = (
+            "yes" if settings.get("compress_pixels") is True else "no"
+        )
         values["save_neuroglancer"] = (
             "yes" if settings.get("save_neuroglancer", True) is True else "no"
         )
@@ -959,6 +963,7 @@ class ContinuousSlabController:
             "optical_geometry": _snapshot(self._optical_document),
             "optical_geometry_source": self._optical_source,
             "optical_microscope": self._optical_microscope,
+            "compress_pixels": values["compress_pixels"] == "yes",
             "save_neuroglancer": values["save_neuroglancer"] == "yes",
             "create_bigstitcher_project": values["create_bigstitcher_project"] == "yes",
         }
@@ -972,7 +977,11 @@ class ContinuousSlabController:
         """Retain independent choices even while acquisition entries are invalid."""
         experiment = self.parent_controller.configuration["experiment"]
         settings = _snapshot(experiment.get("ContinuousSlab", {}))
-        for name in ("create_bigstitcher_project", "save_neuroglancer"):
+        for name in (
+            "create_bigstitcher_project",
+            "save_neuroglancer",
+            "compress_pixels",
+        ):
             value = self.view.variables[name].get()
             if value in ("yes", "no"):
                 settings[name] = value == "yes"

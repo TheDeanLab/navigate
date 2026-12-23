@@ -355,6 +355,25 @@ class ContinuousSlabPopup:
             wraplength=900,
         ).grid(row=4, column=0, columnspan=3, sticky="w", pady=6)
 
+        self.variables["compress_pixels"] = tk.StringVar(master=frame, value="no")
+        self.inputs["compress_pixels"] = ttk.Checkbutton(
+            data,
+            text="Compress Zarr images during acquisition (lossless Blosc LZ4 with bitshuffle)",
+            variable=self.variables["compress_pixels"],
+            onvalue="yes",
+            offvalue="no",
+        )
+        self.inputs["compress_pixels"].grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(18, 6)
+        )
+        ttk.Label(
+            data,
+            text="Compression uses CPU time and can limit acquisition speed. "
+            "Plan for the full uncompressed size shown in Preview. "
+            "Resume requires the original setting.",
+            wraplength=900,
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=6)
+
         scheduling = tabs["Scheduling"]
         self._field(
             scheduling,
@@ -551,6 +570,9 @@ class ContinuousSlabPopup:
         clearance = f"{gap:.2f} ms" if gap is not None else "pending"
         rate = data.get("bytes_per_second")
         speed = f"{rate/1e6:.0f} MB/s" if rate is not None else "sampling"
+        encoded = data.get("encoded_bytes_per_second")
+        if encoded is not None:
+            speed = f"{speed} raw · {encoded/1e6:.0f} MB/s compressed"
         space = data.get("free_bytes")
         free = f"{space/1e9:.1f} GB free" if space is not None else "free space unknown"
         units = "pairs" if len(cameras) == 2 else "frames"

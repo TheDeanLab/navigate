@@ -113,6 +113,8 @@ def test_real_tk_preferences_sampling_and_data_layout_survive_reopening(tk_root)
         view.variables["spacing_um"].set("1.4")
         view.variables["x_min"].set("unfinished")
         view.variables["exposure_time_ms"].set("")
+        assert view.variables["compress_pixels"].get() == "no"
+        view.inputs["compress_pixels"].invoke()
         view.variables["create_bigstitcher_project"].set("yes")
         # Run the actual Tk timer, rather than invoking the callback directly.
         tk_root.after(220, tk_root.quit)
@@ -141,6 +143,7 @@ def test_real_tk_preferences_sampling_and_data_layout_survive_reopening(tk_root)
         controller = ContinuousSlabController(view, parent)
         parent.continuous_slab_controller = controller
         assert view.variables["create_bigstitcher_project"].get() == "yes"
+        assert view.variables["compress_pixels"].get() == "yes"
         data_tab = view.inputs["create_bigstitcher_project"].master
         view.notebook.select(data_tab)
         view.popup.geometry("1020x820")

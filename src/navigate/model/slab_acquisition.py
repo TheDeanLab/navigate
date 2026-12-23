@@ -151,6 +151,8 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         raise TypeError("Native row wiring confirmation must be boolean")
     if type(value.get("resume", False)) is not bool:
         raise ValueError("Resume must be boolean")
+    if type(value.get("compress_pixels", False)) is not bool:
+        raise TypeError("Pixel compression must be boolean")
     if type(value.get("save_neuroglancer", True)) is not bool:
         raise ValueError("Save Neuroglancer visualization must be boolean")
     if type(value.get("create_bigstitcher_project", False)) is not bool:
@@ -259,6 +261,7 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         "request_id": value["request_id"],
         "acquisition_id": value.get("acquisition_id") or str(uuid4()),
         "optical_geometry": optical_geometry,
+        "compress_pixels": value.get("compress_pixels", False),
         "save_neuroglancer": value.get("save_neuroglancer", True),
         "create_bigstitcher_project": value.get("create_bigstitcher_project", False),
     }
@@ -274,6 +277,8 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
         if not output:
             raise ValueError("Choose the existing slab directory to resume")
         manifest = load_slab_manifest(normalized["output_directory"])
+        if normalized["compress_pixels"] != manifest.options.compress_pixels:
+            raise ValueError("Resume requires the original Zarr compression setting")
         if manifest.plan != plan:
             raise ValueError("Resume geometry differs from the saved slab plan")
         acquisition_id = value.get("acquisition_id")
@@ -832,14 +837,21 @@ class SlabAcquisitionService:
                 # The fixed cleanup allowance alone cannot cover long lines.
                 duration *= 2
             paired = len(plan.view_timings) == 2
+            compress_pixels = settings.get("compress_pixels", False)
+            # Give each compressed stream headroom for transient storage stalls.
+            # Poll both cameras frequently while draining a backlog. The pool
+            # owns the queued frames, so the writer needs no second pixel copy.
+            ring, pool = (16, 10) if paired else (32, 16)
+            buffered_pair = paired and compress_pixels
+            if buffered_pair:
+                ring, pool = 32, 64
             options = CoordinatorOptions(
-                ring_capacity=16 if paired else 32,
-                # Qualified at 75 Hz with full-resolution Quest 2 frames.
-                # Native rows share this pool; allocation does not grow with
-                # strip length. The combined camera/pool budget stays enforced.
-                pool_capacity=10 if paired else 16,
-                writer_capacity=10 if paired else 16,
-                max_buffer_bytes=1024 * 1024 * 1024,
+                compress_pixels=compress_pixels,
+                ring_capacity=ring,
+                pool_capacity=pool,
+                writer_capacity=pool,
+                max_batch_frames=4 if buffered_pair else 64,
+                max_buffer_bytes=(4 if buffered_pair else 1) * 1024**3,
                 sweep_timeout_ns=max(60_000_000_000, ceil((duration + 30) * 1e9)),
                 drain_timeout_ns=30_000_000_000,
                 writer_close_timeout_s=30.0,
@@ -893,7 +905,8 @@ class SlabAcquisitionService:
             for sweep in plan.sweeps
         )
         options = CoordinatorOptions(
-            sweep_timeout_ns=max(60_000_000_000, ceil((duration + 10) * 1e9))
+            compress_pixels=settings.get("compress_pixels", False),
+            sweep_timeout_ns=max(60_000_000_000, ceil((duration + 10) * 1e9)),
         )
         if plan.view_timings:
             # Two 4096 x 2304 uint16 cameras fit the shared budget with

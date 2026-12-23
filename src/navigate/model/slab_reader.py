@@ -6,12 +6,14 @@
 An exclusive acquisition-directory lease prevents a cooperating acquisition or
 resume worker from changing the source while it is exported. It does not protect
 against arbitrary external file edits. Metadata, frame identity and pixel chunk
-structure are verified; original pixel contents have no stored integrity hash.
+structure are verified. Compressed frames also carry a decoded-pixel CRC.
 """
 
 from __future__ import annotations
 
 import mmap
+import threading
+from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from math import prod
 from pathlib import Path
@@ -21,6 +23,7 @@ import numpy as np
 import numpy.typing as npt
 import zarr
 
+from navigate.model.slab_compression import FrameIntegrity
 from navigate.model.slab_manifest import (
     ManifestAttempt,
     SlabManifest,
@@ -34,7 +37,13 @@ from navigate.tools.slab_geometry import SweepPlan
 
 
 class _SourceLease:
-    def __init__(self, store: SlabManifestStore) -> None:
+    def __init__(self, store: SlabManifestStore, cache_bytes: int) -> None:
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[Path, tuple[tuple[int, ...], np.ndarray]] = (
+            OrderedDict()
+        )
+        self._limit = cache_bytes
+        self._used = 0
         self.store = store
         self.closed = False
         self.token = (store.root / ".slab-owner").read_text(encoding="utf-8")
@@ -45,21 +54,60 @@ class _SourceLease:
         if (self.store.root / ".slab-owner").read_text(encoding="utf-8") != self.token:
             raise RuntimeError("Saved slab ownership changed unexpectedly")
 
+    def read_compressed(
+        self,
+        path: Path,
+        integrity: FrameIntegrity,
+        shape: tuple[int, int],
+        dtype: np.dtype[Any],
+        region: tuple[slice, slice],
+        target: np.ndarray,
+    ) -> None:
+        """Share one byte-limited LRU across all strips and viewer workers."""
+        with self._lock:
+            self.check()
+            stat = path.lstat()
+            key = (
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+                stat.st_ctime_ns,
+            )
+            cached = self._cache.get(path)
+            if cached is not None and cached[0] == key:
+                self._cache.move_to_end(path)
+                np.copyto(target, cached[1][region])
+                return
+            if cached is not None:
+                self._used -= self._cache.pop(path)[1].nbytes
+                del cached
+            nbytes = prod(shape) * dtype.itemsize
+            while self._cache and self._used + nbytes > self._limit:
+                self._used -= self._cache.popitem(last=False)[1][1].nbytes
+            plane = integrity.decode(path, shape, dtype)
+            if nbytes <= self._limit:
+                self._cache[path] = (key, plane)
+                self._used += nbytes
+            np.copyto(target, plane[region])
+
     def close(self) -> None:
-        if not self.closed:
-            self.store.close()
-            self.closed = True
+        with self._lock:
+            if not self.closed:
+                self._cache.clear()
+                self._used = 0
+                self.store.close()
+                self.closed = True
 
 
 @dataclass(frozen=True)
 class SavedSweep:
     """One verified completed attempt, exposed in raw ``(frame,row,column)`` order.
 
-    ``read_region`` uses the indexed writer's uncompressed, full-plane chunks as
-    read-only memory maps. It copies only the requested region into owned memory;
-    a narrow region does not allocate a full Quest image in the Python heap.
-    The byte limit bounds returned pixels plus their mask, excluding OS page
-    cache and file mapping bookkeeping.
+    Uncompressed reads map only the data needed for the requested region.
+    A compressed cache miss decodes a full plane and checks its CRC before
+    returning an independent copy of the region. The returned pixels and mask
+    budget excludes the optional cache and one decoder's temporary buffers.
     """
 
     sweep: SweepPlan
@@ -70,6 +118,7 @@ class SavedSweep:
     channel: int
     max_read_bytes: int
     _lease: _SourceLease
+    _integrity: tuple[FrameIntegrity, ...]
 
     @property
     def shape_zyx(self) -> tuple[int, int, int]:
@@ -124,6 +173,16 @@ class SavedSweep:
                 / "pixels"
                 / f"{self.position}.0.{self.channel}.{frame_index}.0.0"
             )
+            if self._integrity:
+                self._lease.read_compressed(
+                    chunk,
+                    self._integrity[frame_index],
+                    self.sweep.view.shape,
+                    self.dtype,
+                    (rows, columns),
+                    result[output_index],
+                )
+                continue
             if chunk.is_symlink() or chunk.stat().st_size != frame_bytes:
                 raise ValueError("Raw frame chunk changed after source verification")
             with (
@@ -165,7 +224,7 @@ class SavedSlab:
             "source_complete": self.source_complete,
             "skipped_sweep_indices": list(self.skipped_sweep_indices),
             "selected_attempts": [asdict(item.attempt.stream) for item in self.sweeps],
-            "pixel_integrity": "not_hashed",
+            "pixel_integrity": self.manifest.pixel_integrity,
             "source_manifest": self.manifest.to_dict(),
         }
 
@@ -187,6 +246,7 @@ def open_saved_slab(
     *,
     incomplete_policy: str = "reject",
     max_read_bytes: int = 128 * 1024 * 1024,
+    cache_bytes: int = 0,
 ) -> SavedSlab:
     """Verify and reserve a source before any reconstruction output is created.
 
@@ -200,6 +260,8 @@ def open_saved_slab(
         Unresolved cleanup, corrupt metadata or ambiguous attempts always fail.
     max_read_bytes : int
         Bound on returned pixel and validity arrays for each source region.
+    cache_bytes : int
+        Total decoded plane cache budget for this lease. Zero disables reuse.
 
     Returns
     -------
@@ -210,13 +272,16 @@ def open_saved_slab(
         raise ValueError("Incomplete policy must be reject or skip")
     if type(max_read_bytes) is not int or max_read_bytes < 1:
         raise ValueError("Read byte limit must be a positive integer")
+    if type(cache_bytes) is not int or cache_bytes < 0:
+        raise ValueError("Cache byte limit must be a nonnegative integer")
     root = Path(path).expanduser().resolve()
     if root.name == "slab_manifest.json" and root.is_file():
         root = root.parent
     initial = load_slab_manifest(root)
     store = SlabManifestStore(root, initial)
     try:
-        lease = _SourceLease(store)
+        lease = _SourceLease(store, cache_bytes)
+        checks: dict[int, tuple[FrameIntegrity, ...]] = {}
         # A cooperating writer may have finished between the first read and lock.
         manifest = load_slab_manifest(root)
         store.manifest = manifest
@@ -232,7 +297,9 @@ def open_saved_slab(
                     raise ValueError(
                         "Source has ambiguous complete attempts for a sweep"
                     )
-                _verify_complete(location, manifest, attempt)
+                checks[attempt.sweep_index] = _verify_complete(
+                    location, manifest, attempt, verify_pixels=False
+                )
                 accepted[attempt.sweep_index] = attempt
             elif _metadata_hashes(location) != attempt.metadata_hashes:
                 raise ValueError("Incomplete attempt metadata integrity hash differs")
@@ -254,15 +321,6 @@ def open_saved_slab(
             pixels = group["pixels"]
             if not isinstance(pixels, zarr.Array):
                 raise TypeError("Raw pixels must be a Zarr array")
-            if (
-                tuple(pixels.chunks) != (1, 1, 1, 1, *sweep.view.shape)
-                or pixels.compressor is not None
-                or pixels.filters is not None
-                or pixels.order != "C"
-            ):
-                raise ValueError(
-                    "Unsupported raw chunk layout for bounded source reads"
-                )
             sweeps.append(
                 SavedSweep(
                     sweep,
@@ -273,6 +331,7 @@ def open_saved_slab(
                     manifest.plan.request.channels.index(sweep.channel),
                     max_read_bytes,
                     lease,
+                    checks[index],
                 )
             )
         return SavedSlab(root, manifest, tuple(sweeps), missing, lease)

@@ -3,6 +3,7 @@
 """Bound offline BigStitcher work and retain disconnected tile evidence."""
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -198,3 +199,17 @@ def test_saved_reregistration_keeps_only_current_links_and_other_metadata(
     assert root.find("StitchingResults/OtherMetadata").get("evidence") == "keep"
     assert root.find("ViewRegistrations/ViewRegistration").get("setup") == "0"
     assert root.find("BasePath").text == "."
+
+
+def test_bundled_blosc_directory_is_passed_to_jna(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from navigate.tools import slab_bigstitcher
+
+    monkeypatch.setattr(slab_bigstitcher.sys, "platform", "linux")
+    assert slab_bigstitcher.fiji_native_options(tmp_path) == ()
+    folder = tmp_path / "lib" / "linux64"
+    folder.mkdir(parents=True)
+    assert slab_bigstitcher.fiji_native_options(tmp_path) == (
+        f"-Djna.library.path={folder}",
+    )

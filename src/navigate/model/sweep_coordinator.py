@@ -29,6 +29,7 @@ from navigate.model.frame_pipeline import (
     FrameStream,
     OwnedFramePool,
 )
+from navigate.model.slab_compression import MAX_PLANE_BYTES
 from navigate.model.slab_preview import SlabPreviewPublisher
 from navigate.model.slab_manifest import SlabManifestStore, SlabProgress, _atomic_json
 from navigate.model.sweep_contract import (
@@ -71,6 +72,7 @@ def _simulation_writer(
         spec.destination_bounds,
         spec.sweep.view.shape,
         capabilities.dtype,
+        compress_pixels=options.compress_pixels,
     )
     try:
         return ScheduledSweepWriter(
@@ -95,6 +97,7 @@ def threaded_sweep_writer(
         spec.destination_bounds,
         spec.sweep.view.shape,
         capabilities.dtype,
+        compress_pixels=options.compress_pixels,
     )
     try:
         return ThreadedSweepWriter(sink, options.writer_capacity)
@@ -184,6 +187,11 @@ class SweepCoordinator:
             if dtype.itemsize != sweep.view.bytes_per_pixel:
                 raise ValueError("Camera dtype disagrees with the frozen view format")
             pixels = int(sweep.view.shape[0]) * int(sweep.view.shape[1])
+            if (
+                self.options.compress_pixels
+                and pixels * dtype.itemsize > MAX_PLANE_BYTES
+            ):
+                raise ValueError("Frame exceeds the compressed decode limit")
             buffers = self.options.ring_capacity + self.options.pool_capacity
             if pixels * dtype.itemsize * buffers > self.options.max_buffer_bytes:
                 raise ValueError("Camera and staging buffers exceed the memory budget")

@@ -289,13 +289,12 @@ def test_open_folder_preserves_windows_launcher_behavior(
 def test_open_folder_reports_delayed_failure_on_tk_thread(
     menu_controller: tuple[menus_module.MenuController, SimpleNamespace],
     monkeypatch: pytest.MonkeyPatch,
+    tk_root: menus_module.tk.Tk,
 ) -> None:
     controller, _ = menu_controller
     process = Mock()
     process.poll.return_value = None
-    root = menus_module.tk.Tk()
-    root.withdraw()
-    controller.view = root
+    controller.view = tk_root
     events = []
 
     def finish_launcher() -> None:
@@ -304,17 +303,17 @@ def test_open_folder_reports_delayed_failure_on_tk_thread(
 
     def showerror(**kwargs: str) -> None:
         events.append(("error", threading.get_ident()))
-        root.quit()
+        tk_root.quit()
 
     monkeypatch.setattr(menus_module.platform, "system", lambda: "Linux")
     monkeypatch.setattr(menus_module.subprocess, "Popen", Mock(return_value=process))
     monkeypatch.setattr(menus_module.messagebox, "showerror", showerror)
 
-    timeout = root.after(2000, root.quit)
+    timeout = tk_root.after(2000, tk_root.quit)
     try:
         controller.open_folder("test_path")
-        root.after(0, finish_launcher)
-        root.mainloop()
+        tk_root.after(0, finish_launcher)
+        tk_root.mainloop()
         assert events == [
             ("responsive", threading.get_ident()),
             ("error", threading.get_ident()),
@@ -322,8 +321,7 @@ def test_open_folder_reports_delayed_failure_on_tk_thread(
         process.wait.assert_not_called()
         process.communicate.assert_not_called()
     finally:
-        root.after_cancel(timeout)
-        root.destroy()
+        tk_root.after_cancel(timeout)
 
 
 def test_edit_feature_list_opens_selected_custom_feature_list(

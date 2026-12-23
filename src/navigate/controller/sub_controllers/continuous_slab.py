@@ -1409,6 +1409,12 @@ class ContinuousSlabController:
         if self._terminal_received:
             return
         status = payload.get("status")
+        if status == "progress" and isinstance(payload.get("telemetry"), dict):
+            self.view.show_telemetry(payload["telemetry"])
+        elif status in ("preview", "complete", "failed", "cancelled", "recovered") or (
+            status == "progress" and payload.get("sweep_status") == "preparing"
+        ):
+            self.view.show_telemetry(None)
         diagnostics = payload.get("geometry_diagnostics")
         if isinstance(diagnostics, dict):
             if self._sampling_after_id is not None:
@@ -1639,6 +1645,11 @@ class ContinuousSlabController:
             f"{len(preview.get('blockers', []))} execution blockers; "
             "checked camera settings and qualification details are in Readiness."
         )
+        if "free_bytes" in preview:
+            self.view.preview_summary.set(
+                self.view.preview_summary.get()
+                + f"\nRaw images {summary['total_bytes']/1e9:.2f} GB · {preview['free_bytes']/1e9:.2f} GB free at destination"
+            )
         if isinstance(diagnostics, dict):
             self.view.preview_summary.set(
                 self.view.preview_summary.get() + "\n" + self.view.overlap_summary.get()
@@ -1741,7 +1752,11 @@ class ContinuousSlabController:
             rows.append(
                 (
                     sweep.get("height_index", ""),
-                    sweep.get("row_index", ""),
+                    (
+                        f"{sweep['row_index']} · {sweep['segment_index']+1}/{sweep['segment_count']}"
+                        if "segment_count" in sweep
+                        else sweep.get("row_index", "")
+                    ),
                     sweep.get("view_id", sweep.get("view", "")),
                     sweep.get("channel", ""),
                     sweep.get("frame_count", ""),

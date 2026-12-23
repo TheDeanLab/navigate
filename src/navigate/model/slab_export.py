@@ -902,6 +902,7 @@ def _export_bdv(
             str(saved.sweep.sweep_id),
             saved.attempt.stream.attempt_id,
             provenance_json=json.dumps(description, allow_nan=False),
+            segment_index=saved.sweep.segment_index,
         )
         volume = BdvVolume(setup, dtype, read)
         factors = tuple(plan["raw_downsample_zyx"])

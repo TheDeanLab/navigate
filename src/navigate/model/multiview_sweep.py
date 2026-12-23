@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import asdict, dataclass, replace
 from numbers import Integral
 from pathlib import Path
@@ -232,6 +233,52 @@ class _Capture:
     drain_failed: bool = False
 
 
+class _PairProgress:
+    """Sample the whole physical batch instead of alternating per-view events."""
+
+    def __init__(self, captures: list[_Capture]) -> None:
+        self.captures = captures
+        self.pools = {id(c.pool): c.pool for c in captures}
+        self.previous: tuple[float, list[int], int] | None = None
+        self.next_update = 0.0
+
+    def sample(self, session: Any, stamp: float) -> tuple[_Capture, dict[str, Any]]:
+        """Report camera delivery, acknowledged image bytes and shared staging."""
+        data = session.live_counts()
+        frames = data["cameras"]
+        n = self.captures[0].spec.sweep.frame_count
+        row = min(
+            len(self.captures) // 2 - 1, max(0, data["edges"].get("enc", 0) - 1) // n
+        )
+        saved = sum(c.saved for c in self.captures)
+        size = sum(
+            c.saved
+            * int(np.prod(c.spec.sweep.view.shape))
+            * np.dtype(c.caps.dtype).itemsize
+            for c in self.captures
+        )
+        data.update(
+            batch_frames=n * len(self.captures),
+            saved=saved,
+            backlog=sum(
+                c.writer.pending for c in self.captures if c.writer is not None
+            ),
+            staging=sum(p.outstanding for p in self.pools.values()),
+            capacity=sum(p.capacity for p in self.pools.values()),
+        )
+        if self.previous:
+            then, counts, written = self.previous
+            dt = stamp - then
+            if dt > 0:
+                data.update(
+                    fps=[(a - b) / dt for a, b in zip(frames, counts)],
+                    bytes_per_second=(size - written) / dt,
+                )
+        self.previous = (stamp, frames, size)
+        self.next_update = stamp + 0.5
+        return self.captures[2 * row], data
+
+
 class _Cancelled(RuntimeError):
     """A user cancellation invalidates the group without triggering a retry."""
 
@@ -247,6 +294,7 @@ def run_group_attempt(
     cancelled: Callable[[], bool] | None = None,
     progress: Callable[[SlabProgress], None] | None = None,
     sweep_indices: tuple[int, ...] | None = None,
+    completed_frames: int = 0,
     total_sweeps: int | None = None,
     native_raster: bool = False,
     physical_pair: bool = False,
@@ -331,6 +379,7 @@ def run_group_attempt(
             FrameLedger(
                 spec.stream,
                 spec.sweep.frame_count,
+                indexed_planes=physical_pair,
                 expected_position_events=spec.sweep.frame_count,
                 expected_exposure_events=(
                     spec.sweep.frame_count if caps.exposure_feedback_required else None
@@ -355,11 +404,26 @@ def run_group_attempt(
         for capture in captures:
             capture.ledger.report_issue(FrameIssue(code, detail))
 
+    tracker = (
+        _PairProgress(captures) if physical_pair and progress is not None else None
+    )
+
     def report(capture: _Capture, status: str) -> None:
         if progress is None:
             return
-        spec = capture.spec
         try:
+            telemetry = None
+            if (
+                tracker is not None
+                and status == "running"
+                and hasattr(session, "live_counts")
+            ):
+                stamp = time.monotonic()
+                if stamp < tracker.next_update:
+                    return
+                capture, telemetry = tracker.sample(session, stamp)
+                telemetry["completed_frames"] = completed_frames
+            spec = capture.spec
             progress(
                 SlabProgress(
                     spec.stream.acquisition_id,
@@ -373,6 +437,7 @@ def run_group_attempt(
                     capture.saved,
                     spec.sweep.frame_count,
                     status,
+                    telemetry,
                 )
             )
         except Exception:  # noqa: BLE001, S110 - advisory observer
@@ -446,7 +511,7 @@ def run_group_attempt(
                 FrameDestination(spec.position_index, spec.channel_index, 0, ordinal),
                 height_index=spec.sweep.height_index,
                 row_index=spec.sweep.row_index,
-                segment_index=0,
+                segment_index=spec.sweep.segment_index,
                 view_id=spec.sweep.view.view_id,
                 channel_id=spec.sweep.channel,
                 planned_position_um=spec.sweep.image_center(ordinal),

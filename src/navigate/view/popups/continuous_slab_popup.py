@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import ttk
+from typing import Any
 
 from navigate.view.custom_widgets.popup import PopUp
 from navigate.view.theme import get_theme_color
@@ -503,13 +504,15 @@ class ContinuousSlabPopup:
                     add="+",
                 )
         footer = ttk.Frame(frame, padding=(12, 4))
-        ttk.Label(
+        self.guidance = ttk.Label(
             footer,
             textvariable=self.help_text,
             wraplength=940,
             justify="left",
             anchor="w",
-        ).grid(row=0, column=0, columnspan=6, sticky="ew", pady=(2, 6))
+        )
+        self.guidance.grid(row=0, column=0, columnspan=6, sticky="ew", pady=(2, 6))
+        self.live_summary = tk.StringVar(master=frame)
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
         self.status = tk.StringVar(
@@ -530,6 +533,33 @@ class ContinuousSlabPopup:
         ):
             self.buttons[name] = ttk.Button(footer, text=label)
             self.buttons[name].grid(row=2, column=column, padx=4, sticky="e")
+
+    def show_telemetry(self, data: dict[str, Any] | None) -> None:
+        """Use the guidance area for live batch diagnostics during paired scans."""
+        if data is None:
+            self.guidance.configure(textvariable=self.help_text)
+            return
+        edges = data["edges"]
+        fps = data.get("fps")
+        cameras = []
+        for i, name in enumerate("AB"):
+            rate = f"{fps[i]:.1f} Hz" if fps else "sampling"
+            cameras.append(
+                f"{name} {rate} · {edges.get(name+'t',0)} triggers / {edges.get(name+'x',0)} exposures / {data['cameras'][i]} frames"
+            )
+        gap = data.get("min_gap_ms")
+        clearance = f"{gap:.2f} ms" if gap is not None else "pending"
+        rate = data.get("bytes_per_second")
+        speed = f"{rate/1e6:.0f} MB/s" if rate is not None else "sampling"
+        space = data.get("free_bytes")
+        free = f"{space/1e9:.1f} GB free" if space is not None else "free space unknown"
+        self.live_summary.set(
+            "     ".join(cameras)
+            + f"\nBatch · ENC {edges.get('enc',0)} · SYNC edges {edges.get('sync',0)} · min gap {clearance} ({data['verified_pairs']} verified pairs)"
+            + f" · ~{data['imaging_seconds_left']:.1f} s imaging left"
+            + f"\nWriter {speed} · saved {data['saved']}/{data['batch_frames']} · queued {data['backlog']} · buffers {data['staging']}/{data['capacity']} · {free}"
+        )
+        self.guidance.configure(textvariable=self.live_summary)
 
     def _field(
         self,

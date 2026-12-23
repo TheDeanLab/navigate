@@ -17,6 +17,7 @@ from navigate.model.devices.camera.slab_hamamatsu import HamamatsuSlabAdapter
 from navigate.model.devices.daq.ni_pair import (
     NIPairExecutor,
     PairProgram,
+    PairTiming,
     verify_pair_timing,
 )
 from navigate.model.physical_pair import (
@@ -796,3 +797,108 @@ def test_session_owned_camera_released_on_failure(discovery):
     other.dev_close.assert_called_once_with()
     a.dev_close.assert_not_called()
     assert "PHX2" not in cache
+
+
+def test_pair_long_stream_limits_and_row_boundaries(instrument) -> None:
+    profile = instrument.to_dict()
+    profile["motion"]["max_frames"] = 8 * 65534
+    extended = SlabInstrument.from_dict(profile)
+    PairProgram(extended, 8 * 65534, (10000, 10430000), 8)
+    with pytest.raises(ValueError, match="Unqualified"):
+        PairProgram(extended, 65535, (10000, 10430000))
+    profile["motion"]["max_frames"] += 1
+    with pytest.raises(ValueError, match="Quest pair"):
+        SlabInstrument.from_dict(profile).require_quest_pair()
+
+    t = PairTiming(2 * 65534, 2)
+    sync = []
+    for first in range(0, t.frames, 127):
+        enc = [
+            5000 + i * 2667 + (i // 65534) * 800000
+            for i in range(first, min(first + 127, t.frames))
+        ]
+        t.append(
+            dict(
+                enc=enc,
+                **{
+                    k: [n + delay for n in enc]
+                    for k, delay in dict(At=1, Ax=4, Ae=934, Bx=1046, Be=1976).items()
+                },
+            )
+        )
+        assert t.trace is None and t.minimum_gap_ms == 1.12
+    for start, end in zip(t.first_enc, t.last_enc):
+        sync.extend([int(start) + 5000, int(end) + 10001])
+    r = t.finish(sync)
+    assert r["verified_pairs"] == 131068 and r["timing_detail"] == "summary"
+    assert r["row_min_gap_ba_ms"] == [6.95, 6.95]
+    assert r["measured_combined_hz"] == pytest.approx(200000 / 2667)
+    sync[2] += 5001
+    with pytest.raises(RuntimeError, match="bracket"):
+        t.finish(sync)
+
+
+def test_pair_block_boundary_rejects_short_gap(ticks) -> None:
+    t = PairTiming(3, 1)
+    t.append({k: v[:2] for k, v in ticks.items()})
+    bad = {k: [v[1] + 2071] for k, v in ticks.items()}
+    with pytest.raises(RuntimeError, match="B frame 2.*A frame 3.*0.99 ms"):
+        t.append(bad)
+    assert t.count == 2
+    t.append({k: v[2:] for k, v in ticks.items()})
+    assert t.finish(ticks["sync"]) == verify_pair_timing(ticks, 3)
+
+
+def test_ni_live_drain_keeps_cumulative_counts(instrument) -> None:
+    config = instrument.to_dict()
+    config["motion"]["max_frames"] = 4096
+    n = 2048
+    ni = NIPairExecutor(
+        PairProgram(SlabInstrument.from_dict(config), n, (10000, 10430000), 2),
+        driver=Mock(),
+        release_owner=Mock(),
+    )
+    ticks = [5000 + i * 2667 + int(i >= 1024) * 70000 for i in range(n)]
+    sync = [5000, ticks[1023] + 5001, ticks[1024], ticks[-1] + 5001]
+
+    class Clock:
+        def __init__(self, values: list[int]) -> None:
+            self.values = values
+            self.in_stream = self
+            self.avail_samp_per_chan = 0
+            self.taken = 0
+
+        def read(self, number_of_samples_per_channel: int, timeout: float) -> list[int]:
+            assert (
+                0 < number_of_samples_per_channel <= min(128, self.avail_samp_per_chan)
+            )
+            start = self.taken
+            self.avail_samp_per_chan -= number_of_samples_per_channel
+            self.taken += number_of_samples_per_channel
+            return self.values[start : self.taken]
+
+    for key, delay in dict(enc=0, At=1, Ax=4, Ae=934, Bx=1046, Be=1976).items():
+        ni.clocks[key] = Clock([v + delay for v in ticks])
+    ni.clocks["sync"] = Clock(sync)
+    ni.clocks["sync"].avail_samp_per_chan = 4
+    ni.monitors = {k: Mock() for k in ("enc", "filtered", "At", "Ax", "Bt", "Bx")}
+    row = ni.tasks["row"] = Mock()
+    row.in_stream.total_samp_per_chan_acquired = 4
+    row.read.return_value = [True, False] * 2
+    for i in range(16, n + 1, 16):
+        for task in ni.monitors.values():
+            task.read.return_value = i
+        for k, clock in ni.clocks.items():
+            if k != "sync":
+                clock.avail_samp_per_chan = i - clock.taken - int(k == "Be" and i < n)
+                clock.total_samp_per_chan_acquired = (
+                    clock.taken + clock.avail_samp_per_chan
+                )
+        assert ni.counts()["enc"] == i
+        assert ni.timing.count == i - int(i < n)
+    assert ni.exposures_finished(ni.counts())
+    result = {}
+    ni.finish(result)
+    assert result["counts"]["enc"] == result["verified_pairs"] == n
+    assert "ticks_10us" not in result and result["timing_detail"] == "summary"
+    assert result["min_gap_ab_ms"] == 1.12

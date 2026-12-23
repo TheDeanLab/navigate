@@ -37,7 +37,7 @@ class PairProgram:
             <= self.rows
             <= self.instrument.to_dict()["motion"]["max_native_rows"]
             or self.frames % self.rows
-            or self.frames < 2 * self.rows
+            or not 2 <= self.frames // self.rows <= 65_534
             or self.delays_ns != (10_000, (1 + PAIR_PHASE_TICKS) * 10_000)
             or not 2 <= self.frames <= self.instrument.to_dict()["motion"]["max_frames"]
         ):
@@ -84,45 +84,10 @@ class PairProgram:
         )
 
 
-def verify_pair_timing(
-    ticks: dict[str, list[int]], frames: int, *, rows: int = 1
-) -> dict[str, Any]:
-    """Check both exposure gaps, including the wrap to the next encoder edge."""
-    if (
-        type(rows) is not int
-        or rows < 1
-        or frames < 2 * rows
-        or frames % rows
-        or len(ticks["sync"]) != 2 * rows
-        or any(len(ticks[k]) != frames for k in ("enc", "At", "Ax", "Ae", "Bx", "Be"))
-    ):
-        raise RuntimeError("Incomplete encoder, SYNC or exposure timestamps")
-    t = {k: np.asarray(v, dtype=np.int64) for k, v in ticks.items()}
-    if any(np.any(np.diff(v) <= 0) for v in t.values()):
-        raise RuntimeError("Nonmonotonic NI timestamps")
-    # SYNC runs from task start. Every other counter uses the first SYNC
-    # as its epoch. Require both boundaries of every row, even if missing
-    # and extra pulses on adjacent rows would cancel in the batch total.
-    bounds = (t["sync"] - t["sync"][0]).reshape(rows, 2)
-    enc = t["enc"].reshape(rows, -1)
-    lead = enc[:, 0] - bounds[:, 0]
-    trailing = bounds[:, 1] - enc[:, -1]
-    max_lag_ticks = ceil(100_000 * (1000 / 100_000) / 52.5)
-    bad = np.flatnonzero(
-        (lead <= 0)
-        | (lead >= PAIR_SYNC_LIMIT_TICKS)
-        | (trailing < -1)
-        | (trailing > max_lag_ticks)
-    )
-    if len(bad):
-        i = int(bad[0])
-        raise RuntimeError(
-            "SYNC does not bracket the encoder train at the qualified cadence: "
-            f"row {i+1}, first edge {lead[i] * 10} µs, trailing lag {trailing[i] * 10} µs "
-            f"(allowed -10 to {max_lag_ticks * 10} µs)"
-        )
-    if np.any(t["Be"].reshape(rows, -1)[:-1, -1] >= bounds[1:, 0]):
-        raise RuntimeError("Camera B exposure reaches the next SYNC window")
+def _check_windows(
+    t: dict[str, np.ndarray], start: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Check every trigger, exposure and clearance in a contiguous block."""
     if np.any(np.abs(t["At"] - t["enc"] - 1) > 2) or np.any(
         np.abs(t["Ax"] - t["At"] - 3) > 3
     ):
@@ -137,6 +102,8 @@ def verify_pair_timing(
     ab = t["Bx"] - t["Ae"]
     ba = t["Ax"][1:] - t["Be"][:-1]
     for gaps, source, target, offset in ((ab, "A", "B", 0), (ba, "B", "A", 1)):
+        if not gaps.size:
+            continue
         index = int(gaps.argmin())
         if gaps[index] < 100:
             period = (
@@ -145,28 +112,155 @@ def verify_pair_timing(
                 else ""
             )
             raise RuntimeError(
-                f"Camera exposure gap below 1 ms from {source} frame {index + 1} "
-                f"to {target} frame {index + 1 + offset} ({gaps[index] / 100:.2f} ms{period})"
+                f"Camera exposure gap below 1 ms from {source} frame {start + index + 1} "
+                f"to {target} frame {start + index + 1 + offset} ({gaps[index] / 100:.2f} ms{period})"
             )
-    return dict(
-        encoder_intervals_ms=(np.diff(enc, axis=1).ravel() / 100).tolist(),
-        row_sync_lead_ms=(lead / 100).tolist(),
-        row_sync_trailing_us=(trailing * 10).tolist(),
-        row_sync_width_ms=((bounds[:, 1] - bounds[:, 0]) / 100).tolist(),
-        sync_to_encoder_ms=int(t["enc"][0]) / 100,
-        sync_width_ms=int(bounds[0, 1]) / 100,
-        sync_trailing_lag_us=int(trailing[0]) * 10,
-        phase_ms=(phase / 100).tolist(),
-        row_min_gap_ab_ms=(ab.reshape(rows, -1).min(axis=1) / 100).tolist(),
-        row_min_gap_ba_ms=(
-            (t["Ax"].reshape(rows, -1)[:, 1:] - t["Be"].reshape(rows, -1)[:, :-1]).min(
-                axis=1
+    return phase, ab, ba
+
+
+_CLOCKS = ("enc", "At", "Ax", "Ae", "Bx", "Be")
+_DETAIL_LIMIT = 600
+
+
+class PairTiming:
+    """Consume aligned latch blocks, carrying one pair across block boundaries.
+
+    Per-row extrema include every sample. Small scans retain the original
+    trace as well. Retraces count for exposure safety but not imaging rate.
+    """
+
+    def __init__(self, frames: int, rows: int) -> None:
+        if type(rows) is not int or rows < 1 or frames < 2 * rows or frames % rows:
+            raise RuntimeError("Incomplete encoder, SYNC or exposure timestamps")
+        self.frames, self.rows = frames, rows
+        self.width = frames // rows
+        self.count = 0
+        self.last: dict[str, int] = {}
+        self.trace: dict[str, list[int]] | None = (
+            {k: [] for k in _CLOCKS} if frames <= _DETAIL_LIMIT else None
+        )
+        self.first_enc = np.zeros(rows, dtype=np.int64)
+        self.last_enc = np.zeros_like(self.first_enc)
+        self.last_be = np.zeros_like(self.first_enc)
+        self.ab = np.full(rows, np.inf)
+        self.ba = np.full(rows, np.inf)
+        self.gap_ba = np.inf
+        self.min_phase, self.max_phase = np.inf, -np.inf
+
+    @property
+    def minimum_gap_ms(self) -> float | None:
+        """Return the worst clearance seen so far, including retraces."""
+        return float(min(self.ab.min(), self.gap_ba)) / 100 if self.count else None
+
+    def append(self, ticks: dict[str, list[int]]) -> None:
+        """Validate a block before admitting it into the running summary."""
+        size = len(ticks["enc"])
+        if (
+            not size
+            or self.count + size > self.frames
+            or any(len(ticks[k]) != size for k in _CLOCKS)
+        ):
+            raise RuntimeError("Incomplete encoder, SYNC or exposure timestamps")
+        start = self.count - int(bool(self.last))
+        t = {
+            k: np.asarray(
+                [self.last[k], *ticks[k]] if self.last else ticks[k], dtype=np.int64
             )
-            / 100
-        ).tolist(),
-        gap_ab_ms=(ab / 100).tolist(),
-        gap_ba_ms=(ba / 100).tolist(),
-    )
+            for k in _CLOCKS
+        }
+        if any(np.any(np.diff(v) <= 0) for v in t.values()):
+            raise RuntimeError("Nonmonotonic NI timestamps")
+        phase, ab, ba = _check_windows(t, start)
+        self.min_phase = min(self.min_phase, int(phase.min()))
+        self.max_phase = max(self.max_phase, int(phase.max()))
+        index, local = np.divmod(np.arange(start, self.count + size), self.width)
+        first, end = local == 0, local == self.width - 1
+        self.first_enc[index[first]] = t["enc"][first]
+        self.last_enc[index[end]] = t["enc"][end]
+        self.last_be[index[end]] = t["Be"][end]
+        np.minimum.at(self.ab, index, ab)
+        if ba.size:
+            inside = ~first[1:]
+            np.minimum.at(self.ba, index[1:][inside], ba[inside])
+            self.gap_ba = min(self.gap_ba, int(ba.min()))
+        self.count += size
+        self.last = {k: int(v[-1]) for k, v in t.items()}
+        if self.trace is not None:
+            for k in _CLOCKS:
+                self.trace[k].extend(ticks[k])
+
+    def finish(self, sync: list[int]) -> dict[str, Any]:
+        """Check all row boundaries and produce JSON-safe evidence."""
+        rows = self.rows
+        if len(sync) != 2 * rows or self.count != self.frames:
+            raise RuntimeError("Incomplete encoder, SYNC or exposure timestamps")
+        edges = np.asarray(sync, dtype=np.int64)
+        if np.any(np.diff(edges) <= 0):
+            raise RuntimeError("Nonmonotonic NI timestamps")
+        # SYNC runs from task start. Every other counter uses the first SYNC
+        # as its epoch. Require both boundaries of every row, even if missing
+        # and extra pulses on adjacent rows would cancel in the batch total.
+        bounds = (edges - edges[0]).reshape(rows, 2)
+        lead = self.first_enc - bounds[:, 0]
+        trailing = bounds[:, 1] - self.last_enc
+        max_lag_ticks = ceil(100_000 * (1000 / 100_000) / 52.5)
+        bad = np.flatnonzero(
+            (lead <= 0)
+            | (lead >= PAIR_SYNC_LIMIT_TICKS)
+            | (trailing < -1)
+            | (trailing > max_lag_ticks)
+        )
+        if len(bad):
+            i = int(bad[0])
+            raise RuntimeError(
+                "SYNC does not bracket the encoder train at the qualified cadence: "
+                f"row {i+1}, first edge {lead[i] * 10} µs, trailing lag {trailing[i] * 10} µs "
+                f"(allowed -10 to {max_lag_ticks * 10} µs)"
+            )
+        if np.any(self.last_be[:-1] >= bounds[1:, 0]):
+            raise RuntimeError("Camera B exposure reaches the next SYNC window")
+        report = dict(
+            row_sync_lead_ms=(lead / 100).tolist(),
+            row_sync_trailing_us=(trailing * 10).tolist(),
+            row_sync_width_ms=((bounds[:, 1] - bounds[:, 0]) / 100).tolist(),
+            sync_to_encoder_ms=int(self.first_enc[0]) / 100,
+            sync_width_ms=int(bounds[0, 1]) / 100,
+            sync_trailing_lag_us=int(trailing[0]) * 10,
+            verified_pairs=self.count,
+            min_gap_ab_ms=float(self.ab.min()) / 100,
+            min_gap_ba_ms=float(self.gap_ba) / 100,
+            row_min_gap_ab_ms=(self.ab / 100).tolist(),
+            row_min_gap_ba_ms=(self.ba / 100).tolist(),
+            phase_range_ms=[self.min_phase / 100, self.max_phase / 100],
+            measured_combined_hz=200000
+            * (self.frames - rows)
+            / int((self.last_enc - self.first_enc).sum()),
+            timing_detail="full" if self.trace is not None else "summary",
+        )
+        if rows > 1:
+            report["combined_hz_including_returns"] = (
+                200000 * (self.frames - 1) / int(self.last_enc[-1] - self.first_enc[0])
+            )
+        if self.trace is not None:
+            t = {k: np.asarray(v, dtype=np.int64) for k, v in self.trace.items()}
+            report.update(
+                encoder_intervals_ms=(
+                    np.diff(t["enc"].reshape(rows, -1), axis=1).ravel() / 100
+                ).tolist(),
+                phase_ms=((t["Bx"] - t["Ax"]) / 100).tolist(),
+                gap_ab_ms=((t["Bx"] - t["Ae"]) / 100).tolist(),
+                gap_ba_ms=((t["Ax"][1:] - t["Be"][:-1]) / 100).tolist(),
+            )
+        return report
+
+
+def verify_pair_timing(
+    ticks: dict[str, list[int]], frames: int, *, rows: int = 1
+) -> dict[str, Any]:
+    """Apply the same cross-block timing checks to an offline capture."""
+    timing = PairTiming(frames, rows)
+    timing.append(ticks)
+    return timing.finish(ticks["sync"])
 
 
 class NIPairExecutor:
@@ -180,6 +274,7 @@ class NIPairExecutor:
         self.ni = driver
         self._uncertain: set[str] = set()
         self.program = program
+        self.timing = PairTiming(program.frames, program.rows)
         self.release_owner = release_owner
         self.tasks: dict[str, Any] = {}
         self.monitors: dict[str, Any] = {}
@@ -450,9 +545,23 @@ class NIPairExecutor:
             self.tasks[name].start()
         a.start()
 
+    def _read_block(self, size: int) -> dict[str, list[int]]:
+        return {
+            k: self.clocks[k].read(number_of_samples_per_channel=size, timeout=0.3)
+            for k in _CLOCKS
+        }
+
     def counts(self) -> dict[str, int]:
         values = {k: int(t.read(timeout=0.1)) for k, t in self.monitors.items()}
         values["sync"] = int(self.tasks["row"].in_stream.total_samp_per_chan_acquired)
+        # Drain only complete pairs. The last exposure latch trails ENC
+        # by nearly 20 ms. Do not wait for it on the camera polling path.
+        if values.get("enc", 0) >= self.timing.count + 10:
+            available = min(
+                self.clocks[k].in_stream.avail_samp_per_chan for k in _CLOCKS
+            )
+            if available:
+                self.timing.append(self._read_block(min(available, 128)))
         return values
 
     def exposures_finished(self, counts: dict[str, int]) -> bool:
@@ -496,21 +605,34 @@ class NIPairExecutor:
                     ),
                 )
             }
-        ticks = {}
-        for key, task in self.clocks.items():
-            n = task.in_stream.avail_samp_per_chan
-            ticks[key] = (
-                task.read(number_of_samples_per_channel=n, timeout=0.3) if n else []
+        sizes = {k: t.in_stream.avail_samp_per_chan for k, t in self.clocks.items()}
+        sync = (
+            self.clocks["sync"].read(
+                number_of_samples_per_channel=sizes["sync"], timeout=0.3
             )
-        evidence["ticks_10us"] = ticks
-        if len(ticks["enc"]) > 1:
-            evidence["measured_combined_hz"] = (
-                200000 * (len(ticks["enc"]) - 1) / (ticks["enc"][-1] - ticks["enc"][0])
-                if ticks["enc"][-1] > ticks["enc"][0]
-                else None
-            )
-        if ticks["enc"]:
-            evidence["sync_to_encoder_ms"] = ticks["enc"][0] / 100
+            if sizes["sync"]
+            else []
+        )
+        evidence["sync_ticks_10us"] = sync
+        evidence["verified_pairs"] = self.timing.count
+        pending = {}
+        if self.timing.trace is not None:
+            pending = {
+                k: (
+                    self.clocks[k].read(
+                        number_of_samples_per_channel=sizes[k], timeout=0.3
+                    )
+                    if sizes[k]
+                    else []
+                )
+                for k in _CLOCKS
+            }
+            trace = {k: self.timing.trace[k] + pending[k] for k in _CLOCKS}
+            evidence["ticks_10us"] = dict(trace, sync=sync)
+            if trace["enc"]:
+                evidence["sync_to_encoder_ms"] = trace["enc"][0] / 100
+        elif self.timing.count:
+            evidence["sync_to_encoder_ms"] = int(self.timing.first_enc[0]) / 100
         levels = (
             self.tasks["row"].read(
                 number_of_samples_per_channel=counts["sync"], timeout=0.3
@@ -532,14 +654,16 @@ class NIPairExecutor:
             raise RuntimeError(
                 "Expected one rising and one falling SYNC transition per row"
             )
-        evidence.update(
-            verify_pair_timing(ticks, self.program.frames, rows=self.program.rows)
-        )
-        if self.program.rows > 1:
-            evidence["combined_hz_including_returns"] = evidence["measured_combined_hz"]
-            evidence["measured_combined_hz"] = 2000 / float(
-                np.mean(evidence["encoder_intervals_ms"])
+        remaining = self.program.frames - self.timing.count
+        if any(sizes[k] != remaining for k in _CLOCKS):
+            raise RuntimeError("Incomplete encoder, SYNC or exposure timestamps")
+        if pending and remaining:
+            self.timing.append(pending)
+        while self.timing.count < self.program.frames:
+            self.timing.append(
+                self._read_block(min(128, self.program.frames - self.timing.count))
             )
+        evidence.update(self.timing.finish(sync))
         if self.counts() != counts:
             raise RuntimeError("Late trigger or exposure during pair drain")
 

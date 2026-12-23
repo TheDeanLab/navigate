@@ -114,6 +114,7 @@ def compile_path_plan(
     optics: Mapping[str, Any] | None = None,
     *,
     physical: bool = False,
+    native: bool = False,
 ) -> tuple[SlabPlan, dict[str, float]]:
     """Select one or both paths and freeze each trigger relative to the encoder.
 
@@ -133,6 +134,8 @@ def compile_path_plan(
         Authoring document used to check arm and camera identities.
     physical : bool
         Use nominal hardware timing in the frozen geometry.
+    native : bool
+        Reserve enough batch capacity for entire uniform row groups.
 
     Returns
     -------
@@ -189,8 +192,20 @@ def compile_path_plan(
     # Fractional periods alternate between the two nearest nanosecond ticks.
     _clearance(data, point, timings, calibration, floor(period))
     plan = plan_slab(calibration, request, view_timings=timings)
-    if any(s.frame_count > data["motion"]["max_frames"] for s in plan.sweeps):
-        raise ValueError("Camera sweep exceeds the profile frame limit")
+    budget = data["motion"]["max_frames"]
+    if physical and any(s.frame_count > 65_534 for s in plan.sweeps):
+        # An odd row count needs at least one three-row batch. Respect
+        # smaller configured budgets as well as the firmware row limit.
+        rows = 2 + len(plan.slow_positions_um) % 2 if native else 1
+        limit = min(65_534, budget // rows)
+        if limit < 2:
+            raise ValueError("Camera sweep exceeds the profile frame limit")
+        request = replace(request, segment_frames=limit)
+        plan = plan_slab(calibration, request, view_timings=timings)
+    if any(s.frame_count > budget for s in plan.sweeps):
+        raise ValueError(
+            f"Camera sweep exceeds the profile frame limit of {budget} per camera"
+        )
     if (
         max(plan.height_positions_um) - min(plan.height_positions_um)
         > data["motion"]["max_height_span_um"]

@@ -327,6 +327,7 @@ def native_raster_candidates(plan: SlabPlan) -> tuple[NativeRasterCandidate, ...
         sweep = plan.sweeps[group[0]]
         key = (
             sweep.height_index,
+            sweep.segment_index,
             sweep.focus_um,
             sweep.channel,
             tuple(plan.sweeps[index].view.view_id for index in group),
@@ -464,6 +465,11 @@ class StagedNativeRaster(PreparedScan):
         except ScanError as error:
             resolution = self.slow_capabilities.encoder_counts_per_mm
             lines = values.get("Z", 0)
+            # During restore, firmware can round the saved single-line
+            # endpoint on the *outgoing* raster's interval count. Only
+            # retry our own snapshot, never an arbitrary one-line write.
+            if lines == 1 and values == dict(self.snapshot.scanv):
+                lines = len(self.raster_program.slow_positions_mm)
             if (
                 not str(error).startswith("ASI readback mismatch")
                 or command != "SCANV"

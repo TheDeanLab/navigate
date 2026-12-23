@@ -279,12 +279,21 @@ class ASISlabStageAdapter(SlabStageAdapter):
                 raise RuntimeError(f"Unconfirmed zero internal {name}")
 
     def _all_axes_idle(self) -> None:
+        self._check_idle_except()
+
+    def _check_idle_except(self, settling_axis: str | None = None) -> bool:
+        """Require confirmed idle, allowing only an owned axis to finish settling."""
+        idle = True
         axes = self.tiger.default_axes_sequence
         if not axes:
             raise RuntimeError("Tiger axis inventory unavailable")
         for axis in axes:
-            if self.tiger._scan_exchange(f"RS {axis}?") != ":A N":
+            reply = self.tiger._scan_exchange(f"RS {axis}?")
+            if axis == settling_axis and reply == ":A B":
+                idle = False
+            elif reply != ":A N":
                 raise RuntimeError(f"Tiger {axis} is busy or unreadable")
+        return idle
 
     def _manual_input_assignments(self) -> dict[str, int]:
         """Read restorable manual-input assignments, not joystick presence."""
@@ -619,11 +628,39 @@ class ASISlabMotion(SlabMotionSession):
         """
         approach = self.evidence["fast_approach"]
         approach["corrections"] = 0
+        moved_row = any(
+            t["axis"] == self.slow for t in self.evidence.get("transitions", ())
+        )
         for attempt in range(2):
             deadline = time.monotonic() + 0.75
+            timeout = deadline + 5.0
             while True:
                 self._check_cancel()
-                self.backend._all_axes_idle()
+                if moved_row:
+                    # The loaded servo can briefly re-enter busy after its first
+                    # idle indication. Never launch until idle is continuous.
+                    idle = self.backend._check_idle_except(self.slow)
+                    for axis, expected in (
+                        (self.slow, self.spec.sweep.slow_um),
+                        (self.height, self.spec.sweep.height_um),
+                    ):
+                        value = self.tiger.get_axis_position_um(axis)
+                        self.backend.check_position(axis, value)
+                        if not math.isclose(
+                            value, expected, abs_tol=0.300001, rel_tol=0
+                        ):
+                            raise RuntimeError(f"Tiger {axis} drift during approach")
+                    if not idle:
+                        approach["row_busy_polls"] = (
+                            approach.get("row_busy_polls", 0) + 1
+                        )
+                        deadline = time.monotonic() + 0.75
+                        if deadline > timeout:
+                            raise RuntimeError(
+                                "Tiger row did not settle during approach"
+                            )
+                else:
+                    self.backend._all_axes_idle()
                 actual = self.tiger.get_axis_position_um(self.fast)
                 self.backend.check_position(self.fast, actual)
                 approach["readback_um"] = actual
@@ -631,6 +668,9 @@ class ASISlabMotion(SlabMotionSession):
                     raise RuntimeError(
                         "Tiger drift outside the approach correction window"
                     )
+                if moved_row and not idle:
+                    time.sleep(0.025)
+                    continue
                 if abs(actual - target) > 0.200001:
                     break
                 if time.monotonic() >= deadline:

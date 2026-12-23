@@ -107,6 +107,8 @@ motion:
   row_speed_um_s: 100
   height_speed_um_s: 99
   max_height_span_um: 2
+  # Per camera across a batch. Two rows of 1,024 pairs require at least
+  # 2,048. Keep the commissioning budget until storage has been tested.
   max_frames: 600
   max_native_rows: 8
   axis_max_span_um: {Z: 2}

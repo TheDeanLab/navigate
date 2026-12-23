@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import threading
 import time
 from collections.abc import Mapping
@@ -103,6 +104,33 @@ def _read_calibration(value: Mapping[str, Any]) -> SlabCalibration:
             raise ValueError("Calibration file exceeds the 4 MiB limit")
         calibration_data = json.loads(content)
     return SlabCalibration.from_dict(calibration_data)
+
+
+def _pair_storage(
+    plan: SlabPlan, settings: Mapping[str, Any]
+) -> tuple[int | None, str | None]:
+    """Check the raw pixel budget on the selected filesystem before new runs."""
+    if not (
+        settings.get("backend") == "physical"
+        and plan.view_timings
+        and settings.get("output_directory")
+    ):
+        return None, None
+    root = Path(settings["output_directory"])
+    while not root.exists() and root.parent != root:
+        root = root.parent
+    try:
+        free = shutil.disk_usage(root).free
+    except OSError as error:
+        return None, f"Cannot check free space on {root}: {error}"
+    # Prior attempts still occupy space, but verified completed groups need
+    # no new pixels. Never charge a resumed job for the entire volume again.
+    if not settings.get("resume") and free < plan.total_bytes:
+        return free, (
+            f"Raw paired images need {plan.total_bytes/1e9:.2f} GB plus metadata. "
+            f"Only {free/1e9:.2f} GB free on {root}."
+        )
+    return free, None
 
 
 def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
@@ -201,6 +229,7 @@ def _normalize(settings: Mapping[str, Any]) -> tuple[dict[str, Any], SlabPlan]:
             exposure,
             optical_geometry,
             physical=value["backend"] == "physical",
+            native=value.get("scan_execution") == "native",
         )
         request = plan.request
         path_settings = {
@@ -301,6 +330,14 @@ def _summary(plan: SlabPlan) -> dict[str, Any]:
                     "sweep_id": sweep.sweep_id,
                     "height_index": sweep.height_index,
                     "row_index": sweep.row_index,
+                    **(
+                        {
+                            "segment_index": sweep.segment_index,
+                            "segment_count": sweep.segment_count,
+                        }
+                        if hasattr(sweep, "segment_count")
+                        else {}
+                    ),
                     "view_id": sweep.view.view_id,
                     "channel": sweep.channel,
                     "fast_start_um": sweep.fast_start_um,
@@ -697,10 +734,15 @@ class SlabAcquisitionService:
                             request_id=normalized["request_id"],
                         )
                         raise
+            free, storage_error = _pair_storage(plan, normalized)
+            if storage_error:
+                blockers.append(storage_error)
             self._execution_allowed = not blockers
             self._settings = normalized
             self._plan = plan
             preview = _summary(plan)
+            if free is not None:
+                preview["free_bytes"] = free
             if plan.view_timings:
                 from navigate.config.slab_instrument import SlabInstrument
                 from navigate.model.slab_interleaving import timing_report
@@ -886,6 +928,9 @@ class SlabAcquisitionService:
                 raise FileExistsError(
                     "Slab output exists; choose resume or a new directory"
                 )
+            _, storage_error = _pair_storage(plan, frozen)
+            if storage_error:
+                raise ValueError(storage_error)
             from uuid import uuid4
             from navigate.model.slab_preview import SlabPreviewPublisher
 
@@ -940,6 +985,23 @@ class SlabAcquisitionService:
     ) -> None:
         previous: tuple[str, int, str] | None = None
         last_event = 0.0
+        # Filesystem queries may block on an external volume. Neither the
+        # camera drain loop nor the Tk event loop waits on this sampler.
+        stop_space = threading.Event()
+        free_bytes: int | None = None
+        total_frames = plan.total_frames
+
+        def watch_storage() -> None:
+            nonlocal free_bytes
+            root = Path(settings["output_directory"])
+            while not stop_space.is_set():
+                try:
+                    free_bytes = shutil.disk_usage(
+                        root if root.exists() else root.parent
+                    ).free
+                except OSError:
+                    free_bytes = None
+                stop_space.wait(2)
 
         def progress(value: SlabProgress) -> None:
             nonlocal previous, last_event
@@ -947,6 +1009,15 @@ class SlabAcquisitionService:
             now = time.monotonic()
             if key != previous or now - last_event >= 0.1:
                 fields = value.to_dict()
+                if value.telemetry is not None:
+                    live = fields["telemetry"]
+                    live["free_bytes"] = free_bytes
+                    remaining = (
+                        total_frames - live["completed_frames"] - sum(live["cameras"])
+                    )
+                    live["imaging_seconds_left"] = max(0, remaining) / (
+                        2 * plan.sampling.frame_rate_hz
+                    )
                 fields["sweep_status"] = fields.pop("status")
                 self._publish(self._payload("acquire", "progress", **fields))
                 previous, last_event = key, now
@@ -1031,6 +1102,10 @@ class SlabAcquisitionService:
                     )
                     for sweep in plan.sweeps
                 }
+            if getattr(backend, "physical_interleaved", False):
+                threading.Thread(
+                    target=watch_storage, name="slab-storage", daemon=True
+                ).start()
             result = coordinator.run_slab(
                 plan,
                 settings["output_directory"],
@@ -1083,6 +1158,7 @@ class SlabAcquisitionService:
         except Exception as exc:  # noqa: BLE001 - retain any failed worker outcome
             error = str(exc)
         finally:
+            stop_space.set()
             if (
                 not simulation
                 and backend.sessions

@@ -146,6 +146,7 @@ def plan_to_dict(plan: SlabPlan) -> dict[str, Any]:
         ("traversal", "unidirectional"),
         ("sweep_order", "channel_view_row"),
         ("view_groups", ()),
+        ("segment_frames", None),
     ):
         if request.get(name, default) == default:
             request.pop(name, None)
@@ -214,6 +215,7 @@ class SlabProgress:
     saved_frames: int
     expected_frames: int
     status: str
+    telemetry: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         FrameStream(self.acquisition_id, self.sweep_id, self.attempt_id, "progress")
@@ -240,7 +242,10 @@ class SlabProgress:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a detached event payload suitable for the model event queue."""
-        return asdict(self)
+        event = asdict(self)
+        if self.telemetry is None:
+            event.pop("telemetry")
+        return event
 
 
 @dataclass(frozen=True)
@@ -635,13 +640,9 @@ def _verify_complete(
         raise ValueError("Saved execution result differs from its manifest")
     index = attempt.sweep_index
     sweep = manifest.plan.sweeps[index]
-    positions = tuple(
-        dict.fromkeys(
-            (item.height_index, item.row_index) for item in manifest.plan.sweeps
-        )
-    )
+    positions = tuple(dict.fromkeys(item.position_key for item in manifest.plan.sweeps))
     channels = manifest.plan.request.channels
-    position = positions.index((sweep.height_index, sweep.row_index))
+    position = positions.index(sweep.position_key)
     channel = channels.index(sweep.channel)
     bounds = (len(positions), len(channels), 1, sweep.frame_count)
     expected_spec = SweepSpec(
@@ -712,6 +713,7 @@ def _verify_complete(
             or record["frame_ordinal"] != ordinal
             or record["height_index"] != sweep.height_index
             or record["row_index"] != sweep.row_index
+            or record["segment_index"] != sweep.segment_index
             or record["view_id"] != sweep.view.view_id
             or record["channel_id"] != sweep.channel
             or record["destination"]

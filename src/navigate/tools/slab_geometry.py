@@ -22,10 +22,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from itertools import product
+from itertools import groupby, product
 from math import ceil, floor, hypot, isclose, isfinite
 from numbers import Real
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 
@@ -169,6 +169,9 @@ class SlabRequest:
         determine adequate acceleration/settling distance for its hardware.
     padding_frames : int
         Extra acquired planes at each end, excluded from the coverage claim.
+    segment_frames : int, optional
+        Maximum encoder samples per continuous paired line. Longer lines
+        are divided into separately armed groups on the original lattice.
     max_sweeps : int
         Allocation guard; reject larger plans before materializing their sweeps.
     """
@@ -192,6 +195,7 @@ class SlabRequest:
     traversal: str = "unidirectional"
     sweep_order: str = "channel_view_row"
     view_groups: tuple[tuple[str, ...], ...] = ()
+    segment_frames: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.bounds, Bounds3D):
@@ -275,6 +279,8 @@ class SlabRequest:
         object.__setattr__(self, "view_groups", tuple(groups))
         _integer(self.padding_frames, "padding_frames")
         _integer(self.max_sweeps, "max_sweeps", 1)
+        if self.segment_frames is not None:
+            _integer(self.segment_frames, "segment_frames", 2)
 
 
 @dataclass(frozen=True)
@@ -376,6 +382,14 @@ class SweepPlan:
     origin_um: Vector3
     fast_direction: Vector3
 
+    # Class variables keep unsegmented sweep files and hashes byte compatible.
+    segment_index: ClassVar[int] = 0
+
+    @property
+    def position_key(self) -> tuple[int, int, int]:
+        """Return the spatial destination shared by the two camera views."""
+        return self.height_index, self.row_index, self.segment_index
+
     def frame_position(self, index: int) -> float:
         """Return an absolute fast-axis target for a valid acquisition index."""
         _integer(index, "frame index")
@@ -425,6 +439,67 @@ class SweepPlan:
             self.view.usable_half_width_um,
             self.view.usable_half_height_um,
         )
+
+
+@dataclass(frozen=True)
+class StripSegment(SweepPlan):
+    """Part of a line. Only the union covers the parent's coverage_bounds."""
+
+    segment_index: int = 0
+    segment_start: int = 0
+    segment_count: int = 1
+
+
+def _partition_lines(sweeps: list[SweepPlan], request: SlabRequest) -> list[SweepPlan]:
+    """Split aligned lines after timing expansion, preserving both signed lattices."""
+    limit = request.segment_frames
+    if limit is None or max(s.frame_count for s in sweeps) <= limit:
+        return sweeps
+    if (
+        request.traversal != "unidirectional"
+        or request.sweep_order != "channel_view_row"
+        or len(request.view_groups) != 1
+        or len(request.view_groups[0]) != 2
+        or set(request.view_groups[0]) != {s.view.view_id for s in sweeps}
+        or request.padding_frames
+    ):
+        raise ValueError(
+            "Segmented scans require two paired, unpadded, one-direction views in channel/view/row order"
+        )
+    # Preserve view-major storage within each segment. Rows with matching
+    # geometry stay consecutive so the native compiler can batch them.
+    count = max((s.frame_count + limit - 1) // limit for s in sweeps)
+    if count * len(sweeps) > request.max_sweeps:
+        raise ValueError("Segmented slab exceeds max_sweeps")
+    if min(s.frame_count for s in sweeps) < 2 * count:
+        raise ValueError("Each strip segment must contain at least two frames")
+    result = []
+    for _, lines in groupby(sweeps, key=lambda s: (s.height_index, s.channel)):
+        series = tuple(lines)
+        for segment in range(count):
+            for s in series:
+                start = s.frame_count * segment // count
+                stop = s.frame_count * (segment + 1) // count
+                first, last = s.frame_position(start), s.frame_position(stop - 1)
+                result.append(
+                    StripSegment(
+                        **{
+                            **vars(s),
+                            "sweep_id": len(result),
+                            "segment_index": segment,
+                            "segment_count": count,
+                            "segment_start": start,
+                            "fast_start_um": first,
+                            "fast_end_um": last,
+                            "approach_um": first + (s.approach_um - s.fast_start_um),
+                            "departure_um": last + (s.departure_um - s.fast_end_um),
+                            "origin_um": s.image_center(start),
+                            "frame_count": stop - start,
+                            "valid_frame_stop": stop - start,
+                        }
+                    )
+                )
+    return result
 
 
 @dataclass(frozen=True)
@@ -516,7 +591,7 @@ def _grouped_sweep_indices(
     sweeps: tuple[SweepPlan, ...], view_groups: tuple[tuple[str, ...], ...]
 ) -> tuple[tuple[int, ...], ...]:
     lookup = {
-        (s.height_index, s.row_index, s.channel, s.view.view_id): index
+        (s.position_key, s.channel, s.view.view_id): index
         for index, s in enumerate(sweeps)
     }
     if len(lookup) != len(sweeps):
@@ -530,8 +605,7 @@ def _grouped_sweep_indices(
         group = selected_groups.get(sweep.view.view_id, (sweep.view.view_id,))
         try:
             indices = tuple(
-                lookup[(sweep.height_index, sweep.row_index, sweep.channel, view)]
-                for view in group
+                lookup[(sweep.position_key, sweep.channel, view)] for view in group
             )
         except KeyError as error:
             raise ValueError(
@@ -1140,6 +1214,7 @@ def plan_slab(
             replace(sweep, sweep_id=index)
             for index, sweep in enumerate(sorted(sweeps, key=order))
         ]
+    sweeps = _partition_lines(sweeps, request)
     return SlabPlan(
         calibration,
         request,

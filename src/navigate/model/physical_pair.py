@@ -560,6 +560,16 @@ class PairSession:
         self.motion.start()
         self.started = True
 
+    def live_counts(self) -> dict[str, Any]:
+        """Snapshot the last poll without touching the camera or NI driver."""
+        return dict(
+            edges=dict(self.counts),
+            cameras=[self.members[s.stream]._camera_count for s in self.specs[:2]],
+            min_gap_ms=self.ni.timing.minimum_gap_ms,
+            verified_pairs=self.ni.timing.count,
+            ring_capacity=self.capacity,
+        )
+
     def _check_encoder_start(self, counts: dict[str, int]) -> dict[str, int]:
         """Stop early if SYNC rises during run-in and no encoder edge follows.
 

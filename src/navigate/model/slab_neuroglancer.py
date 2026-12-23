@@ -158,6 +158,14 @@ def _describe(
         "channel_id": saved.sweep.channel,
         "height_index": saved.sweep.height_index,
         "row_index": saved.sweep.row_index,
+        **(
+            {
+                "segment_index": saved.sweep.segment_index,
+                "segment_start": saved.sweep.segment_start,
+            }
+            if hasattr(saved.sweep, "segment_start")
+            else {}
+        ),
         "shape": shape,
         "chunks": [min(size, chunk) for size, chunk in zip(shape, (8, 128, 128))],
         "dtype": saved.dtype.str,
@@ -200,6 +208,11 @@ def _state(
                 "name": (
                     f"{source['view_id']}/{source['channel_id']} "
                     f"height {source['height_index']} row {source['row_index']}"
+                    + (
+                        f" segment {source['segment_index']}"
+                        if "segment_index" in source
+                        else ""
+                    )
                 ),
                 "source": {
                     "url": f"zarr://{_DATA_ROOT}/sources/{source['id']}",

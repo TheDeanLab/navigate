@@ -384,9 +384,9 @@ def test_native_preview_validates_and_groups_once_for_many_singleton_candidates(
         native_raster.plan_sweep_groups,
     )
 
-    def checked_plan(*args):
+    def checked_plan(*args, **kwargs):
         counts["plan"] += 1
-        return original_plan(*args)
+        return original_plan(*args, **kwargs)
 
     def checked_groups(*args):
         counts["groups"] += 1
@@ -494,3 +494,32 @@ def test_native_restoration_retries_line_increment_rounding(tiger):
     assert len(writes) == 2
     assert tiger.serial.settings == before
     assert staged.closed and not tiger._scan_sessions
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_native_restore_single_row_rechecks_outgoing_rounding(
+    tiger, persistent: bool
+) -> None:
+    tiger.serial.settings["1", "SCANV"]["Z"] = 1
+    before = deepcopy(tiger.serial.settings)
+    fast, slow = axes(tiger)
+    staged = stage_native_raster(tiger, fast, slow, program())
+    respond = tiger.serial.respond
+    writes = []
+
+    def rounded(command: str) -> str:
+        reply = respond(command)
+        if command.startswith("1SCANV X=0 Y=1 Z=1"):
+            writes.append(command)
+            if persistent or len(writes) == 1:
+                tiger.serial.settings["1", "SCANV"]["Y"] -= 0.00001
+        return reply
+
+    tiger.serial.respond = rounded
+    if persistent:
+        with pytest.raises(ScanError, match="readback mismatch"):
+            staged.restore()
+        assert not staged.closed
+        tiger.serial.respond = respond
+    staged.restore()
+    assert len(writes) == 2 and tiger.serial.settings == before

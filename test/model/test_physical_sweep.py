@@ -1808,3 +1808,41 @@ def test_paired_native_staging_preserves_groups_and_retrace(
     motion.restore()
     motion.release()
     assert motion.evidence["retrace_percent"]["restored"] == 67
+
+
+@pytest.mark.parametrize(
+    "response", ["transient", "persistent", "foreign", "malformed", "drift"]
+)
+def test_pair_approach_only_waits_for_owned_row_servo(setup, response: str) -> None:
+    motion = setup.session.motion
+    motion.evidence.update(fast_approach={}, transitions=[{"axis": "Y"}])
+    setup.positions.update(
+        X=0.0, Y=motion.spec.sweep.slow_um, Z=motion.spec.sweep.height_um
+    )
+    if response == "drift":
+        setup.positions["Y"] += 0.4
+    exchange = setup.tiger._scan_exchange.side_effect
+    calls = 0
+
+    def status(cmd: str, **kwargs) -> str:
+        nonlocal calls
+        if cmd == "RS Z?" and response == "foreign":
+            return ":A B"
+        if cmd == "RS Y?":
+            calls += 1
+            if response == "malformed":
+                return "?"
+            if calls == 1 or response == "persistent":
+                return ":A B"
+        return exchange(cmd, **kwargs)
+
+    setup.tiger._scan_exchange.side_effect = status
+    if response == "transient":
+        motion._settle_pair_approach(0.0)
+        assert motion.evidence["fast_approach"]["row_busy_polls"] == 1 and calls > 1
+    else:
+        with pytest.raises(
+            RuntimeError, match="drift|busy or unreadable|did not settle"
+        ):
+            motion._settle_pair_approach(0.0)
+    setup.tiger.move_axis.assert_not_called()

@@ -66,6 +66,7 @@ def make_controller(settings=None, microscope_optics=None, microscope_name=""):
         "center_um",
     )
     view = SimpleNamespace(
+        show_telemetry=MagicMock(),
         variables={name: Variable() for name in DEFAULT_VALUES},
         inputs={name: Widget() for name in DEFAULT_VALUES},
         buttons={
@@ -1474,3 +1475,47 @@ def test_path_selection_round_trips_per_camera_rate(tmp_path, mode, label, rate)
     assert collected["request"]["frame_rate_hz"] == 37.5
     assert not collected["request"]["view_ids"]
     assert not collected["request"].get("view_groups")
+
+
+def test_pair_dashboard_uses_help_area_and_restores_it(ui) -> None:
+    from navigate.view.popups.continuous_slab_popup import ContinuousSlabPopup
+
+    controller, _, view, _ = ui
+    ready(ui)
+    assert controller.acquire()
+    view.live_summary = Variable()
+    view.help_text = Variable()
+    view.guidance = Widget()
+    view.show_telemetry = ContinuousSlabPopup.show_telemetry.__get__(view)
+    data = dict(
+        edges=dict(enc=12, sync=1, At=12, Bt=12, Ax=12, Bx=11),
+        cameras=[11, 10],
+        min_gap_ms=1.11,
+        verified_pairs=9,
+        imaging_seconds_left=12.3,
+        saved=19,
+        batch_frames=120,
+        backlog=2,
+        staging=2,
+        capacity=20,
+        free_bytes=1e12,
+        bytes_per_second=1.4e9,
+        fps=[37.5, 37.5],
+    )
+    controller._apply_status(
+        dict(request_id=controller._request_id, status="progress", telemetry=data)
+    )
+    for part in (
+        "B 37.5 Hz",
+        "ENC 12",
+        "1.11 ms",
+        "19/120",
+        "queued 2",
+        "2/20",
+        "1400 MB/s",
+        "1000.0 GB",
+        "12.3 s",
+    ):
+        assert part in view.live_summary.get()
+    controller._apply_status(dict(request_id=controller._request_id, status="complete"))
+    assert view.guidance.options["textvariable"] is view.help_text

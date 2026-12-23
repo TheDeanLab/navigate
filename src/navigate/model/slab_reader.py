@@ -126,9 +126,10 @@ class SavedSweep:
             )
             if chunk.is_symlink() or chunk.stat().st_size != frame_bytes:
                 raise ValueError("Raw frame chunk changed after source verification")
-            with chunk.open("rb") as source, mmap.mmap(
-                source.fileno(), 0, access=mmap.ACCESS_READ
-            ) as mapped:
+            with (
+                chunk.open("rb") as source,
+                mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as mapped,
+            ):
                 plane = np.ndarray(
                     self.sweep.view.shape, dtype=self.dtype, buffer=mapped
                 )
@@ -243,9 +244,7 @@ def open_saved_slab(
         if not accepted:
             raise ValueError("No complete sweeps are available for reconstruction")
         positions = tuple(
-            dict.fromkeys(
-                (sweep.height_index, sweep.row_index) for sweep in manifest.plan.sweeps
-            )
+            dict.fromkeys(sweep.position_key for sweep in manifest.plan.sweeps)
         )
         sweeps = []
         for index, attempt in sorted(accepted.items()):
@@ -270,7 +269,7 @@ def open_saved_slab(
                     attempt,
                     location,
                     np.dtype(pixels.dtype),
-                    positions.index((sweep.height_index, sweep.row_index)),
+                    positions.index(sweep.position_key),
                     manifest.plan.request.channels.index(sweep.channel),
                     max_read_bytes,
                     lease,

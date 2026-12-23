@@ -602,6 +602,10 @@ class SlabInstrument:
         # Travel budgets are installation policy. Keep the Z guard mandatory
         # even when an installation permits multiple specimen heights.
         motion = data["motion"]
+        # Allow smaller installation-specific budgets, including legacy
+        # 600-pair profiles. The Tiger count is per row, not per batch.
+        if 2 <= motion["max_frames"] <= 65_534 * template["motion"]["max_native_rows"]:
+            template["motion"]["max_frames"] = motion["max_frames"]
         height = motion["max_height_span_um"]
         if 1 < height <= 2000 and motion["axis_max_span_um"] == {"Z": height}:
             template["motion"].update(

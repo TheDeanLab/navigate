@@ -291,9 +291,7 @@ class SweepCoordinator:
             and getattr(self.backend, "physical_interleaved", False),
         )
         self._journal = journal
-        positions = tuple(
-            dict.fromkeys((s.height_index, s.row_index) for s in plan.sweeps)
-        )
+        positions = tuple(dict.fromkeys(s.position_key for s in plan.sweeps))
         channels = plan.request.channels
         attempts = [
             item.result for item in journal.manifest.attempts if item.result is not None
@@ -303,6 +301,12 @@ class SweepCoordinator:
             self.backend.execution_groups(plan)
             if getattr(self.backend, "native_raster", False)
             else plan_sweep_groups(plan)
+        )
+        completed_frames = sum(
+            plan.sweeps[i].frame_count
+            for i in {
+                a.sweep_index for a in journal.manifest.attempts if a.execution_complete
+            }
         )
         for indices in groups:
             if cancelled is not None and cancelled():
@@ -338,12 +342,7 @@ class SweepCoordinator:
                         ),
                         plan.request.timing_mode,
                         round(1_000_000_000 / plan.sampling.frame_rate_hz),
-                        positions.index(
-                            (
-                                plan.sweeps[index].height_index,
-                                plan.sweeps[index].row_index,
-                            )
-                        ),
+                        positions.index(plan.sweeps[index].position_key),
                         channels.index(plan.sweeps[index].channel),
                         (
                             len(positions),
@@ -385,6 +384,7 @@ class SweepCoordinator:
                         cancelled=cancelled,
                         progress=progress,
                         sweep_indices=indices,
+                        completed_frames=completed_frames,
                         total_sweeps=len(plan.sweeps),
                         native_raster=getattr(self.backend, "native_raster", False),
                         physical_pair=self.allow_physical and bool(plan.view_timings),
@@ -440,6 +440,7 @@ class SweepCoordinator:
                     break
             if not results or not all(result.complete for result in results):
                 break
+            completed_frames += sum(spec.sweep.frame_count for spec in specs)
         result = SlabRunResult(tuple(attempts), len(plan.sweeps), was_cancelled)
         journal.finish_run(cancelled=was_cancelled)
         telemetry = {}
@@ -587,7 +588,7 @@ class SweepCoordinator:
                     ),
                     height_index=spec.sweep.height_index,
                     row_index=spec.sweep.row_index,
-                    segment_index=0,
+                    segment_index=spec.sweep.segment_index,
                     view_id=spec.sweep.view.view_id,
                     channel_id=spec.sweep.channel,
                     planned_position_um=spec.sweep.image_center(ordinal),

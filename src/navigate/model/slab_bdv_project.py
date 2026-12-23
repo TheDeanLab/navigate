@@ -261,7 +261,8 @@ def export_bigstitcher_project(
             index = saved.attempt.sweep_index
             setup = BdvSetup(
                 index,
-                f"{sweep.view.view_id}/{sweep.channel} height {sweep.height_index} row {sweep.row_index}",
+                f"{sweep.view.view_id}/{sweep.channel} height {sweep.height_index} row {sweep.row_index}"
+                + (f" segment {sweep.segment_index}" if sweep.segment_index else ""),
                 shape,
                 tuple(tuple(float(x) for x in row) for row in affine),
                 sweep.view.view_id,
@@ -270,6 +271,7 @@ def export_bigstitcher_project(
                 sweep.row_index,
                 saved.attempt.stream.sweep_id,
                 saved.attempt.stream.attempt_id,
+                segment_index=sweep.segment_index,
             )
             group_name = f"sources/setup{index}"
             group = output / group_name

@@ -135,12 +135,24 @@ single-camera profile in :code:`continuous_slab`. The paired backend checks
 the two camera and frame-grabber identities, NI serial numbers and wiring.
 Changing an example profile cannot qualify a different camera for motion.
 
-**Commissioning status.** Physical single-row timing has been exercised.
-The paired multi-row, multi-height, native batch and resume paths have
-software tests with emulated devices. They still need bench qualification.
+**Commissioning status.** Fixed-height tests with the two Quest cameras
+covered independent rows and native batches in both directions. The
+multi-height tests used emulated devices. A successful timing check does
+not establish optical alignment or qualify a second illumination path.
 Both camera Timing Out 2 connectors must be low and laser inputs isolated
 for scope-only tests. An oscilloscope trace cannot qualify a laser driver
 under load or an independent inhibit.
+
+On 22 December 2026 the fixed-height GUI tests included 2, 4 and 8
+native rows of 32 pairs each, in both directions. Longer two-row tests
+used 1,024 pairs per row. Each direction sustained 74.98 Hz combined
+during imaging and saved 4,096 images. All images were read back and
+checked against their validity masks. The minimum exposure clearance
+in each long run was 1.11 ms. Cancel was tested during forward imaging,
+after the first reverse row and during the reverse retrace. Each resume
+repeated the interrupted two-row batch and saved 96 frames per camera
+in the same Navigate session. These are measurements from one instrument
+with the profile and timing below.
 
 1. In **Advanced Stage**, save the absolute stage limits and keep them
    enabled. Use a specimen reference with the correct axis and view IDs.
@@ -159,9 +171,11 @@ under load or an independent inhibit.
    Leave the installed budget unchanged until the travel is commissioned.
 4. Choose **Independent rows** to restart both camera streams at every row.
    For **Native raster**, choose one direction and verify Tiger row SYNC.
-   Each batch needs 2–8 uniformly spaced rows at one height with at most
-   600 frames **per camera across the batch**. A partition that would leave
-   one row alone is rejected. Each view keeps its own disk indices.
+   Each batch needs 2–8 uniformly spaced rows at one height. The paired
+   profile's :code:`motion.max_frames` limits the total number of frames
+   **per camera across a batch**. For example, two rows of 1,024 pairs
+   require a budget of at least 2,048. A partition that would leave one
+   row alone is rejected. Each view keeps its own disk indices.
 5. Select **Preview**. Check the batch count, limits, requested heights,
    per-camera delays and planned clearances in **Readiness**. During capture
    every row must have both SYNC edges, a matching encoder train, both
@@ -175,6 +189,56 @@ under load or an independent inhibit.
    identity or a position outside the original allowed window blocks resume.
    Recover the hardware and use a new run if the journal cannot be verified.
    Earlier physical runs without the paired resume version remain read-only.
+
+Monitor a paired run
+~~~~~~~~~~~~~~~~~~~~
+
+Choose a folder on the intended acquisition drive. **Preview** shows
+uncompressed image bytes and available disk space. A new physical paired
+run is blocked if the raw images alone exceed that space. Leave room
+for metadata, filesystem overhead and any interrupted attempts. A resumed
+run retains earlier files, so check free space again before continuing.
+
+During capture the guidance area shows the following information twice
+per second.
+
+* Each camera's delivered frame rate, trigger count, exposure count and
+  image count. A temporary difference during readout is expected.
+* Encoder pulses, row SYNC edges and the minimum gap between measured
+  any-row exposure windows in the current batch. The gap updates as
+  complete timestamp blocks arrive. The final check includes the last
+  partial block, both directions of the A/B sequence and row boundaries.
+* Writer throughput in uncompressed MB/s, acknowledged frames, pending
+  writes, occupied staging buffers and free space. The rate includes
+  buffering by the operating system. It can drop to zero between rows.
+* Estimated remaining imaging time at the requested cadence. Allow extra
+  time for positioning, returns, cleanup, storage and exports.
+
+Long paired strips
+~~~~~~~~~~~~~~~~~~~
+
+The paired NI reader drains timestamps during acquisition. Up to 600
+pairs retain a full timing trace. Longer batches save the number of
+verified pairs, phase range, per-row SYNC timing and minimum exposure
+gaps in :file:`hardware-evidence.json`. A missed edge, a mismatched
+counter or a gap below 1 ms still invalidates the group.
+
+The Tiger ENC_INT_2 limit is 65,534 samples per continuous line. A longer
+paired line uses separate scan segments. Use one direction, no frame
+padding and the channel, view, row order. Each segment starts and stops
+separately. The plan preserves the original signed encoder positions and
+the exposure delay of each arm. The row entry in **Preview** includes
+the segment number and total. Each segment has its own disk destination,
+Neuroglancer sources and BigStitcher tile. Verify the stage travel and
+velocity settling at every segment before using a new installation.
+
+A 300 mm strip at 1.4 µm pitch needs about 214,300 pairs, or 8.1 TB
+of full-resolution 16-bit pixels for a single row at one height. The
+300 mm geometry has software tests only. Segmentation cannot extend
+physical travel or available storage.
+
+Timing studies
+~~~~~~~~~~~~~~
 
 For timing studies, each version-2 operating point can override
 :code:`phase_fraction` and declare :code:`minimum_period_ns`,

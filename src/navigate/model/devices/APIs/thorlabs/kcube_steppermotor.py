@@ -13,8 +13,6 @@ import ctypes.wintypes
 from enum import IntEnum
 from typing import Optional
 
-from navigate.model.devices.APIs.thorlabs.kcube_requests import request_update
-
 # from System import Decimal  # necessary for real world units
 
 """
@@ -624,31 +622,10 @@ def KST_HomeDevice(serial_no):
     return __dll.SCC_Home(serial_no.encode(CODING))
 
 
-def KST_GetVelocityParams(serial_no: str) -> tuple[int, int]:
-    """Request fresh SCC move parameters in velocity, acceleration order."""
-    serial = serial_no.encode(CODING)
-    acceleration, velocity = ctypes.c_int(), ctypes.c_int()
-    request, get = __dll.SCC_RequestVelParams, __dll.SCC_GetVelParams
-    request.restype = get.restype = ctypes.c_short
-    request.errcheck = get.errcheck = errcheck
-    request_update(__dll, "SCC", request, serial)
-    get(serial, ctypes.byref(acceleration), ctypes.byref(velocity))
-    if min(velocity.value, acceleration.value) <= 0:
-        raise RuntimeError("Invalid KST velocity parameters")
-    return velocity.value, acceleration.value
-
-
 def KST_SetVelocityParams(
     serial_no: str, velocity: int, acceleration: Optional[int] = None
 ) -> None:
-    """Write SCC move parameters in the DLL's acceleration, velocity order."""
-    serial = serial_no.encode(CODING)
-    if acceleration is None:
-        _, acceleration = KST_GetVelocityParams(serial_no)
-    request, write = __dll.SCC_RequestStatusBits, __dll.SCC_SetVelParams
-    request.restype = write.restype = ctypes.c_short
-    request.errcheck = write.errcheck = errcheck
-    request_update(__dll, "SCC", request, serial)
-    if __dll.SCC_GetStatusBits(serial) & 0x2F0:
-        raise RuntimeError("Wait for the KST motor to stop")
-    write(serial, acceleration, velocity)
+    """Refuse legacy writes without fresh parameters and motor status."""
+    raise NotImplementedError(
+        "The KST101 DLL cannot confirm fresh velocity parameters and idle status."
+    )

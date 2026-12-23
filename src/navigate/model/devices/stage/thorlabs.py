@@ -76,14 +76,13 @@ def _get_device_unit_scale(device_entry: dict[str, Any]) -> float:
     return 1000.0
 
 
-# Kinesis DLLs are process-wide. Serialize settings across shared wrappers.
+# Serialize paired serial Kinesis settings across shared stage wrappers.
 _motion_lock = RLock()
 
 
 def _motor_fields(
     read: Callable[[], tuple[int, int]],
     write: Callable[[int, int], None],
-    units: tuple[str, str] = ("device units", "device units"),
 ) -> dict[str, MotionSetting]:
     """Preserve the other parameter whenever a controller requires a pair."""
 
@@ -97,7 +96,7 @@ def _motor_fields(
 
     return {
         name: MotionSetting(
-            units[i],
+            "device units",
             lambda i=i: read()[i],
             lambda value, i=i: update(i, value),
             integer=True,
@@ -107,8 +106,11 @@ def _motor_fields(
     }
 
 
+# The KIM001 and KST101 DLLs only expose a controller-wide message timer.
+# Neither advertises StageMotionSettings because an unrelated status packet
+# cannot confirm fresh drive parameters or a specific motor's idle state.
 @log_initialization
-class KIM001Stage(StageBase, IntegratedDevice, StageMotionSettings):
+class KIM001Stage(StageBase, IntegratedDevice):
     """Thorlabs KIM Stage"""
 
     def __init__(
@@ -158,18 +160,6 @@ class KIM001Stage(StageBase, IntegratedDevice, StageMotionSettings):
             self.serial_number = str(device_config[device_id]["serial_number"])
         else:
             self.serial_number = device_config["serial_number"]
-
-    @contextmanager
-    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
-        """Expose KIM inertial step rate and step acceleration per channel."""
-        device = self.kim_controller
-        serial, channel = str(self.serial_number), int(self.axes_mapping[axis])
-        with _motion_lock:
-            yield _motor_fields(
-                lambda: device.KIM_GetDriveOPParameters(serial, channel)[1:],
-                lambda v, a: device.KIM_SetVelocityParams(serial, channel, v, a),
-                ("steps/s", "steps/s²"),
-            )
 
     def __del__(self) -> None:
         """Delete the KIM Connection"""
@@ -337,7 +327,7 @@ class KIM001Stage(StageBase, IntegratedDevice, StageMotionSettings):
 
 
 @log_initialization
-class KST101Stage(StageBase, StageMotionSettings):
+class KST101Stage(StageBase):
     """Thorlabs KST Stage"""
 
     configuration_schema = {
@@ -396,20 +386,6 @@ class KST101Stage(StageBase, StageMotionSettings):
             self.kst_controller = device_connection
         # else:
         #     self.kst_controller = self.connect(self.serial_number)
-
-    @contextmanager
-    def motion_settings(self, axis: str) -> Iterator[dict[str, MotionSetting]]:
-        """Use native KST velocity units, independent of the position scale."""
-        device = self.kst_controller
-        with _motion_lock:
-            yield (
-                _motor_fields(
-                    lambda: device.KST_GetVelocityParams(self.serial_number),
-                    lambda v, a: device.KST_SetVelocityParams(self.serial_number, v, a),
-                )
-                if axis == self.axes[0]
-                else {}
-            )
 
     def __del__(self):
         """Delete the KST Connection"""

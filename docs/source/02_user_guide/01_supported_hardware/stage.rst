@@ -84,10 +84,15 @@ capability of the loaded stage.
 * **Sutter** `MP-285 <https://www.sutter.com/hubfs/WEB%20-%20Manuals/MP-285_RefMan.pdf>`_
   has one speed in µm/s for all mapped axes. Edit it on
   the row labeled with the shared axes. Enter a whole number. The current
-  resolution is preserved. Acceleration is unavailable.
-* **Thorlabs** controllers require whole numbers. KIM001 uses steps/s and
-  steps/s². KST101 and serial Kinesis
-  use the controller's native velocity and acceleration units. See the
+  resolution is preserved. Acceleration is unavailable. If a write fails,
+  **navigate** checks the speed again. A blank field means it could not
+  confirm the speed and resolution. Select :guilabel:`Refresh` before retrying.
+* **Thorlabs KIM001 and KST101** use Windows drivers that cannot confirm
+  whether the reported settings and motor status are current. The Stage
+  Velocity fields stay disabled for these drivers. Position controls remain
+  available.
+* **Thorlabs KINESIS (Serial)** accepts whole numbers in the controller's
+  native velocity and acceleration units. See the
   `Thorlabs protocol guide <https://punchout.thorlabs.com/Software/Motion%20Control/APT_Communications_Protocol.pdf>`_
   for device-specific conversions. The position scale alone does not
   convert these units.

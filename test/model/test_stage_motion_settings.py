@@ -518,24 +518,31 @@ def test_sutter_partial_write_never_returns_pre_write_speed(failure: str) -> Non
         )
 
 
-@pytest.mark.parametrize("cls", [KST101Stage, KIM001Stage, KINESISStage])
-def test_thorlabs_velocity_preserves_acceleration(cls):
+@pytest.mark.parametrize("cls", [KST101Stage, KIM001Stage])
+@pytest.mark.parametrize("setting", ["velocity", "acceleration"])
+def test_kcube_unverified_cache_cannot_enable_edits(cls: type, setting: str) -> None:
+    """Plausible cached values must not enable a write through the DLL."""
     controller = MagicMock()
+    controller.KST_GetVelocityParams.return_value = (300, 100)
+    controller.KIM_GetDriveOPParameters.return_value = (80, 300, 100)
     stage = cls("scope", controller, configuration(mapping=(1,)))
+    model = model_for(stage)
+    before = read(model)
+    assert before["axes"]["x"] == {}
+    result = apply(model, before, **{setting: 125})
+    assert "does not support" in result["error"]
+    controller.KST_SetVelocityParams.assert_not_called()
+    controller.KIM_SetVelocityParams.assert_not_called()
+
+
+def test_thorlabs_serial_velocity_preserves_acceleration() -> None:
+    controller = MagicMock()
+    stage = KINESISStage("scope", controller, configuration(mapping=(1,)))
     params = [300, 100]
 
-    def update(*args, **kwargs):
-        params[:] = (
-            [kwargs["max_velocity"], kwargs["acceleration"]] if kwargs else args[-2:]
-        )
+    def update(**kwargs: int) -> None:
+        params[:] = [kwargs["max_velocity"], kwargs["acceleration"]]
 
-    controller.KST_GetVelocityParams.side_effect = lambda serial: tuple(params)
-    controller.KST_SetVelocityParams.side_effect = update
-    controller.KIM_GetDriveOPParameters.side_effect = lambda serial, channel: (
-        80,
-        *params,
-    )
-    controller.KIM_SetVelocityParams.side_effect = update
     controller.stage.is_moving.return_value = False
     controller.stage.get_velocity_parameters.side_effect = lambda **kw: NS(
         max_velocity=params[0], acceleration=params[1]
@@ -545,6 +552,9 @@ def test_thorlabs_velocity_preserves_acceleration(cls):
     before = read(model)
     assert apply(model, before, velocity=2**31)["error"]
     assert not apply(model, before, velocity=125)["error"]
+    assert params == [125, 100]
+    controller.stage.is_moving.return_value = True
+    assert "stop" in apply(model, read(model), acceleration=200)["error"]
     assert params == [125, 100]
 
 

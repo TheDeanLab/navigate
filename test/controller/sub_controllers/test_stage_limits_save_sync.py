@@ -92,10 +92,13 @@ def test_checkbox_driver_and_saved_bounds_agree_after_save(
 
     popup.toggle_limits()
     flush()
+    parent._refresh_autofocus_bounds.assert_called_once_with()
+    parent._refresh_autofocus_bounds.reset_mock()
     popup.save_stage_parameters()
     flush()
 
     parent.stage_controller.refresh_position_limits.assert_called_once_with()
+    parent._refresh_autofocus_bounds.assert_called_once_with()
     assert popup.view.enable_stage_limits_var.get() is enabled
     assert parent.stage_controller.stage_limits is enabled
     assert stage.stage_limits is enabled
@@ -148,3 +151,52 @@ def test_invalid_pending_limit_blocks_save(bad_min, monkeypatch):
     assert not popup.save_stage_parameters()
     warning.assert_called_once()
     assert popup.stage_dict == {"x_min": -5, "x_max": 5}
+
+
+@pytest.mark.parametrize("reading", [-400000.5, 400000.5, 200000.5])
+def test_long_stage_readback_and_revert(
+    tk_root, tmp_path: Path, reading: float
+) -> None:
+    """Update adjusts the editor, and only Save publishes the new travel limit."""
+    from navigate.view.popups.stages_advanced_popup import AdvancedStageParametersPopup
+
+    popup = AdvancedStageParametersController.__new__(AdvancedStageParametersController)
+    popup.view = AdvancedStageParametersPopup(tk_root)
+    popup.view.popup.withdraw()
+    popup.view.populate_view(
+        ["x"], {"x": -100.0}, {"x": 100.0}, {"x": False}, {"x": 0}, {"x": 0}
+    )
+    popup.current_microscope = "test"
+    popup.stage_dict = {"x_min": -100.0, "x_max": 100.0, "x_home": 0.0}
+
+    def dispatch(command: str, name: str) -> None:
+        if command == "query_select_microscope":
+            popup.positions = {"x_pos": reading}
+
+    config = {"configuration": {"microscopes": {"test": {"stage": popup.stage_dict}}}}
+    popup.parent_controller = SimpleNamespace(
+        execute=dispatch,
+        configuration=config,
+        manager=SimpleNamespace(dict=dict, list=list),
+        configuration_path=str(tmp_path / "limits.yaml"),
+        configuration_controller=Mock(),
+    )
+    try:
+        popup._remember_limits()
+        key = "x_min" if reading < 0 else "x_max"
+        box = popup.view.spinboxes[key]
+        original = popup.stage_dict.copy()
+        popup.update_axis(key)
+        assert float(box.get()) == reading and box.refresh_validation()
+        popup.update_spinboxes(key)
+        assert popup.stage_dict == original
+        popup.revert_limits()
+        assert float(box.get()) == original[key]
+        popup.update_axis(key)
+        popup.update_axis("x_home")
+        popup.close_popup()
+        assert not popup.view.popup.winfo_exists()
+        assert popup.stage_dict[key] == popup.stage_dict["x_home"] == reading
+    finally:
+        if popup.view.popup.winfo_exists():
+            popup.view.popup.destroy()

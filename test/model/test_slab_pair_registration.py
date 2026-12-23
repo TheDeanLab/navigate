@@ -25,9 +25,14 @@ from navigate.tools.simulate_dual_slab import example_settings
 
 
 @pytest.mark.parametrize("direction", [-1, 1])
-def test_recover_known_displacement_and_check_fusion(tmp_path, direction):
+@pytest.mark.parametrize("segmented", [False, True])
+def test_recover_known_displacement_and_check_fusion(
+    tmp_path, direction, segmented: bool
+) -> None:
     root = tmp_path / "pair"
     settings = example_settings(root, direction=direction)
+    if segmented:
+        settings["request"]["segment_frames"] = 10
     service = SlabAcquisitionService()
     service.start(service.preview(settings)["preview"]["normalized_settings"])
     assert service.join(30)
@@ -99,6 +104,22 @@ def test_recover_known_displacement_and_check_fusion(tmp_path, direction):
     assert set(np.unique(count)) == {0, 1, 2}
     assert np.array_equal(count > 0, np.isfinite(mean))
     assert mean[count == 2].max() > 0
+    if segmented:
+        # A fractional frame just beyond A's first segment needs its next
+        # segment for interpolation. B also sees this part of the specimen.
+        xyz = (
+            np.indices(count.shape).reshape(3, -1)[::-1].T * grid.spacing_xyz_um
+            + grid.origin_xyz_um
+        )
+        k, row, col = a.inverse_points(xyz).T
+        seam = (k > a.sweep.frame_count - 1) & (k < a.sweep.frame_count)
+        for values, (lo, hi) in zip((row, col), a.valid_bounds_zyx[1:]):
+            seam &= (values > lo) & (values < hi)
+        uvw = b.inverse_points((xyz[seam] - shift) @ rot)
+        lo, hi = np.asarray(b.valid_bounds_zyx).T
+        both = ((uvw > lo) & (uvw < hi)).all(axis=1)
+        assert both.any()
+        assert (count.ravel()[seam][both] == 2).all()
     assert data.attrs["registration"] == result.to_dict()
     viewer = start_viewer(folder, open_browser=False)
     viewer.close()

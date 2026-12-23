@@ -208,9 +208,20 @@ def fuse_pair(
         raise ValueError("Select exactly two views")
     fingerprint = registration.fingerprint
     prepared = {v: [] for v in views}
-    for saved in source.sweeps:
+    for saved in source.reconstruction_sweeps():
         index = saved.attempt.sweep_index
         t = transforms[index]
+        if saved.segments:
+            if any(
+                not np.array_equal(matrices[index], matrices[part.attempt.sweep_index])
+                for part in saved.segments
+            ):
+                raise ValueError(
+                    "Paired fusion requires one registration per continuous strip"
+                )
+            t = replace(
+                t, sweep=derived.apply(saved.sweep, source.manifest.plan.calibration)
+            )
         t = replace(
             t,
             calibration=replace(

@@ -63,6 +63,15 @@ class SlabMotionSession(ABC):
 class SlabStageAdapter(ABC):
     """Capabilities and sessions for an existing, shared stage connection."""
 
+    @classmethod
+    def max_frames_per_line(cls, stage: Mapping[str, Any]) -> int | None:
+        """Return the configured controller's line ceiling without hardware I/O.
+
+        None means the adapter declares no additional per-line frame limit.
+        Camera batch budgets and device preflight still apply.
+        """
+        return None
+
     supports_native_raster = False
     #: bool: Opt in only when finite, divided position events reach the DAQ.
     supports_encoder_frame_events = False
@@ -226,6 +235,18 @@ def _register_stage_adapters() -> None:
 
     register_slab_adapter("asi", ASISlabStageAdapter, category="stage")
     register_slab_adapter("zaber", ZaberSlabStageAdapter, category="stage")
+
+
+def stage_line_limit(stage: Mapping[str, Any]) -> int | None:
+    """Query the selected adapter without opening a stage connection."""
+    _register_stage_adapters()
+    adapter = _STAGE_ADAPTERS.get(stage["adapter"])
+    if adapter is None:
+        raise ValueError(f"No installed slab stage adapter: {stage['adapter']}")
+    limit = adapter.max_frames_per_line(stage)
+    if limit is not None and (type(limit) is not int or limit < 2):
+        raise ValueError("Stage line limit must allow at least two frames")
+    return limit
 
 
 def resolve_slab_stage(stages: Mapping[str, Any], profile: SlabInstrument) -> Any:

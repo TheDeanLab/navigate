@@ -20,6 +20,7 @@ from typing import Any
 
 from navigate.model.devices.APIs.asi.asi_scan import ASIScanMixin, PreparedScan
 from navigate.model.devices.APIs.asi.scan_protocol import (
+    ENC_INT_2_MAX_FRAMES,
     ScanCapabilities,
     ScanError,
     ScanProgram,
@@ -550,7 +551,7 @@ def stage_native_raster(
         fast.encoder_output,
     ) or slow.encoder_axis not in (None, fast.fast_axis):
         raise ScanError("Same-card encoder wiring declarations disagree")
-    if program.frames_per_line > 65534:
+    if program.frames_per_line > ENC_INT_2_MAX_FRAMES:
         raise ScanError("Native frames per line exceed the ENC_INT_2 firmware limit")
     with controller.scan_transaction():
         fresh = controller.discover_scan_capabilities(

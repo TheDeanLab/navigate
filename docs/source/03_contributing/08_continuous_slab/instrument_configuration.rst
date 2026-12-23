@@ -258,11 +258,24 @@ verified pairs, phase range, per-row SYNC timing and minimum exposure
 gaps in :file:`hardware-evidence.json`. A missed edge, a mismatched
 counter or a gap below 1 ms still invalidates the group.
 
-The Tiger ENC_INT_2 limit is 65,534 samples per continuous line. A longer
-paired line uses separate scan segments. Use one direction, no frame
-padding and the channel, view, row order. Each segment starts and stops
-separately. The plan preserves the original signed encoder positions and
-the exposure delay of each arm. The row entry in **Preview** includes
+For Camera A, Camera B and interleaved plans, the stage adapter reports
+its maximum frames per continuous line. The ASI Tiger ENC_INT_2 limit
+is 65,534. Adapters that return ``None`` impose no additional line limit.
+The independent ``motion.max_frames`` setting caps each camera's batch.
+Independent rows can use the whole batch. Native raster reserves room
+for two rows, or three for an odd number of rows, so no row is left alone.
+A smaller explicit segment size also applies.
+
+For example, a 400 mm strip at 1.4 µm pitch requires five Tiger segments
+if the batch budget permits. A 36,000-frame budget requires eight
+segments for independent rows, or sixteen for two native rows. Leave
+room in the actual travel range for approach and departure. A 400 mm
+stage does not guarantee 400 mm of usable imaging travel.
+
+Use one direction, no frame padding and the channel, view, row order
+for segmented lines. Each segment starts and stops separately. The plan
+preserves the original signed encoder positions and the exposure delay
+of each arm. The row entry in **Preview** includes
 the segment number and total. Each segment has its own disk destination,
 Neuroglancer sources and BigStitcher tile. Verify the stage travel and
 velocity settling at every segment before using a new installation.

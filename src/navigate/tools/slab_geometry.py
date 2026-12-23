@@ -455,16 +455,23 @@ def _partition_lines(sweeps: list[SweepPlan], request: SlabRequest) -> list[Swee
     limit = request.segment_frames
     if limit is None or max(s.frame_count for s in sweeps) <= limit:
         return sweeps
+    views = {s.view.view_id for s in sweeps}
+    solo = not request.view_groups and len(views) == 1
     if (
         request.traversal != "unidirectional"
         or request.sweep_order != "channel_view_row"
-        or len(request.view_groups) != 1
-        or len(request.view_groups[0]) != 2
-        or set(request.view_groups[0]) != {s.view.view_id for s in sweeps}
+        or (
+            not solo
+            and (
+                len(request.view_groups) != 1
+                or len(request.view_groups[0]) != 2
+                or set(request.view_groups[0]) != views
+            )
+        )
         or request.padding_frames
     ):
         raise ValueError(
-            "Segmented scans require two paired, unpadded, one-direction views in channel/view/row order"
+            "Segmented scans require one or two paired views, no padding and one direction in channel/view/row order"
         )
     # Preserve view-major storage within each segment. Rows with matching
     # geometry stay consecutive so the native compiler can batch them.

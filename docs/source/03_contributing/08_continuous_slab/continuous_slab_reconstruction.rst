@@ -31,6 +31,14 @@ Choose an output
   Use ``--format n5`` with either mode. N5 and HDF5 exports use lossless gzip
   compression; the raw acquisition remains unchanged.
 
+For a segmented scan, reconstruction and paired fusion read adjacent
+segments of the same row, height, channel and view as one continuous
+strip. This allows interpolation across segment boundaries. A missing
+or excluded segment breaks the strip. Paired fusion requires the same
+registration correction across each joined strip. Reconstructed volume
+metadata lists the contributing ``segment_sweep_indices``. Raw exports
+keep the original segments separate.
+
 Outputs default to one resolution level. BDV HDF5 and N5 can include pyramids
 using ``--resolutions-xyz``; OME-Zarr remains single-resolution. The exporter
 itself does not fuse images. BDV supports native ``uint8``, ``uint16`` and

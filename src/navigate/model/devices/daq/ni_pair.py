@@ -11,6 +11,7 @@ from typing import Any, Callable
 import numpy as np
 
 from navigate.config.slab_instrument import SlabInstrument
+from navigate.model.slab_device_interfaces import stage_line_limit
 
 #: Qualified separation in 10 µs NI ticks, relative to camera A's first tick.
 PAIR_PHASE_TICKS = 1042
@@ -56,21 +57,22 @@ class PairProgram:
 
     def __post_init__(self) -> None:
         self.instrument.require_quest_pair()
+        profile = self.instrument.to_dict()
+        line_limit = stage_line_limit(profile["stage"])
         if (
             type(self.frames) is not int
             or type(self.rows) is not int
-            or not 1
-            <= self.rows
-            <= self.instrument.to_dict()["motion"]["max_native_rows"]
+            or not 1 <= self.rows <= profile["motion"]["max_native_rows"]
             or self.frames % self.rows
-            or not 2 <= self.frames // self.rows <= 65_534
+            or self.frames // self.rows < 2
+            or (line_limit is not None and self.frames // self.rows > line_limit)
             or self.delays_ns
             != (
                 (10_000, (1 + PAIR_PHASE_TICKS) * 10_000)
                 if self.arms == "AB"
                 else (10_000,)
             )
-            or not 2 <= self.frames <= self.instrument.to_dict()["motion"]["max_frames"]
+            or not 2 <= self.frames <= profile["motion"]["max_frames"]
         ):
             raise ValueError("Unqualified pair count or encoder delay")
 

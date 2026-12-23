@@ -604,7 +604,14 @@ class SlabInstrument:
         motion = data["motion"]
         # Allow smaller installation-specific budgets, including legacy
         # 600-pair profiles. The Tiger count is per row, not per batch.
-        if 2 <= motion["max_frames"] <= 65_534 * template["motion"]["max_native_rows"]:
+        from navigate.model.slab_device_interfaces import stage_line_limit
+
+        line_limit = stage_line_limit(template["stage"])
+        if motion["max_frames"] >= 2 and (
+            line_limit is None
+            or motion["max_frames"]
+            <= line_limit * template["motion"]["max_native_rows"]
+        ):
             template["motion"]["max_frames"] = motion["max_frames"]
         height = motion["max_height_span_um"]
         if 1 < height <= 2000 and motion["axis_max_span_um"] == {"Z": height}:

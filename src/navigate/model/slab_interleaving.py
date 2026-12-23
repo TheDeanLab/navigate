@@ -9,6 +9,7 @@ from math import floor, isclose
 from typing import Any, Mapping
 
 from navigate.config.slab_instrument import SlabInstrument
+from navigate.model.slab_device_interfaces import stage_line_limit
 from navigate.tools.slab_calibration import SlabCalibration
 from navigate.tools.slab_geometry import (
     SlabPlan,
@@ -193,15 +194,21 @@ def compile_path_plan(
     _clearance(data, point, timings, calibration, floor(period))
     plan = plan_slab(calibration, request, view_timings=timings)
     budget = data["motion"]["max_frames"]
-    if physical and any(s.frame_count > 65_534 for s in plan.sweeps):
-        # An odd row count needs at least one three-row batch. Respect
-        # smaller configured budgets as well as the firmware row limit.
+    if physical:
+        # Never strand a single native row. An odd row count requires room
+        # for one group of three. Each camera has its own batch budget.
         rows = 2 + len(plan.slow_positions_um) % 2 if native else 1
-        limit = min(65_534, budget // rows)
+        limit = budget // rows
+        device_limit = stage_line_limit(stage)
+        if device_limit is not None:
+            limit = min(limit, device_limit)
         if limit < 2:
-            raise ValueError("Camera sweep exceeds the profile frame limit")
-        request = replace(request, segment_frames=limit)
-        plan = plan_slab(calibration, request, view_timings=timings)
+            raise ValueError(
+                "Camera batch budget must allow at least two frames per row"
+            )
+        if any(s.frame_count > limit for s in plan.sweeps):
+            request = replace(request, segment_frames=limit)
+            plan = plan_slab(calibration, request, view_timings=timings)
     if any(s.frame_count > budget for s in plan.sweeps):
         raise ValueError(
             f"Camera sweep exceeds the profile frame limit of {budget} per camera"

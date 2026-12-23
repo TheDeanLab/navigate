@@ -331,6 +331,15 @@ def _volume_description(
         "view_id": source.sweep.view.view_id,
         "channel_id": source.sweep.channel,
         "raw_shape_zyx": list(source.shape_zyx),
+        **(
+            {
+                "segment_sweep_indices": [
+                    part.attempt.sweep_index for part in source.segments
+                ]
+            }
+            if source.segments
+            else {}
+        ),
         "raw_dtype": source.dtype.str,
         "transform": transform.to_dict(),
         "grid": None if grid is None else grid.to_dict(),
@@ -531,6 +540,9 @@ def export_slab(
                     raise ValueError(
                         "Derived optical camera identity differs from acquired camera"
                     )
+        selected = source
+        if mode == "reconstructed":
+            source = replace(source, sweeps=source.reconstruction_sweeps())
         transforms, grids, descriptions = [], [], []
         total_bytes = 0
         for saved in source.sweeps:
@@ -619,7 +631,7 @@ def export_slab(
             "schema_version": 1,
             "format": format,
             "mode": mode,
-            "source": source.provenance(),
+            "source": selected.provenance(),
             "profile": profile.to_dict(),
             "derived_optics": (
                 None if derived_optics is None else derived_optics.to_dict()
@@ -628,12 +640,12 @@ def export_slab(
                 None if derived_optics is None else derived_optics.fingerprint
             ),
             "selected_sweep_indices": [
-                item.attempt.sweep_index for item in source.sweeps
+                item.attempt.sweep_index for item in selected.sweeps
             ],
             "excluded_sweep_indices": [
                 index
                 for index in available_indices
-                if index not in {item.attempt.sweep_index for item in source.sweeps}
+                if index not in {item.attempt.sweep_index for item in selected.sweeps}
             ],
             "volumes": descriptions,
             "raw_downsample_zyx": list(raw_downsample_zyx),

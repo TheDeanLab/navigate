@@ -8,10 +8,11 @@ import math
 import re
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.slab_device_interfaces import SlabStageAdapter, SlabMotionSession
 from navigate.model.devices.APIs.asi.scan_protocol import (
+    ENC_INT_2_MAX_FRAMES,
     ScanProgram,
     number_assignment,
     parse_version,
@@ -88,6 +89,11 @@ class ASISlabStageAdapter(SlabStageAdapter):
     supports_velocity_settling = True
     _ownership_lock = threading.RLock()
 
+    @classmethod
+    def max_frames_per_line(cls, stage: Mapping[str, Any]) -> int | None:
+        """Apply the Tiger ceiling only to the ENC_INT_2 signal."""
+        return ENC_INT_2_MAX_FRAMES if stage["encoder_output"] == "ENC_INT_2" else None
+
     def __init__(
         self, *, stage: Any, profile: SlabInstrument, controller_exclusive: bool
     ) -> None:
@@ -142,14 +148,14 @@ class ASISlabStageAdapter(SlabStageAdapter):
             raise ValueError("Instrument encoder scale disagrees with calibration")
         if native:
             for sweep in plan.sweeps:
-                if sweep.frame_count > 65_534:
+                if sweep.frame_count > ENC_INT_2_MAX_FRAMES:
                     # The ENC_INT_2 staging guard enforces the same firmware
                     # bound. Check it before any preparation can move axes;
                     # geometry-only planning may still describe longer strips.
                     raise ValueError(
                         f"ASI native row {sweep.row_index} requires "
                         f"{sweep.frame_count} frames; the ENC_INT_2 firmware "
-                        "limit is 65534 frames per row"
+                        f"limit is {ENC_INT_2_MAX_FRAMES} frames per row"
                     )
         caps = self.tiger.discover_scan_capabilities(
             self.fast, encoder_output=self.encoder_output, encoder_axis=self.fast

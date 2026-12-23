@@ -14,7 +14,7 @@ from __future__ import annotations
 import mmap
 import threading
 from collections import OrderedDict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import prod
 from pathlib import Path
 from typing import Any
@@ -33,7 +33,7 @@ from navigate.model.slab_manifest import (
     _verify_complete,
     load_slab_manifest,
 )
-from navigate.tools.slab_geometry import SweepPlan
+from navigate.tools.slab_geometry import StripSegment, SweepPlan
 
 
 class _SourceLease:
@@ -119,6 +119,8 @@ class SavedSweep:
     max_read_bytes: int
     _lease: _SourceLease
     _integrity: tuple[FrameIntegrity, ...]
+    #: Ordered physical sources for a virtual reconstruction strip.
+    segments: tuple[SavedSweep, ...] = ()
 
     @property
     def shape_zyx(self) -> tuple[int, int, int]:
@@ -165,9 +167,30 @@ class SavedSweep:
         if prod(shape) * (self.dtype.itemsize + 1) > self.max_read_bytes:
             raise ValueError("Raw region exceeds the configured read byte limit")
         result = np.empty(shape, dtype=self.dtype)
-        rows, columns = slices_zyx[1:]
+        # Fill one bounded output allocation, even across a strip join.
+        offset = 0
+        for part in self.segments or (self,):
+            end = offset + part.sweep.frame_count
+            first, last = max(starts[0], offset), min(stops[0], end)
+            if first < last:
+                part._read_planes(
+                    first - offset,
+                    slices_zyx[1],
+                    slices_zyx[2],
+                    result[first - starts[0] : last - starts[0]],
+                )
+            if end >= stops[0]:
+                break
+            offset = end
+        self._lease.check()
+        return result, np.ones(shape, dtype=bool)
+
+    def _read_planes(
+        self, start: int, rows: slice, columns: slice, result: np.ndarray
+    ) -> None:
+        """Copy physical planes directly into an output slice."""
         frame_bytes = prod(self.sweep.view.shape) * self.dtype.itemsize
-        for output_index, frame_index in enumerate(range(starts[0], stops[0])):
+        for output_index, frame_index in enumerate(range(start, start + len(result))):
             chunk = (
                 self.path
                 / "pixels"
@@ -196,8 +219,6 @@ class SavedSweep:
                     np.copyto(result[output_index], plane[rows, columns])
                 finally:
                     del plane
-        self._lease.check()
-        return result, np.ones(shape, dtype=bool)
 
 
 @dataclass(frozen=True)
@@ -214,6 +235,48 @@ class SavedSlab:
     def source_complete(self) -> bool:
         """Whether every planned sweep has one verified, complete attempt."""
         return not self.skipped_sweep_indices
+
+    def reconstruction_sweeps(self) -> tuple[SavedSweep, ...]:
+        """Join only contiguous segments of each verified signed frame lattice.
+
+        Plan deserialization already checks every coordinate against the original
+        request. A skipped or deselected segment still breaks the interpolation
+        domain. Keep the raw attempts intact for registration and provenance.
+        """
+        groups: dict[tuple[int, int, str, str], list[list[SavedSweep]]] = {}
+        for item in self.sweeps:
+            s = item.sweep
+            key = (s.height_index, s.row_index, s.channel, s.view.view_id)
+            runs = groups.setdefault(key, [])
+            prev = runs[-1][-1] if runs else None
+            if (
+                prev is None
+                or not isinstance(s, StripSegment)
+                or not isinstance(prev.sweep, StripSegment)
+                or s.segment_start != prev.sweep.segment_start + prev.sweep.frame_count
+                or s.segment_index != prev.sweep.segment_index + 1
+            ):
+                runs.append([])
+            elif item.dtype != prev.dtype:
+                raise ValueError("Inconsistent frame type across strip segments")
+            runs[-1].append(item)
+        joined = []
+        for runs in groups.values():
+            for run in runs:
+                first, last = run[0], run[-1]
+                if len(run) == 1:
+                    joined.append(first)
+                    continue
+                count = sum(item.sweep.frame_count for item in run)
+                sweep = replace(
+                    first.sweep,
+                    frame_count=count,
+                    valid_frame_stop=count,
+                    fast_end_um=last.sweep.fast_end_um,
+                    departure_um=last.sweep.departure_um,
+                )
+                joined.append(replace(first, sweep=sweep, segments=tuple(run)))
+        return tuple(sorted(joined, key=lambda item: item.attempt.sweep_index))
 
     def provenance(self) -> dict[str, Any]:
         """Return identities and incomplete coverage without relabeling raw data."""

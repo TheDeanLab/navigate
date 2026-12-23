@@ -177,22 +177,27 @@ class MP285Stage(StageBase, SerialDevice, StageMotionSettings):
         with device.settings_lock:
             if device.is_moving:
                 raise RuntimeError("Wait for the MP-285 to stop")
-            self.speed, self.resolution = device.get_velocity()
+            _, resolution = device.get_velocity()
+
+            def read() -> int:
+                # The model also calls this after a lost write acknowledgement.
+                speed, current_resolution = device.get_velocity()
+                if current_resolution != resolution:
+                    raise RuntimeError("MP-285 resolution changed")
+                self.speed, self.resolution = speed, resolution
+                return speed
 
             def write(value: float) -> None:
-                if not device.set_resolution_and_velocity(int(value), self.resolution):
+                if not device.set_resolution_and_velocity(int(value), resolution):
                     raise RuntimeError("MP-285 did not acknowledge velocity")
-                self.speed, resolution = device.get_velocity()
-                if resolution != self.resolution:
-                    raise RuntimeError("MP-285 resolution changed")
 
             yield {
                 "velocity": MotionSetting(
                     "µm/s",
-                    lambda: self.speed,
+                    read,
                     write,
                     integer=True,
-                    maximum=1310 if self.resolution == "high" else 3000,
+                    maximum=1310 if resolution == "high" else 3000,
                     note="Shared by " + ", ".join(self.axes).upper(),
                 )
             }

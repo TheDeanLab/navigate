@@ -457,6 +457,67 @@ def test_sutter_speed_uses_status_packet_resolution_and_shared_row():
     device.send_command.assert_called_with(b"s\r", response_num=33)
 
 
+def test_sutter_serial_error_releases_next_readback() -> None:
+    """A serial exception must not deadlock the final status query."""
+    device = MP285("unused", 9600)
+    device.serial = Mock(in_waiting=1)
+    device.serial.read.side_effect = OSError("Lost acknowledgement")
+    with pytest.raises(OSError, match="Lost acknowledgement"):
+        device.set_resolution_and_velocity(550, "high")
+    assert device.safe_to_write.is_set()
+    assert device.top_command_idx == device.last_command_idx
+
+    def status(command: bytes) -> None:
+        assert command == b"s\r"
+        device.serial.in_waiting = 34
+
+    device.serial.in_waiting = 0
+    device.serial.write.side_effect = status
+    device.serial.read.side_effect = None
+    device.serial.read.return_value = (
+        b"\r" + bytes(28) + (0x8000 | 550).to_bytes(2, "little") + bytes(2) + b"\r"
+    )
+    assert device.get_velocity() == (550, "high")
+    assert device.unreceived_bytes == 0
+
+
+@pytest.mark.parametrize("failure", ["ack", "status", "resolution"])
+def test_sutter_partial_write_never_returns_pre_write_speed(failure: str) -> None:
+    """The controller may accept a speed even when confirmation fails."""
+    device = Mock(is_moving=False, settings_lock=RLock())
+    device.get_current_position.return_value = (0, 0, 0)
+    stage = MP285Stage("scope", device, configuration(mapping=("x",)))
+    device.get_velocity.return_value = (600, "high")
+    model = model_for(stage)
+    before = read(model)
+
+    def write(speed: int, resolution: str) -> bool:
+        assert (speed, resolution) == (550, "high")
+        if failure == "status":
+            device.get_velocity.side_effect = RuntimeError("Missing status")
+        else:
+            device.get_velocity.return_value = (
+                speed,
+                "low" if failure == "resolution" else resolution,
+            )
+        return failure != "ack"
+
+    device.set_resolution_and_velocity.reset_mock()
+    device.set_resolution_and_velocity.side_effect = write
+    result = apply(model, before, velocity=550)
+    device.set_resolution_and_velocity.assert_called_once_with(550, "high")
+    assert result["error"]
+    field = result["axes"]["x"]["velocity"]
+    if failure == "ack":
+        assert "acknowledge" in result["error"]
+        assert field["value"] == 550
+    else:
+        assert "value" not in field
+        assert field["error"] == (
+            "Missing status" if failure == "status" else "MP-285 resolution changed"
+        )
+
+
 @pytest.mark.parametrize("cls", [KST101Stage, KIM001Stage, KINESISStage])
 def test_thorlabs_velocity_preserves_acceleration(cls):
     controller = MagicMock()

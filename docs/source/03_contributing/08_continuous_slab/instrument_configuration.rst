@@ -411,8 +411,12 @@ closed attempts while acquisition continues, verifies file contents and
 stages the raw dataset in a hidden sibling folder. Transfer happens at
 row or batch checkpoints. There is no per-frame network stream. A clean
 cancellation leaves the copy unpublished until acquisition resumes.
-Restart the command to verify and reuse staged files. An existing destination,
-a conflicting file or another transfer owner's lock blocks publication.
+Restart the command after an interruption to discard unfinished scratch
+files and verify and reuse staged files. The destination filesystem must
+support advisory locks. The hidden ``.guard`` file stays in place and the
+operating system releases its lock when the worker exits. An existing
+destination, conflicting file or active worker blocks publication. A legacy
+``.lock`` file also blocks restart until its owner has been checked.
 The final directory appears after all sweeps pass verification, the local
 owner releases the run and the destination reader validates its journal.
 Keep local data until the copy has been inspected. Viewer packages and

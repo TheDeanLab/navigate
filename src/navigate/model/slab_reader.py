@@ -304,6 +304,35 @@ class SavedSlab:
         self.close()
 
 
+def _verify_attempts(
+    root: Path, manifest: SlabManifest, incomplete_policy: str
+) -> tuple[
+    dict[int, ManifestAttempt], dict[int, tuple[FrameIntegrity, ...]], tuple[int, ...]
+]:
+    """Check a dataset under its reader lease or the mirror's staging lock."""
+    checks: dict[int, tuple[FrameIntegrity, ...]] = {}
+    accepted: dict[int, ManifestAttempt] = {}
+    for attempt in manifest.attempts:
+        if attempt.result is None or attempt.result.cleanup_errors:
+            raise ValueError("Source has an interrupted attempt or unresolved cleanup")
+        location = _attempt_path(root, attempt.relative_path)
+        if attempt.execution_complete:
+            if attempt.sweep_index in accepted:
+                raise ValueError("Source has ambiguous complete attempts for a sweep")
+            checks[attempt.sweep_index] = _verify_complete(
+                location, manifest, attempt, verify_pixels=False
+            )
+            accepted[attempt.sweep_index] = attempt
+        elif _metadata_hashes(location) != attempt.metadata_hashes:
+            raise ValueError("Incomplete attempt metadata integrity hash differs")
+    missing = tuple(i for i in range(len(manifest.plan.sweeps)) if i not in accepted)
+    if missing and incomplete_policy == "reject":
+        raise ValueError("Slab coverage is incomplete; explicit skip is required")
+    if not accepted:
+        raise ValueError("No complete sweeps are available for reconstruction")
+    return accepted, checks, missing
+
+
 def open_saved_slab(
     path: str | Path,
     *,
@@ -344,35 +373,10 @@ def open_saved_slab(
     store = SlabManifestStore(root, initial)
     try:
         lease = _SourceLease(store, cache_bytes)
-        checks: dict[int, tuple[FrameIntegrity, ...]] = {}
         # A cooperating writer may have finished between the first read and lock.
         manifest = load_slab_manifest(root)
         store.manifest = manifest
-        accepted: dict[int, ManifestAttempt] = {}
-        for attempt in manifest.attempts:
-            if attempt.result is None or attempt.result.cleanup_errors:
-                raise ValueError(
-                    "Source has an interrupted attempt or unresolved cleanup"
-                )
-            location = _attempt_path(root, attempt.relative_path)
-            if attempt.execution_complete:
-                if attempt.sweep_index in accepted:
-                    raise ValueError(
-                        "Source has ambiguous complete attempts for a sweep"
-                    )
-                checks[attempt.sweep_index] = _verify_complete(
-                    location, manifest, attempt, verify_pixels=False
-                )
-                accepted[attempt.sweep_index] = attempt
-            elif _metadata_hashes(location) != attempt.metadata_hashes:
-                raise ValueError("Incomplete attempt metadata integrity hash differs")
-        missing = tuple(
-            i for i in range(len(manifest.plan.sweeps)) if i not in accepted
-        )
-        if missing and incomplete_policy == "reject":
-            raise ValueError("Slab coverage is incomplete; explicit skip is required")
-        if not accepted:
-            raise ValueError("No complete sweeps are available for reconstruction")
+        accepted, checks, missing = _verify_attempts(root, manifest, incomplete_policy)
         positions = tuple(
             dict.fromkeys(sweep.position_key for sweep in manifest.plan.sweeps)
         )

@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+from contextlib import contextmanager
 import hashlib
 import math
 import os
 from pathlib import Path
+import re
 import time
 from uuid import uuid4
 
@@ -19,7 +22,7 @@ from navigate.model.slab_manifest import (
     _verify_complete,
     load_slab_manifest,
 )
-from navigate.model.slab_reader import open_saved_slab
+from navigate.model.slab_reader import _verify_attempts
 
 
 def _hash(path: Path) -> bytes:
@@ -52,6 +55,46 @@ def _copy(source: Path, target: Path) -> None:
         temporary.rename(target)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+@contextmanager
+def _transfer_lock(staging: Path) -> Iterator[None]:
+    """Use a stable inode and release ownership automatically on process exit."""
+    legacy = staging.with_name(staging.name + ".lock")
+    if legacy.exists() or legacy.is_symlink():
+        raise FileExistsError(f"Check legacy transfer owner before retrying: {legacy}")
+    guard = staging.with_name(staging.name + ".guard")
+    if guard.is_symlink():
+        raise ValueError("Symbolic transfer lock")
+    # Never unlink this file. Another client may already have it open.
+    with guard.open("a+b") as f:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise FileExistsError(
+                f"Cannot acquire exclusive transfer lock: {guard}"
+            ) from exc
+        yield
+
+
+def _discard_interrupted_files(directory: Path, *, recursive: bool = False) -> None:
+    """Remove only private scratch files in a locked, matching attempt."""
+    entries = (
+        directory.rglob(".transfer-*") if recursive else directory.glob(".transfer-*")
+    )
+    for entry in entries:
+        if re.fullmatch(r"\.transfer-[0-9a-f]{32}", entry.name):
+            if entry.is_symlink() or not entry.is_file():
+                raise ValueError("Unexpected transfer scratch entry")
+            entry.unlink()
 
 
 class SlabMirror:
@@ -88,27 +131,37 @@ class SlabMirror:
         """Transfer newly closed attempts. Return true only after final publication."""
         if self.destination.exists() or self.destination.is_symlink():
             raise FileExistsError(self.destination)
-        if self.staging.is_symlink():
-            raise ValueError("Symbolic staging directory")
-        if (
-            self.staging.exists()
-            and not (self.staging / "slab_manifest.json").is_file()
-        ):
-            raise ValueError("Staging directory has no matching acquisition manifest")
-        # Never displace another worker, even when the previous PID has died.
-        lock = self.staging.with_name(self.staging.name + ".lock")
-        with lock.open("x") as stream:
-            stream.write(str(os.getpid()))
-        try:
+        with _transfer_lock(self.staging):
+            if self.destination.exists() or self.destination.is_symlink():
+                raise FileExistsError(self.destination)
+            if self.staging.is_symlink():
+                raise ValueError("Symbolic staging directory")
+            if (
+                self.staging.exists()
+                and not (self.staging / "slab_manifest.json").is_file()
+            ):
+                # A kill during the very first manifest write can leave only
+                # scratch data. Never adopt a populated unbound directory.
+                if any(
+                    not re.fullmatch(r"\.transfer-[0-9a-f]{32}", f.name)
+                    for f in self.staging.iterdir()
+                ):
+                    raise ValueError(
+                        "Staging directory has no matching acquisition manifest"
+                    )
+                _discard_interrupted_files(self.staging)
             self.staging.mkdir(exist_ok=True)
+            owner = self.staging / ".slab-owner"
+            if owner.exists() or owner.is_symlink():
+                raise FileExistsError(owner)
             complete = self._update()
             if complete:
+                if owner.exists() or owner.is_symlink():
+                    raise FileExistsError(owner)
                 if self.destination.exists() or self.destination.is_symlink():
                     raise FileExistsError(self.destination)
                 self.staging.rename(self.destination)
             return complete
-        finally:
-            lock.unlink()
 
     def _update(self) -> bool:
         manifest = load_slab_manifest(self.source)
@@ -132,6 +185,8 @@ class SlabMirror:
                 _verify_complete(src, manifest, attempt)
             elif _metadata_hashes(src) != attempt.metadata_hashes:
                 raise ValueError("Failed attempt metadata changed")
+            if dst.exists():
+                _discard_interrupted_files(dst, recursive=True)
             dst.mkdir(parents=True, exist_ok=True)
             for path in src.rglob("*"):
                 name = path.relative_to(src)
@@ -153,15 +208,19 @@ class SlabMirror:
         result = self.source / "run_result.json"
         if not result.is_file() or _read_json(result).get("complete") is not True:
             return False
+        _discard_interrupted_files(self.staging)
         _copy(result, self.staging / result.name)
         # Only transfer immutable session traces. The GUI writes its latest
         # convenience copy after releasing the acquisition lease.
         for evidence in self.source.glob("hardware-evidence-*.json"):
             _copy(evidence, self.staging / evidence.name)
         _copy(self.source / "slab_journal.json", self.staging / "slab_journal.json")
-        with open_saved_slab(self.staging) as checked:
-            if checked.manifest != manifest or not checked.source_complete:
-                raise ValueError("Acquisition changed before publication")
+        # The transfer lock already protects this private tree. Taking a
+        # second persistent reader lease could strand it on process death.
+        checked = load_slab_manifest(self.staging)
+        if checked != manifest:
+            raise ValueError("Acquisition changed before publication")
+        _verify_attempts(self.staging, checked, "reject")
         return True
 
 

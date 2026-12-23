@@ -19,10 +19,17 @@ from navigate.model.physical_pair import PhysicalPairBackend, MonotonicSweepCloc
 from navigate.model.slab_acquisition import _normalize
 from navigate.model.slab_manifest import load_slab_manifest, validate_pair_resume
 from navigate.model.slab_reader import open_saved_slab
-from navigate.model.sweep_contract import SweepCapabilities
+from navigate.model.sweep_contract import CoordinatorOptions, SweepCapabilities
 from navigate.model.sweep_coordinator import SweepCoordinator, threaded_sweep_writer
 from navigate.tools.simulate_dual_slab import example_settings
 from navigate.tools.slab_mirror import SlabMirror
+
+# The cameras are emulated, but the threaded writers use real disk I/O.
+# Match the physical acquisition deadlines for draining and closing writers.
+DISK_OPTIONS = CoordinatorOptions(
+    drain_timeout_ns=30_000_000_000,
+    writer_close_timeout_s=30.0,
+)
 
 
 def profile():
@@ -171,7 +178,9 @@ def bench(monkeypatch, root, native, direction):
         return task
 
     b.daq.create_pair_sweep.side_effect = ni
-    co = SweepCoordinator(b, writer_factory=threaded_sweep_writer, allow_physical=True)
+    co = SweepCoordinator(
+        b, DISK_OPTIONS, writer_factory=threaded_sweep_writer, allow_physical=True
+    )
     co.preflight(plan)
 
     def run(**kw):
@@ -493,7 +502,9 @@ def test_solo_acquires_only_requested_stream(tmp_path, monkeypatch, native, arm)
         return task
 
     b.daq.create_pair_sweep.side_effect = ni
-    co = SweepCoordinator(b, writer_factory=threaded_sweep_writer, allow_physical=True)
+    co = SweepCoordinator(
+        b, DISK_OPTIONS, writer_factory=threaded_sweep_writer, allow_physical=True
+    )
     co.preflight(plan)
     result = co.run_slab(
         plan,

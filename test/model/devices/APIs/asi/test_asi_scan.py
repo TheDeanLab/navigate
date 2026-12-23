@@ -819,7 +819,9 @@ def test_preparation_holds_shared_transaction_across_writes_and_verification(
     handle.restore()
 
 
-@pytest.mark.parametrize("command", ["MOVE Z", "HOME Z", "HERE Z", "HOME"])
+@pytest.mark.parametrize(
+    "command", ["MOVE Z", "HOME Z", "HERE Z", "HOME", "ES Z-", "2ENSYNC Z-"]
+)
 def test_unassigned_and_broadcast_motion_cannot_bypass_owned_card_guard(tiger, command):
     handle = tiger.prepare_scan(capabilities(tiger), program())
     before = tuple(tiger.serial.commands)

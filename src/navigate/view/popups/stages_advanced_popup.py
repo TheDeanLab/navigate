@@ -230,7 +230,7 @@ class AdvancedStageParametersPopup:
                     to=max(bounds),
                     width=13,
                     format="%.3f",
-                    increment=1,
+                    increment=1 if key == "offset" else 0.1,
                     required=key != "home",
                 )
                 entry.set_precision(-3)
@@ -304,6 +304,12 @@ class AdvancedStageParametersPopup:
             sticky="w",
             padx=get_theme_space_px(5),
             pady=get_theme_space_px(5),
+        )
+
+        self.reset_limits_button = HoverButton(controls, text="Revert limits")
+        self.reset_limits_button.grid(row=0, column=2, padx=get_theme_space_px(5))
+        self.reset_limits_button.hover.setdescription(
+            "Restore the last saved minimum, maximum and home values without moving the stage."
         )
 
         # Save button.

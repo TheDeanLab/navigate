@@ -707,6 +707,7 @@ def test_execute_update_stage_limits_refreshes_stack_position_limits(controller)
     controller.stage_controller.initialize = MagicMock()
     controller.channels_tab_controller.update_stack_position_limits = MagicMock()
     controller.af_popup_controller = MagicMock()
+    controller.continuous_slab_controller = MagicMock()
 
     try:
         controller.execute(
@@ -716,9 +717,11 @@ def test_execute_update_stage_limits_refreshes_stack_position_limits(controller)
         controller.stage_controller.initialize.assert_called_once()
         controller.channels_tab_controller.update_stack_position_limits.assert_called_once()
         controller.af_popup_controller.refresh_bounds_validation.assert_called_once()
+        controller.continuous_slab_controller.refresh_stage_limits.assert_called_once_with()
         assert controller.threads_pool.createThread.called is True
     finally:
         del controller.af_popup_controller
+        del controller.continuous_slab_controller
 
 
 def test_update_stage_controller_silent_refreshes_autofocus_bounds(controller):

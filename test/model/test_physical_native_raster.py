@@ -584,6 +584,8 @@ def test_native_preparation_arms_one_camera_and_restores_slow_axis(
     env.backend.native_raster = True
     session = PhysicalNativeRasterSession(env.backend, specs, 8)
     session.prepare()
+    assert session.evidence["fast_approach"]["readback_um"] == pytest.approx(-1.6775)
+    assert seen[0].fast.start_mm == 0
     assert env.manual_inputs == dict.fromkeys("XYZ", 0)
     assert seen[0].fast.travel_limits_mm == (-5, 5)
     assert seen[0].fast.settling_ms == 100

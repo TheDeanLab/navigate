@@ -17,6 +17,7 @@ import tempfile
 from typing import Any
 
 import numpy as np
+import zarr
 
 
 def main() -> None:
@@ -30,13 +31,14 @@ def main() -> None:
     args = parser.parse_args()
     import jpype
     from navigate.model.slab_bdv_project import normalize_saved_xml
-    from navigate.tools.slab_bigstitcher import fiji_runtime
+    from navigate.tools.slab_bigstitcher import fiji_native_options, fiji_runtime
 
     fiji = Path(args.fiji).resolve()
     jvm, jars = fiji_runtime(fiji, args.java_home)
     jpype.startJVM(
         str(jvm),
         "-Djava.awt.headless=true",
+        *fiji_native_options(fiji),
         "-Xmx2g",
         classpath=[str(p) for p in jars],
     )
@@ -65,10 +67,8 @@ def main() -> None:
             random = image.randomAccess()
             pixels = root / description["raw_array"]
             array = json.loads((pixels / ".zarray").read_text())
-            assert array["compressor"] is None
+            source_array = zarr.open_array(str(pixels), mode="r")
             assert array["chunks"] == [1, 1, 1, 1, *array["shape"][-2:]]
-            dtype = np.dtype(array["dtype"])
-            columns = array["shape"][-1]
             channel, timepoint, position = description["higher_dimension_indices_ctp"]
             rng = np.random.default_rng(51 + sid)
             points = [(0, 0, 0), tuple(n - 1 for n in shape)]
@@ -77,13 +77,9 @@ def main() -> None:
                 frame, row, column = [
                     a + b for a, b in zip(point, description["retained_start_zyx"])
                 ]
-                with (pixels / f"{position}.{timepoint}.{channel}.{frame}.0.0").open(
-                    "rb"
-                ) as stream:
-                    stream.seek((row * columns + column) * dtype.itemsize)
-                    expected = np.frombuffer(stream.read(dtype.itemsize), dtype=dtype)[
-                        0
-                    ]
+                expected = source_array[
+                    position, timepoint, channel, frame, row, column
+                ]
                 random.setPosition(jpype.JArray(jpype.JLong)(point[::-1]))
                 actual = random.get().getRealDouble()
                 assert actual == float(expected), (sid, point, expected, actual)

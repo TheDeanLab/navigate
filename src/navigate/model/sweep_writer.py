@@ -49,6 +49,7 @@ class _WriterState:
         self._lock = threading.RLock()
         self._queue: deque[OwnedFrame] = deque()
         self._accepted: dict[int, OwnedFrame] = {}
+        self._encoded_bytes = 0 if writer.compress_pixels else None
         self._finished: list[tuple[OwnedFrame, FrameRecord | None]] = []
         self._issues: list[FrameIssue] = []
         self._active: OwnedFrame | None = None
@@ -100,7 +101,13 @@ class _WriterState:
         for frame, _ in self._finished:
             del self._accepted[id(frame)]
         self._finished.clear()
-        return WriterProgress(records, tuple(self._issues))
+        return WriterProgress(records, tuple(self._issues), self._encoded_bytes)
+
+    def _finish(self, frame: OwnedFrame, record: FrameRecord | None) -> None:
+        """Snapshot storage accounting under the acknowledgment lock."""
+        if record is not None and self._encoded_bytes is not None:
+            self._encoded_bytes = self.writer.encoded_bytes
+        self._finished.append((frame, record))
 
     def _write(self, frame: OwnedFrame) -> FrameRecord | None:
         try:
@@ -214,7 +221,7 @@ class ThreadedSweepWriter(_WriterState):
                 record = self._write(frame)
                 with self._lock:
                     self._active = None
-                    self._finished.append((frame, record))
+                    self._finish(frame, record)
         finally:
             self._close_sink()
 
@@ -305,7 +312,7 @@ class ScheduledSweepWriter(_WriterState):
                 self._active = frame
                 record = self._write(frame)
                 self._active = None
-                self._finished.append((frame, record))
+                self._finish(frame, record)
                 if self._failed:
                     self._deadlines.clear()
                     break

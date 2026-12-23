@@ -187,7 +187,7 @@ def test_stage_buttons_accommodate_their_full_labels(tk_root):
             popup.notebook.select(tab)
             tk_root.update()
             buttons = (
-                (popup.buttons["x_min"], popup.save_button)
+                (popup.buttons["x_min"], popup.reset_limits_button, popup.save_button)
                 if tab is popup.limits_tab
                 else (
                     popup.motion_buttons["x"],

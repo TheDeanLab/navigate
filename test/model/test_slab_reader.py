@@ -61,9 +61,10 @@ def test_export_reader_lease_blocks_acquisition_resume_and_closes_on_exception(
 ):
     root, plan = acquire(tmp_path)
     retained = None
-    with pytest.raises(RuntimeError, match="caller failed"), open_saved_slab(
-        root
-    ) as source:
+    with (
+        pytest.raises(RuntimeError, match="caller failed"),
+        open_saved_slab(root) as source,
+    ):
         backend = SyntheticSweepBackend()
         with pytest.raises(FileExistsError):
             SweepCoordinator(backend).run_slab(plan, root, "reader", resume=True)
@@ -202,7 +203,7 @@ def test_source_lease_initialization_failure_releases_acquired_owner(
 ):
     root, _ = acquire(tmp_path)
 
-    def fail(_store):
+    def fail(_store, _cache_bytes):
         raise RuntimeError("lease initialization failed")
 
     monkeypatch.setattr(slab_reader, "_SourceLease", fail)

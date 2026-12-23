@@ -431,7 +431,12 @@ class ObjectInSubprocess:
             return _dummy_function
         with self._.parent_pipe_lock:
             self._.parent_pipe.send(("__getattribute__", (name,), {}))
-            attr = _get_response(self)
+            try:
+                attr = _get_response(self)
+            except BaseException:
+                if self._.resource_lock:
+                    self._.resource_lock.release()
+                raise
         if callable(attr):
 
             def attr(*args, **kwargs):
@@ -551,7 +556,16 @@ def _child_loop(
                 result = _dummy_function  # Cheaper than sending a real callable
             child_pipe.send((result, printed_output.getvalue()))
         except Exception as e:
-            # e.child_traceback_string = traceback.format_exc()
+            # A missing remote attribute is a normal getattr/hasattr probe. Avoid
+            # formatting and printing a traceback for every miss. Keep the
+            # diagnostic for errors inside properties and method bodies.
+            if (
+                method_name == "__getattribute__"
+                and isinstance(e, AttributeError)
+                and e.__traceback__.tb_next is None
+            ):
+                child_pipe.send((AttributeError(str(e)), printed_output.getvalue()))
+                continue
             print("Exception inside ObjectInSubprocess:", traceback.format_exc())
             child_pipe.send((Exception(str(e)), printed_output.getvalue()))
 

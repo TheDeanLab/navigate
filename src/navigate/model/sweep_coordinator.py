@@ -15,6 +15,7 @@ from dataclasses import asdict, replace
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, cast
+from uuid import uuid4
 
 import numpy as np
 
@@ -28,6 +29,7 @@ from navigate.model.frame_pipeline import (
     FrameStream,
     OwnedFramePool,
 )
+from navigate.model.slab_compression import MAX_PLANE_BYTES
 from navigate.model.slab_preview import SlabPreviewPublisher
 from navigate.model.slab_manifest import SlabManifestStore, SlabProgress, _atomic_json
 from navigate.model.sweep_contract import (
@@ -70,6 +72,7 @@ def _simulation_writer(
         spec.destination_bounds,
         spec.sweep.view.shape,
         capabilities.dtype,
+        compress_pixels=options.compress_pixels,
     )
     try:
         return ScheduledSweepWriter(
@@ -94,6 +97,7 @@ def threaded_sweep_writer(
         spec.destination_bounds,
         spec.sweep.view.shape,
         capabilities.dtype,
+        compress_pixels=options.compress_pixels,
     )
     try:
         return ThreadedSweepWriter(sink, options.writer_capacity)
@@ -148,7 +152,20 @@ class SweepCoordinator:
         """Validate the entire immutable plan and all views before moving anything."""
         if not isinstance(plan, SlabPlan) or not plan.sweeps:
             raise ValueError("A nonempty immutable slab plan is required")
-        if plan_slab(plan.calibration, plan.request) != plan:
+        if (
+            plan.view_timings
+            and self.allow_physical
+            and not getattr(self.backend, "physical_interleaved", False)
+        ):
+            raise ValueError("Per-view encoder timing is qualified for simulation only")
+        if (
+            plan_slab(
+                plan.calibration,
+                plan.request,
+                view_timings=dict(plan.view_timings) or None,
+            )
+            != plan
+        ):
             raise ValueError("Slab plan differs from its validated calibration/request")
         period_ns = round(1_000_000_000 / plan.sampling.frame_rate_hz)
         if period_ns < 1:
@@ -170,6 +187,11 @@ class SweepCoordinator:
             if dtype.itemsize != sweep.view.bytes_per_pixel:
                 raise ValueError("Camera dtype disagrees with the frozen view format")
             pixels = int(sweep.view.shape[0]) * int(sweep.view.shape[1])
+            if (
+                self.options.compress_pixels
+                and pixels * dtype.itemsize > MAX_PLANE_BYTES
+            ):
+                raise ValueError("Frame exceeds the compressed decode limit")
             buffers = self.options.ring_capacity + self.options.pool_capacity
             if pixels * dtype.itemsize * buffers > self.options.max_buffer_bytes:
                 raise ValueError("Camera and staging buffers exceed the memory budget")
@@ -273,11 +295,11 @@ class SweepCoordinator:
             requested_context=requested_context,
             confirmed_context=confirmed_context,
             resume=resume,
+            allow_paired_resume=self.allow_physical
+            and getattr(self.backend, "physical_interleaved", False),
         )
         self._journal = journal
-        positions = tuple(
-            dict.fromkeys((s.height_index, s.row_index) for s in plan.sweeps)
-        )
+        positions = tuple(dict.fromkeys(s.position_key for s in plan.sweeps))
         channels = plan.request.channels
         attempts = [
             item.result for item in journal.manifest.attempts if item.result is not None
@@ -287,6 +309,12 @@ class SweepCoordinator:
             self.backend.execution_groups(plan)
             if getattr(self.backend, "native_raster", False)
             else plan_sweep_groups(plan)
+        )
+        completed_frames = sum(
+            plan.sweeps[i].frame_count
+            for i in {
+                a.sweep_index for a in journal.manifest.attempts if a.execution_complete
+            }
         )
         for indices in groups:
             if cancelled is not None and cancelled():
@@ -322,12 +350,7 @@ class SweepCoordinator:
                         ),
                         plan.request.timing_mode,
                         round(1_000_000_000 / plan.sampling.frame_rate_hz),
-                        positions.index(
-                            (
-                                plan.sweeps[index].height_index,
-                                plan.sweeps[index].row_index,
-                            )
-                        ),
+                        positions.index(plan.sweeps[index].position_key),
                         channels.index(plan.sweeps[index].channel),
                         (
                             len(positions),
@@ -338,7 +361,12 @@ class SweepCoordinator:
                     )
                     for index in indices
                 )
-                if len(indices) == 1:
+                # A single selected arm still needs the installed Quest
+                # backend's trigger owner and inactive-path monitors.
+                use_group = len(indices) > 1 or (
+                    self.allow_physical and bool(plan.view_timings)
+                )
+                if not use_group:
                     index, spec = indices[0], specs[0]
                     path = journal.begin(index, spec)
                     results = (
@@ -369,12 +397,14 @@ class SweepCoordinator:
                         cancelled=cancelled,
                         progress=progress,
                         sweep_indices=indices,
+                        completed_frames=completed_frames,
                         total_sweeps=len(plan.sweeps),
                         native_raster=getattr(self.backend, "native_raster", False),
+                        physical_pair=self.allow_physical and bool(plan.view_timings),
                         preview_publisher=self.preview_publisher,
                     )
                 try:
-                    if len(indices) == 1:
+                    if not use_group:
                         journal.finish_attempt(results[0])
                     else:
                         journal.finish_group(results)
@@ -423,9 +453,20 @@ class SweepCoordinator:
                     break
             if not results or not all(result.complete for result in results):
                 break
+            completed_frames += sum(spec.sweep.frame_count for spec in specs)
         result = SlabRunResult(tuple(attempts), len(plan.sweeps), was_cancelled)
         journal.finish_run(cancelled=was_cancelled)
         telemetry = {}
+        if (
+            self.allow_physical
+            and getattr(self.backend, "physical_interleaved", False)
+            and self.backend.sessions
+        ):
+            # Archive the session under the writer lease. A resumed job
+            # replaces the latest summary, never the earlier timing traces.
+            archive = f"hardware-evidence-{uuid4().hex}.json"
+            _save_json(root / archive, self.backend.confirmed_context())
+            telemetry["hardware_evidence_file"] = archive
         summary = getattr(self.backend, "stage_transition_summary", None)
         if getattr(self.backend, "retain_stage_position", False) and callable(summary):
             telemetry["stage_transitions"] = summary()
@@ -560,7 +601,7 @@ class SweepCoordinator:
                     ),
                     height_index=spec.sweep.height_index,
                     row_index=spec.sweep.row_index,
-                    segment_index=0,
+                    segment_index=spec.sweep.segment_index,
                     view_id=spec.sweep.view.view_id,
                     channel_id=spec.sweep.channel,
                     planned_position_um=spec.sweep.image_center(ordinal),

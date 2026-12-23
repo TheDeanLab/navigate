@@ -66,6 +66,7 @@ def make_controller(settings=None, microscope_optics=None, microscope_name=""):
         "center_um",
     )
     view = SimpleNamespace(
+        show_telemetry=MagicMock(),
         variables={name: Variable() for name in DEFAULT_VALUES},
         inputs={name: Widget() for name in DEFAULT_VALUES},
         buttons={
@@ -139,6 +140,44 @@ def make_controller(settings=None, microscope_optics=None, microscope_name=""):
     controller = ContinuousSlabController(view, parent)
     parent.continuous_slab_controller = controller
     return controller, parent, view, queued
+
+
+def test_physical_summary_uses_advanced_stage_before_preview_and_after_save():
+    calibration = make_calibration().to_dict()
+    ctrl, parent, view, _ = make_controller({"calibration": calibration})
+    stage = {"depth_min": -24807.8, "depth_max": -15806.7}
+    parent.configuration["configuration"]["microscopes"][""]["stage"] = stage
+    assert "Simulation limits" in view.calibration_summary.get()
+    view.variables["backend"].set("physical")
+    summary = view.calibration_summary.get()
+    assert "Advanced Stage" in summary
+    assert "[-24807.8, -15806.7]" in summary
+    assert "not configured" in summary
+    assert "1000" not in summary
+    ctrl._preview_settings = {"output_directory": "frozen"}
+    ctrl._execution_allowed = True
+    ctrl._request_id = "pending"
+    stage["depth_max"] = -14000.5
+    ctrl.refresh_stage_limits()
+    assert "[-24807.8, -14000.5]" in view.calibration_summary.get()
+    assert not ctrl._execution_allowed
+    assert ctrl._request_id is None and ctrl._preview_settings is None
+    assert view.buttons["acquire"].options["state"] == "disabled"
+    view.variables["backend"].set("synthetic")
+    assert "Simulation limits" in view.calibration_summary.get()
+    assert ctrl._calibration == calibration
+
+
+def test_scope_pair_needs_fresh_confirmation_on_open() -> None:
+    _, parent, view, _ = make_controller({"scope_only": True})
+    assert view.variables["scope_only"].get() == "yes"
+    parent.configuration["configuration"]["microscopes"][""]["continuous_slab_pair"] = {
+        "daq": {"scope_illumination": {}}
+    }
+    controller = ContinuousSlabController(view, parent)
+    assert view.variables["scope_only"].get() == "no"
+    controller._populate({"scope_only": True})
+    assert view.variables["scope_only"].get() == "yes"
 
 
 @pytest.fixture
@@ -444,8 +483,15 @@ def test_mode_selection_persists_and_reopens_as_plain_data(ui, timing):
 
 def test_acquire_uses_exact_detached_normalized_preview_not_tk_state(ui):
     controller, parent, view, _ = ui
-    response = ready(ui)
+    response = ready(
+        ui, backend="physical", instrument_bindings={"stage": {"depth_max": 5}}
+    )
+    assert (
+        "instrument_bindings"
+        not in parent.configuration["experiment"]["ContinuousSlab"]
+    )
     frozen = copy.deepcopy(response["preview"]["normalized_settings"])
+    assert frozen["instrument_bindings"]["stage"]["depth_max"] == 5
     assert controller.acquire()
     command, payload = parent.execute.call_args.args
     assert command == "slab_acquire" and payload == frozen
@@ -683,6 +729,36 @@ def test_execution_blockers_and_camera_readbacks_are_visible(ui):
     assert "C15550-22UP" in report
     assert "2 execution blockers" in view.preview_summary.get()
     assert not controller.acquire()
+
+
+def test_physical_trigger_separation_comes_from_preview_schedule(ui) -> None:
+    controller, parent, view, _ = ui
+    view.variables["calibration_path"].set("/measured.json")
+    controller.preview()
+    response = preview_response(controller, parent, backend="physical")
+    response["preview"].update(
+        simulation=False,
+        camera_schedule={
+            "aggregate_hz": 75,
+            "per_camera_hz": 37.5,
+            "paths": [
+                {
+                    "view_id": name,
+                    "camera_id": name,
+                    "timing": {"trigger_delay_ns": delay},
+                    "first_group_relative_motion_um": {"1": shift},
+                }
+                for name, delay, shift in (
+                    ("A", 10_000, 0.0),
+                    ("B", 10_430_000, 0.54705),
+                )
+            ],
+        },
+    )
+    controller.handle_status(response)
+    report = view.show_readiness.call_args.args[0]
+    assert "10.42 ms between camera triggers" in report
+    assert "+0.54705 µm" in report
 
 
 def test_synthetic_preflight_or_missing_output_cannot_enable_acquire(ui):
@@ -1374,3 +1450,89 @@ def test_viewer_exit_monitor_survives_edits_and_refreshes_controls():
     assert parent._slab_viewer_process is None
     assert view.buttons["stop_neuroglancer"].options["state"] == "disabled"
     assert "release is not confirmed" in view.status.get()
+
+
+@pytest.mark.parametrize(
+    "mode,label,rate",
+    [
+        ("interleaved", "Interleaved A + B", "75"),
+        ("path_a", "Camera A", "37.5"),
+        ("path_b", "Camera B", "37.5"),
+    ],
+)
+def test_path_selection_round_trips_per_camera_rate(tmp_path, mode, label, rate):
+    from navigate.tools.simulate_dual_slab import example_settings
+
+    settings = example_settings(tmp_path)
+    settings["path_mode"] = mode
+    controller, _, view, _ = make_controller(settings)
+    assert view.variables["path_mode"].get() == label
+    assert float(view.variables["frame_rate_hz"].get()) == float(rate)
+    view.variables["view_ids"].set("old")
+    view.variables["view_groups"].set("old,")
+    collected = controller._collect_settings()
+    assert collected["path_mode"] == mode
+    assert collected["request"]["frame_rate_hz"] == 37.5
+    assert not collected["request"]["view_ids"]
+    assert not collected["request"].get("view_groups")
+
+
+def test_pair_dashboard_uses_help_area_and_restores_it(ui) -> None:
+    from navigate.view.popups.continuous_slab_popup import ContinuousSlabPopup
+
+    controller, _, view, _ = ui
+    ready(ui)
+    assert controller.acquire()
+    view.live_summary = Variable()
+    view.help_text = Variable()
+    view.guidance = Widget()
+    view.show_telemetry = ContinuousSlabPopup.show_telemetry.__get__(view)
+    data = dict(
+        edges=dict(enc=12, sync=1, At=12, Bt=12, Ax=12, Bx=11),
+        cameras=[11, 10],
+        min_gap_ms=1.11,
+        verified_pairs=9,
+        imaging_seconds_left=12.3,
+        saved=19,
+        batch_frames=120,
+        backlog=2,
+        staging=2,
+        capacity=20,
+        free_bytes=1e12,
+        bytes_per_second=1.4e9,
+        encoded_bytes_per_second=8.1e8,
+        fps=[37.5, 37.5],
+    )
+    controller._apply_status(
+        dict(request_id=controller._request_id, status="progress", telemetry=data)
+    )
+    for part in (
+        "B 37.5 Hz",
+        "ENC 12",
+        "1.11 ms",
+        "19/120",
+        "queued 2",
+        "2/20",
+        "1400 MB/s raw",
+        "810 MB/s compressed",
+        "1000.0 GB",
+        "12.3 s",
+    ):
+        assert part in view.live_summary.get()
+    controller._apply_status(dict(request_id=controller._request_id, status="complete"))
+    assert view.guidance.options["textvariable"] is view.help_text
+
+
+def test_lossless_compression_preference_invalidates_preview_and_persists(ui) -> None:
+    """Preserve the opt-in even when unrelated form edits prevent preview."""
+    controller, parent, view, _ = ui
+    assert not controller._collect_settings()["compress_pixels"]
+    ready(ui)
+    view.variables["compress_pixels"].set("yes")
+    assert controller._preview_settings is None
+    view.variables["exposure_time_ms"].set("")
+    controller.close_popup()
+    settings = parent.configuration["experiment"]["ContinuousSlab"]
+    assert settings["compress_pixels"] is True
+    reopened, _, _, _ = make_controller(settings)
+    assert reopened._collect_settings()["compress_pixels"] is True

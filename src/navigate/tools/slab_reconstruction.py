@@ -11,7 +11,7 @@ plan's constant velocity, never a claim of measured specimen position.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import product
 from math import isfinite
 from numbers import Integral, Real
@@ -90,21 +90,26 @@ def _apply(
 
 @dataclass(frozen=True)
 class SweepTiming:
-    """Effective sampling time relative to a planned frame-trigger position.
+    """Effective sampling time relative to a planned encoder position.
 
     Parameters
     ----------
     exposure_ns : int
         Confirmed or explicitly assumed exposure duration of each sensor row.
     trigger_latency_ns : int
-        Delay from the position/frame trigger to the first row exposure start.
+        Delay from the camera's external trigger to the first row exposure.
+    trigger_delay_ns : int
+        Delay from the encoder event to the camera trigger, including any
+        interleaving phase. Zero reproduces the legacy frame-trigger origin.
     row_interval_ns : int
         Start-time interval between successive rows (linear), or row groups
         (grouped). Global timing requires zero.
-    row_model : {'global', 'linear', 'grouped'}
+    row_model : {'global', 'linear', 'grouped', 'linearized_grouped'}
         Grouped timing is exact at integer row centers: rows in each group share
         their start time. Fractional row coordinates interpolate these times
         linearly between adjacent row centers; this is not one global affine.
+        Linearized grouped timing is an explicit affine approximation retaining
+        the actual group size and interval for provenance.
     row_group_size : int
         Number of rows sharing a start time in grouped mode; two models pairs.
     row_direction : {-1, 1}
@@ -138,22 +143,24 @@ class SweepTiming:
     provenance: str = "assumed"
     evidence_reference: str | None = None
     schema_version: int = 1
+    trigger_delay_ns: int = 0
 
     def __post_init__(self) -> None:
         _version(self.schema_version)
         for name in (
             "exposure_ns",
             "trigger_latency_ns",
+            "trigger_delay_ns",
             "row_interval_ns",
             "row_group_size",
         ):
             minimum = 1 if name in ("exposure_ns", "row_group_size") else 0
             object.__setattr__(self, name, _integer(getattr(self, name), name, minimum))
-        if self.row_model not in ("global", "linear", "grouped"):
+        if self.row_model not in ("global", "linear", "grouped", "linearized_grouped"):
             raise ValueError("Unknown sensor row timing model")
         if self.row_model == "global" and self.row_interval_ns:
             raise ValueError("Global timing requires zero row interval")
-        if self.row_model == "grouped":
+        if self.row_model in ("grouped", "linearized_grouped"):
             if self.row_group_size < 2:
                 raise ValueError("Grouped timing requires at least two rows per group")
         elif self.row_group_size != 1:
@@ -182,13 +189,44 @@ class SweepTiming:
 
     @property
     def midpoint_ns(self) -> float:
-        """Return first-read-row sampling midpoint relative to its frame trigger."""
+        """Return the first read group's sampling midpoint after the encoder."""
         if self.illumination_start_ns is None:
             midpoint = self.exposure_ns / 2
         else:
             assert self.illumination_duration_ns is not None
             midpoint = self.illumination_start_ns + self.illumination_duration_ns / 2
-        return self.trigger_latency_ns + midpoint
+        return self.trigger_delay_ns + self.trigger_latency_ns + midpoint
+
+    def exposure_end_ns(self, row_count: int) -> int:
+        """Return the end of the last sensor integration after the encoder."""
+        rows = _integer(row_count, "row_count", 1)
+        last_group = (rows - 1) // self.row_group_size
+        return (
+            self.trigger_delay_ns
+            + self.trigger_latency_ns
+            + last_group * self.row_interval_ns
+            + self.exposure_ns
+        )
+
+    @property
+    def linearization_error_ns(self) -> float:
+        """Bound the absolute timing error of the centered affine row model."""
+        return (
+            self.row_interval_ns * (self.row_group_size - 1) / (2 * self.row_group_size)
+        )
+
+    def linearized(self) -> SweepTiming:
+        """Approximate grouped exposure times with a centered straight line.
+
+        Each group of g rows has one exposure time. The line through each
+        group's center has slope H/g and intercept -H(g-1)/(2g) relative to
+        the first exposure midpoint, for group interval H. The same worst-case
+        error bound holds between pixel centers by linear interpolation.
+        Already affine timing is unchanged. The original timing is immutable.
+        """
+        if self.row_model == "grouped":
+            return replace(self, row_model="linearized_grouped")
+        return self
 
     def offsets_ns(
         self, native_rows: npt.ArrayLike, row_count: int
@@ -206,6 +244,11 @@ class SweepTiming:
             delay = np.zeros_like(readout)
         elif self.row_model == "linear":
             delay = readout * self.row_interval_ns
+        elif self.row_model == "linearized_grouped":
+            delay = (
+                readout * (self.row_interval_ns / self.row_group_size)
+                - self.linearization_error_ns
+            )
         else:
             lower = np.floor(readout)
             fraction = readout - lower
@@ -216,7 +259,11 @@ class SweepTiming:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a detached, explicitly versioned JSON-compatible timing record."""
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        fields = {name: getattr(self, name) for name in self.__dataclass_fields__}
+        if not self.trigger_delay_ns:
+            # Preserve source identities of pre-interleaving reconstructions.
+            del fields["trigger_delay_ns"]
+        return fields
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> SweepTiming:
@@ -371,8 +418,12 @@ class SweepTransform:
             timed = base.copy()
             velocity = direction * sweep.speed_um_s * 1e-9
             timed[:3, 3] += velocity * float(timing.offsets_ns(0, rows))
-            if timing.row_model == "linear":
-                timed[:3, 1] += velocity * timing.row_interval_ns * timing.row_direction
+            if timing.row_model in ("linear", "linearized_grouped"):
+                timed[:3, 1] += (
+                    velocity
+                    * (timing.row_interval_ns / timing.row_group_size)
+                    * timing.row_direction
+                )
             flips = np.eye(4)
             for axis, flipped, length in (
                 (1, self.calibration.flip_rows, rows),
@@ -496,10 +547,14 @@ class SweepTransform:
             "valid_start_zyx": list(self.valid_start_zyx),
             "valid_stop_zyx": list(self.valid_stop_zyx),
             "bounds_xyz_um": [list(value) for value in self.bounds_xyz_um],
-            "affine_xyz_from_zyx": None
-            if self._affine is None
-            else [list(row) for row in self._affine],
+            "affine_xyz_from_zyx": (
+                None if self._affine is None else [list(row) for row in self._affine]
+            ),
             "calibration": self.calibration.to_dict(),
-            "grouped_row_interpolation": "linear_between_sensor_row_centers",
+            "grouped_row_interpolation": (
+                "affine_through_group_centers"
+                if self.calibration.timing.row_model == "linearized_grouped"
+                else "linear_between_sensor_row_centers"
+            ),
             "motion_source": "planned_constant_velocity",
         }

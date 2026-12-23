@@ -17,6 +17,9 @@ from dataclasses import dataclass
 from math import isfinite
 from numbers import Integral, Real
 
+#: Tiger ENC_INT_2 position events per continuous line, independent of divider.
+ENC_INT_2_MAX_FRAMES = 65_534
+
 
 class ScanError(RuntimeError):
     """An ASI scan capability or protocol response cannot be trusted."""

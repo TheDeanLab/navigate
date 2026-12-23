@@ -1622,6 +1622,9 @@ class Controller:
                 self.stage_controller.initialize()
                 self.channels_tab_controller.update_stack_position_limits()
                 self._refresh_autofocus_bounds()
+                slab = getattr(self, "continuous_slab_controller", None)
+                if slab is not None:
+                    slab.refresh_stage_limits()
             self.threads_pool.createThread(
                 resourceName="model",
                 target=self.update_stage_limits,
@@ -1744,6 +1747,7 @@ class Controller:
 
         elif command == "stage_limits":
             self.stage_controller.stage_limits = args[0]
+            self.stage_controller.refresh_position_limits()
             self.configuration["experiment"]["StageParameters"]["limits"] = args[0]
             self.channels_tab_controller.update_stack_position_limits()
             self._refresh_autofocus_bounds()

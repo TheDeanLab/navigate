@@ -8,15 +8,27 @@ from typing import Any
 from navigate.config.slab_instrument import SlabInstrument
 from navigate.model.slab_device_interfaces import SlabCameraAdapter, SlabCameraCapture
 from navigate.model.devices.camera.hamamatsu_outputs import HamamatsuOutputTriggers
+from navigate.model.devices.camera.quest_slab import DCAMRestartRefused
 from navigate.model.sweep_contract import SweepSpec
 
 
 class HamamatsuSlabAdapter(SlabCameraAdapter):
     """Bind an existing camera; leave transport recovery policy to its wrapper."""
 
-    def __init__(self, *, camera: Any, profile: SlabInstrument) -> None:
+    def __init__(
+        self, *, camera: Any, profile: SlabInstrument, path: str | None = None
+    ) -> None:
         self.camera, self.profile = camera, profile
-        self.config = profile.to_dict()["camera"]
+        self.global_reset = path is not None
+        data = profile.to_dict()
+        self.config = (data if path is None else data["paths"][path])["camera"]
+        if self.global_reset and "scope_illumination" in data["daq"]:
+            # Keep the any-row counter monitor on output 1. The scope needs
+            # the common integration window, not the entire rolling readout.
+            self.config["exposure_output"]["connectors"]["3"] = {
+                "kind": "global_exposure",
+                "polarity": "positive",
+            }
         self.exposure_ms = self.interval_ms = None
         if self.config["transport"] != "dcam":
             raise ValueError("Hamamatsu slab adapter requires the DCAM transport")
@@ -92,10 +104,15 @@ class HamamatsuSlabCapture(SlabCameraCapture):
             # The existing Quest USB restart workaround must run BEFORE receipt
             # arming, while the shared controller has no active SDK buffers.
             # Starting directly on DCAM otherwise bypasses the wrapper's hook.
-            self._camera_restart_failed = True
-            if dcam.reinitialize() is not True:
-                raise RuntimeError("Quest DCAM restart did not confirm restoration")
-            self._camera_restart_failed = False
+            try:
+                if dcam.reinitialize() is not True:
+                    raise RuntimeError("Quest DCAM restart did not confirm restoration")
+            except DCAMRestartRefused:
+                # The shared-runtime guard refused before changing the camera.
+                raise
+            except BaseException:
+                self._camera_restart_failed = True
+                raise
             self.evidence["camera_reinitialized_before_arming"] = True
         fields = (
             "trigger_source",
@@ -104,6 +121,17 @@ class HamamatsuSlabCapture(SlabCameraCapture):
             "trigger_polarity",
             "exposure_time",
         )
+        # DCAMPROP_TRIGGER_GLOBALEXPOSURE / GLOBALRESET. Keep numeric
+        # property IDs out of the user profile and restore the original value.
+        global_mode = 0x001F0300
+        if self.adapter.global_reset:
+            fields = (*fields[:-1], global_mode, fields[-1])
+            self.outputs = HamamatsuOutputTriggers(dcam)
+            if self.outputs.field("kind", 2)["current"] != "low":
+                raise RuntimeError(
+                    "Timing Output 2 must already be low for pair commissioning"
+                )
+            self.output_saved = self.outputs.snapshot()
         saved = {name: dcam.get_property_value(name) for name in fields}
         if any(
             isinstance(value, bool)
@@ -121,12 +149,14 @@ class HamamatsuSlabCapture(SlabCameraCapture):
                 2 if self.adapter.config["trigger_polarity"] == "positive" else 1,
             ),
             ("trigger_source", 2),
+            *(((global_mode, 5),) if self.adapter.global_reset else ()),
             ("exposure_time", self.adapter.exposure_ms / 1000),
         ):
             if not dcam.set_property_value(name, value):
                 raise RuntimeError(f"Could not configure camera {name}")
-        self.outputs = HamamatsuOutputTriggers(dcam)
-        self.output_saved = self.outputs.snapshot()
+        if self.outputs is None:
+            self.outputs = HamamatsuOutputTriggers(dcam)
+            self.output_saved = self.outputs.snapshot()
         self.evidence["camera_output_confirmed"] = self.outputs.apply(
             self.adapter.config["exposure_output"]
         )
@@ -157,6 +187,14 @@ class HamamatsuSlabCapture(SlabCameraCapture):
             )
         ):
             raise RuntimeError("Camera trigger configuration did not stick")
+        if self.adapter.global_reset:
+            if (
+                confirmed.pop(global_mode) != 5
+                or abs(confirmed["exposure_time"] - 0.001) > 8e-6
+                or self.outputs.field("kind", 2)["current"] != "low"
+            ):
+                raise RuntimeError("Camera global-reset timing did not verify")
+            confirmed["global_reset_edge"] = True
         self.evidence["camera_confirmed"] = confirmed
         camera.enable_slab_frame_copy()
         capabilities = camera.get_frame_receipt_capabilities()

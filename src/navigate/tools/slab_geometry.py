@@ -19,16 +19,20 @@ inferred.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
 from copy import deepcopy
-from itertools import product
-from math import ceil, floor, isclose, isfinite
+from dataclasses import dataclass, replace
+from itertools import groupby, product
+from math import ceil, floor, hypot, isclose, isfinite
 from numbers import Real
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import numpy as np
 
 from navigate.tools.slab_calibration import SlabCalibration, ViewCalibration
+
+if TYPE_CHECKING:
+    from navigate.tools.slab_reconstruction import SweepTiming
 
 Vector3 = tuple[float, float, float]
 _TOL = 1e-8
@@ -133,7 +137,7 @@ class SlabRequest:
         Encoder mode quantizes spacing; cyclic mode retains the requested pitch.
     view_ids, channels : tuple of str
         Ordered, unique selections. Empty views select all calibrated views.
-        Each view/channel is a separate sweep in this initial planner.
+        Each view/channel owns a sweep even when sharing motion.
     slow_overlap, height_overlap : float
         Minimum overlap fractions of the guaranteed usable rectangle, [0, 1).
     height_positions_um : tuple of float
@@ -147,15 +151,16 @@ class SlabRequest:
         Initial fast direction. Unidirectional traversal retains this direction
         for every sweep; serpentine traversal alternates by spatial row index.
     traversal : {'unidirectional', 'serpentine'}
-        Serpentine rows use the same rounded positive sampling lattice, reversed
-        as required. Direction resets at every height/view/channel series.
+        Serpentine rows reverse the rounded positive sampling lattice as
+        required. Encoder-relative timing can shift its endpoints with direction.
+        Direction resets at every height/view/channel series.
         This describes requested geometry, not physical reverse-scan qualification.
     sweep_order : {'channel_view_row', 'view_channel_row', 'row_channel_view'}
         Acquisition order inside each height. View and channel selections keep
         their declared order. Every entry remains a separate sweep; simultaneous
         cameras require a separately validated execution group.
     view_groups : tuple of tuple of str
-        Explicit simultaneous-view groups, each containing at least two selected
+        Explicit shared trajectories, each containing at least two selected
         view IDs. Every grouped view receives a shared, covering fast trajectory;
         ungrouped views remain individual sweeps. Group membership never implies
         camera readiness, compatible illumination or qualified hardware timing.
@@ -164,6 +169,9 @@ class SlabRequest:
         determine adequate acceleration/settling distance for its hardware.
     padding_frames : int
         Extra acquired planes at each end, excluded from the coverage claim.
+    segment_frames : int, optional
+        Maximum encoder samples per continuous paired line. Longer lines
+        are divided into separately armed groups on the original lattice.
     max_sweeps : int
         Allocation guard; reject larger plans before materializing their sweeps.
     """
@@ -187,6 +195,7 @@ class SlabRequest:
     traversal: str = "unidirectional"
     sweep_order: str = "channel_view_row"
     view_groups: tuple[tuple[str, ...], ...] = ()
+    segment_frames: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.bounds, Bounds3D):
@@ -270,6 +279,8 @@ class SlabRequest:
         object.__setattr__(self, "view_groups", tuple(groups))
         _integer(self.padding_frames, "padding_frames")
         _integer(self.max_sweeps, "max_sweeps", 1)
+        if self.segment_frames is not None:
+            _integer(self.segment_frames, "segment_frames", 2)
 
 
 @dataclass(frozen=True)
@@ -342,12 +353,12 @@ class SweepFootprint:
 
 @dataclass(frozen=True)
 class SweepPlan:
-    """One independently acquired view/channel sweep with explicit destinations.
+    """One view/channel sweep with explicit destinations.
 
     ``fast_start_um`` and ``fast_end_um`` are the first and last acquired plane
-    positions, inclusive. ``valid_frame_stop`` is exclusive. ``approach_um`` and
-    ``departure_um`` additionally include overscan, and are validated against
-    stage limits. ``coverage_bounds`` is the assigned cell in stage-role space.
+    encoder positions, inclusive. ``valid_frame_stop`` is exclusive. The stage
+    limit checks on ``approach_um`` and ``departure_um`` include overscan and any
+    integration tail. ``coverage_bounds`` is the assigned cell in stage-role space.
     """
 
     sweep_id: int
@@ -370,6 +381,14 @@ class SweepPlan:
     coverage_bounds: Bounds3D
     origin_um: Vector3
     fast_direction: Vector3
+
+    # Class variables keep unsegmented sweep files and hashes byte compatible.
+    segment_index: ClassVar[int] = 0
+
+    @property
+    def position_key(self) -> tuple[int, int, int]:
+        """Return the spatial destination shared by the two camera views."""
+        return self.height_index, self.row_index, self.segment_index
 
     def frame_position(self, index: int) -> float:
         """Return an absolute fast-axis target for a valid acquisition index."""
@@ -409,7 +428,7 @@ class SweepPlan:
 
     @property
     def footprint(self) -> SweepFootprint:
-        """Return usable volume after excluding reconstruction padding frames."""
+        """Return the optical footprint at encoder times, before timing offsets."""
         return SweepFootprint(
             self.image_center(self.valid_frame_start),
             self.fast_direction,
@@ -423,14 +442,85 @@ class SweepPlan:
 
 
 @dataclass(frozen=True)
+class StripSegment(SweepPlan):
+    """Part of a line. Only the union covers the parent's coverage_bounds."""
+
+    segment_index: int = 0
+    segment_start: int = 0
+    segment_count: int = 1
+
+
+def _partition_lines(sweeps: list[SweepPlan], request: SlabRequest) -> list[SweepPlan]:
+    """Split aligned lines after timing expansion, preserving both signed lattices."""
+    limit = request.segment_frames
+    if limit is None or max(s.frame_count for s in sweeps) <= limit:
+        return sweeps
+    views = {s.view.view_id for s in sweeps}
+    solo = not request.view_groups and len(views) == 1
+    if (
+        request.traversal != "unidirectional"
+        or request.sweep_order != "channel_view_row"
+        or (
+            not solo
+            and (
+                len(request.view_groups) != 1
+                or len(request.view_groups[0]) != 2
+                or set(request.view_groups[0]) != views
+            )
+        )
+        or request.padding_frames
+    ):
+        raise ValueError(
+            "Segmented scans require one or two paired views, no padding and one direction in channel/view/row order"
+        )
+    # Preserve view-major storage within each segment. Rows with matching
+    # geometry stay consecutive so the native compiler can batch them.
+    count = max((s.frame_count + limit - 1) // limit for s in sweeps)
+    if count * len(sweeps) > request.max_sweeps:
+        raise ValueError("Segmented slab exceeds max_sweeps")
+    if min(s.frame_count for s in sweeps) < 2 * count:
+        raise ValueError("Each strip segment must contain at least two frames")
+    result = []
+    for _, lines in groupby(sweeps, key=lambda s: (s.height_index, s.channel)):
+        series = tuple(lines)
+        for segment in range(count):
+            for s in series:
+                start = s.frame_count * segment // count
+                stop = s.frame_count * (segment + 1) // count
+                first, last = s.frame_position(start), s.frame_position(stop - 1)
+                result.append(
+                    StripSegment(
+                        **{
+                            **vars(s),
+                            "sweep_id": len(result),
+                            "segment_index": segment,
+                            "segment_count": count,
+                            "segment_start": start,
+                            "fast_start_um": first,
+                            "fast_end_um": last,
+                            "approach_um": first + (s.approach_um - s.fast_start_um),
+                            "departure_um": last + (s.departure_um - s.fast_end_um),
+                            "origin_um": s.image_center(start),
+                            "frame_count": stop - start,
+                            "valid_frame_stop": stop - start,
+                        }
+                    )
+                )
+    return result
+
+
+@dataclass(frozen=True)
 class SlabPlan:
     """Frozen geometry, schedule, and lower-bound acquisition estimates.
 
     ``imaging_seconds`` counts one frame period per trigger of each execution
-    group, including padding. Simultaneous camera images share that period.
+    group, including padding. Interleaved cameras share that period.
     It excludes acceleration, dark returns, slow/height/focus moves,
     channel changes, draining and saving. ``total_bytes`` is uncompressed pixel
     payload only, not a storage-throughput qualification or file-size promise.
+
+    ``view_timings`` binds exact encoder-relative sampling to the selected view
+    IDs in selection order. An empty tuple retains legacy untimed planning.
     """
 
     calibration: SlabCalibration
@@ -443,6 +533,7 @@ class SlabPlan:
     usable_height_um: float
     slow_positions_um: tuple[float, ...]
     height_positions_um: tuple[float, ...]
+    view_timings: tuple[tuple[str, SweepTiming], ...] = ()
 
     @property
     def total_frames(self) -> int:
@@ -469,7 +560,11 @@ class SlabPlan:
 
 
 def reverse_sweep(sweep: SweepPlan) -> SweepPlan:
-    """Reverse acquisition order without changing any physical sampling plane.
+    """Reverse acquisition order without changing the encoder lattice.
+
+    This acts on encoder positions only. To reverse a timed plan, use
+    ``plan_slab`` with the opposite direction to recompute exposure coverage
+    and the corresponding integration tail.
 
     Parameters
     ----------
@@ -503,7 +598,7 @@ def _grouped_sweep_indices(
     sweeps: tuple[SweepPlan, ...], view_groups: tuple[tuple[str, ...], ...]
 ) -> tuple[tuple[int, ...], ...]:
     lookup = {
-        (s.height_index, s.row_index, s.channel, s.view.view_id): index
+        (s.position_key, s.channel, s.view.view_id): index
         for index, s in enumerate(sweeps)
     }
     if len(lookup) != len(sweeps):
@@ -517,8 +612,7 @@ def _grouped_sweep_indices(
         group = selected_groups.get(sweep.view.view_id, (sweep.view.view_id,))
         try:
             indices = tuple(
-                lookup[(sweep.height_index, sweep.row_index, sweep.channel, view)]
-                for view in group
+                lookup[(sweep.position_key, sweep.channel, view)] for view in group
             )
         except KeyError as error:
             raise ValueError(
@@ -724,6 +818,116 @@ def _sampling(
     )
 
 
+def _selected_views(
+    calibration: SlabCalibration, request: SlabRequest
+) -> tuple[ViewCalibration, ...]:
+    try:
+        views = (
+            tuple(calibration.view(name) for name in request.view_ids)
+            if request.view_ids
+            else calibration.views
+        )
+    except KeyError as error:
+        raise ValueError(f"Selected view is not calibrated: {error.args[0]}") from error
+    grouped_views = {view for group in request.view_groups for view in group}
+    if not grouped_views.issubset(view.view_id for view in views):
+        raise ValueError("View groups may contain only selected calibrated views")
+    return views
+
+
+def resolve_sampling(
+    calibration: SlabCalibration, request: SlabRequest
+) -> SamplingPlan:
+    """Resolve encoder quantization, per-view normal pitches and scan speed.
+
+    This lets the timing compiler bind the realized mechanical pitch before
+    the planner calculates camera-specific trajectory extents.
+    """
+    return _sampling(calibration, request, _selected_views(calibration, request))
+
+
+def _direction(request: SlabRequest, row: int) -> int:
+    if request.traversal == "serpentine" and row % 2:
+        return -request.direction
+    return request.direction
+
+
+def _exposure_tails(
+    timings: Mapping[str, SweepTiming],
+    views: tuple[ViewCalibration, ...],
+    request: SlabRequest,
+    sampling: SamplingPlan,
+) -> dict[str, float]:
+    """Reserve shared motion through the last sensor row's full integration."""
+    from navigate.tools.slab_reconstruction import SweepTiming
+
+    if not isinstance(timings, Mapping) or set(timings) != {v.view_id for v in views}:
+        raise ValueError("Timing must identify every selected view exactly once")
+    period_ns = 1e9 / sampling.frame_rate_hz
+    if not isfinite(period_ns) or period_ns < 1:
+        raise ValueError("Encoder period must be finite and at least 1 ns")
+    tails = {}
+    for view in views:
+        timing = timings[view.view_id]
+        if (
+            not isinstance(timing, SweepTiming)
+            or timing.row_model == "linearized_grouped"
+        ):
+            raise ValueError("Acquisition requires exact sensor timing for each view")
+        end_ns = timing.exposure_end_ns(view.shape[0])
+        if end_ns > round(period_ns):
+            raise ValueError(
+                f"{view.view_id} exposure extends beyond the encoder period"
+            )
+        tails[view.view_id] = end_ns * 1e-9 * sampling.speed_um_s
+    for group in request.view_groups:
+        tail = max(tails[name] for name in group)
+        for name in group:
+            tails[name] = tail
+    return tails
+
+
+def _timed_interval(
+    local: np.ndarray,
+    view: ViewCalibration,
+    timing: SweepTiming,
+    signed_speed: float,
+) -> tuple[float, float]:
+    """Invert motion at each corner to bound the required encoder interval.
+
+    Motion parallel to the fast axis never changes the solved camera row or
+    column. For affine timing the extrema occur at cell corners. For grouped
+    readout, enclose the full piecewise-linear interior by the centered affine
+    approximation plus its worst-case error on both sides.
+    """
+    rows = view.shape[0]
+    native_rows = local[:, 2] / hypot(*view.row_vector_um) + (rows - 1) / 2
+    offsets = timing.linearized().offsets_ns(native_rows, rows)
+    required = local[:, 0] - signed_speed * 1e-9 * offsets
+    margin = abs(signed_speed) * 1e-9 * timing.linearization_error_ns
+    return float(required.min()) - margin, float(required.max()) + margin
+
+
+def _covers_cell(
+    sweep: SweepPlan, corners: np.ndarray, timing: SweepTiming | None
+) -> bool:
+    """Verify actual retained support after direction and lattice rounding."""
+    if timing is None:
+        return all(sweep.footprint.contains(tuple(point)) for point in corners)
+    from navigate.tools.slab_reconstruction import (
+        ReconstructionCalibration,
+        SweepTransform,
+    )
+
+    transform = SweepTransform(sweep, ReconstructionCalibration(timing))
+    indices = transform.inverse_points(corners)
+    # Coverage includes the support of every retained sensor pixel. Along
+    # the encoder axis it stops at the first and last retained plane centers.
+    lower = np.asarray(transform.valid_start_zyx) - (0, 0.5, 0.5)
+    upper = np.asarray(transform.valid_stop_zyx) - (1, 0.5, 0.5)
+    return bool(np.all((indices >= lower - _TOL) & (indices <= upper + _TOL)))
+
+
 def _check_axis(
     calibration: SlabCalibration, name: str, values: tuple[float, ...]
 ) -> None:
@@ -737,15 +941,18 @@ def _align_view_groups(
     calibration: SlabCalibration,
     request: SlabRequest,
     sampling: SamplingPlan,
+    timed_ends: dict[int, float],
 ) -> list[SweepPlan]:
-    """Expand explicit simultaneous views to one covering positive fast lattice."""
+    """Expand explicit shared views to one covering positive fast lattice."""
     result = sweeps.copy()
     for indices in _grouped_sweep_indices(tuple(sweeps), request.view_groups):
         if len(indices) == 1:
             continue
         members = tuple(sweeps[index] for index in indices)
         start = min(sweep.fast_start_um for sweep in members)
-        upper = max(sweep.fast_end_um for sweep in members)
+        # Union timed intervals before rounding. A phase shift of a fraction
+        # of a pixel must not incur an extra end frame for every member.
+        upper = max(timed_ends.get(i, sweeps[i].fast_end_um) for i in indices)
         step = sampling.mechanical_spacing_um
         count = _ceil_intervals((upper - start) / step) + 1
         end = start + (count - 1) * step
@@ -772,7 +979,12 @@ def _align_view_groups(
     return result
 
 
-def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
+def plan_slab(
+    calibration: SlabCalibration,
+    request: SlabRequest,
+    *,
+    view_timings: Mapping[str, SweepTiming] | None = None,
+) -> SlabPlan:
     """Freeze a complete conservative slab plan, or reject invalid coverage.
 
     Parameters
@@ -781,6 +993,11 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
         Versioned spatial calibration, reference positions, and stage limits.
     request : SlabRequest
         Requested volume, sampling, physical heights and acquisition order.
+    view_timings : mapping of str to SweepTiming, optional
+        Exact exposure timing from each planned encoder edge, keyed by
+        selected view ID. The planner preserves raw encoder coordinates and
+        includes the signed sampling shift when calculating required travel.
+        Omit for legacy plans whose timing is supplied after acquisition.
 
     Returns
     -------
@@ -794,18 +1011,15 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
         Invalid sampling, incomplete explicit-height coverage, insufficient
         overlap, unsupported common field, travel-limit or allocation violation.
     """
-    try:
-        views = (
-            tuple(calibration.view(name) for name in request.view_ids)
-            if request.view_ids
-            else calibration.views
-        )
-    except KeyError as error:
-        raise ValueError(f"Selected view is not calibrated: {error.args[0]}") from error
+    views = _selected_views(calibration, request)
     grouped_views = {view for group in request.view_groups for view in group}
-    if not grouped_views.issubset(view.view_id for view in views):
-        raise ValueError("View groups may contain only selected calibrated views")
     sampling = _sampling(calibration, request, views)
+    tails = (
+        _exposure_tails(view_timings, views, request, sampling)
+        if view_timings is not None
+        else {}
+    )
+    timed_ends: dict[int, float] = {}
     width, height, role_origin = _usable_rectangle(calibration, views)
     basis = np.asarray(calibration.stage_basis)
     target = np.linalg.solve(
@@ -909,9 +1123,23 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
                     stationary_origin = basis @ np.asarray((0, s, h)) + view.center_um
                     corners = np.asarray(cell.corners) @ basis.T + role_origin
                     local = (corners - stationary_origin) @ inverse.T
-                    fast_min, fast_max = float(local[:, 0].min()), float(
-                        local[:, 0].max()
-                    )
+                    if view_timings is None:
+                        fast_min, fast_max = float(local[:, 0].min()), float(
+                            local[:, 0].max()
+                        )
+                    else:
+                        fast_min, fast_max = _timed_interval(
+                            local,
+                            view,
+                            view_timings[view.view_id],
+                            _direction(request, row_index) * sampling.speed_um_s,
+                        )
+                        if view.view_id in grouped_views:
+                            timed_ends[len(sweeps)] = (
+                                fast_axis.reference_um
+                                + fast_max
+                                + request.padding_frames * step
+                            )
                     intervals = _ceil_intervals(
                         (fast_max - fast_min) / sampling.mechanical_spacing_um
                     )
@@ -924,9 +1152,12 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
                     end = start + (count - 1) * step
                     approach = start - base_direction * request.overscan_um
                     departure = end + base_direction * request.overscan_um
-                    _check_axis(
-                        calibration, fast_axis.name, (start, end, approach, departure)
-                    )
+                    if len(sweeps) not in timed_ends:
+                        _check_axis(
+                            calibration,
+                            fast_axis.name,
+                            (start, end, approach, departure),
+                        )
                     origin = stationary_origin + np.asarray(fast_axis.direction) * (
                         start - fast_axis.reference_um
                     )
@@ -954,18 +1185,22 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
                     )
                     sweeps.append(sweep)
     if request.view_groups:
-        sweeps = _align_view_groups(sweeps, calibration, request, sampling)
+        sweeps = _align_view_groups(sweeps, calibration, request, sampling, timed_ends)
     for index, sweep in enumerate(sweeps):
-        direction = request.direction
-        if request.traversal == "serpentine" and sweep.row_index % 2:
-            direction *= -1
+        direction = _direction(request, sweep.row_index)
         if (sweep.signed_step_um > 0) != (direction > 0):
             sweep = reverse_sweep(sweep)
-            sweeps[index] = sweep
+        timing = None
+        if view_timings is not None:
+            timing = view_timings[sweep.view.view_id]
+            departure = sweep.departure_um + direction * tails[sweep.view.view_id]
+            _check_axis(calibration, fast_axis.name, (departure,))
+            sweep = replace(sweep, departure_um=departure)
+        sweeps[index] = sweep
         # Check actual retained geometry after common-trajectory expansion and
         # direction changes, not just the separate-view preliminary ranges.
         corners = np.asarray(sweep.coverage_bounds.corners) @ basis.T + role_origin
-        if not all(sweep.footprint.contains(tuple(point)) for point in corners):
+        if not _covers_cell(sweep, corners, timing):
             raise ValueError(
                 "Planned sweep does not contain its assigned coverage cell"
             )
@@ -986,6 +1221,7 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
             replace(sweep, sweep_id=index)
             for index, sweep in enumerate(sorted(sweeps, key=order))
         ]
+    sweeps = _partition_lines(sweeps, request)
     return SlabPlan(
         calibration,
         request,
@@ -997,4 +1233,9 @@ def plan_slab(calibration: SlabCalibration, request: SlabRequest) -> SlabPlan:
         height,
         slow_positions,
         heights,
+        (
+            tuple((v.view_id, view_timings[v.view_id]) for v in views)
+            if view_timings is not None
+            else ()
+        ),
     )

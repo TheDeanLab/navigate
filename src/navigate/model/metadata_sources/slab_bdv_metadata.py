@@ -75,6 +75,8 @@ class BdvSetup:
         Original sweep identifier.
     attempt_id : int
         Selected original attempt; retries remain independently identified.
+    segment_index : int, optional
+        Separate tile for each independently armed part of a long strip.
     provenance_json : str, optional
         Finite JSON object describing timing, source crop, stream identity and
         assumptions. It is canonicalized and detached from mutable callers.
@@ -91,9 +93,16 @@ class BdvSetup:
     sweep_id: str
     attempt_id: int
     provenance_json: str = "{}"
+    segment_index: int = 0
 
     def __post_init__(self) -> None:
-        for name in ("setup_id", "height_index", "row_index", "attempt_id"):
+        for name in (
+            "setup_id",
+            "height_index",
+            "row_index",
+            "attempt_id",
+            "segment_index",
+        ):
             object.__setattr__(self, name, _index(getattr(self, name), name))
         for name in ("name", "view_id", "channel_id", "sweep_id"):
             _text(getattr(self, name), name)
@@ -189,6 +198,7 @@ class BdvSetup:
             "channel_id": self.channel_id,
             "height_index": self.height_index,
             "row_index": self.row_index,
+            **({"segment_index": self.segment_index} if self.segment_index else {}),
             "sweep_id": self.sweep_id,
             "attempt_id": self.attempt_id,
             "provenance": json.loads(self.provenance_json),
@@ -242,7 +252,10 @@ def slab_bdv_xml(
     channels = tuple(dict.fromkeys(setup.channel_id for setup in setups))
     views = tuple(dict.fromkeys(setup.view_id for setup in setups))
     tiles = tuple(
-        dict.fromkeys((setup.height_index, setup.row_index) for setup in setups)
+        dict.fromkeys(
+            (setup.height_index, setup.row_index, setup.segment_index)
+            for setup in setups
+        )
     )
     root = ET.Element("SpimData", {"version": "0.2"})
     _element(root, "BasePath", ".", type="relative")
@@ -262,12 +275,24 @@ def slab_bdv_xml(
         _element(attributes, "channel", str(channels.index(setup.channel_id)))
         _element(attributes, "angle", str(views.index(setup.view_id)))
         _element(
-            attributes, "tile", str(tiles.index((setup.height_index, setup.row_index)))
+            attributes,
+            "tile",
+            str(
+                tiles.index((setup.height_index, setup.row_index, setup.segment_index))
+            ),
         )
     for name, kind, labels in (
         ("channel", "Channel", channels),
         ("angle", "Angle", views),
-        ("tile", "Tile", tuple(f"height {height}, row {row}" for height, row in tiles)),
+        (
+            "tile",
+            "Tile",
+            tuple(
+                f"height {height}, row {row}"
+                + (f", segment {segment}" if segment else "")
+                for height, row, segment in tiles
+            ),
+        ),
     ):
         attributes = ET.SubElement(sources, "Attributes", {"name": name})
         for index, label in enumerate(labels):

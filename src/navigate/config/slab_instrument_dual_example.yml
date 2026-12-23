@@ -1,0 +1,106 @@
+# Synthetic, two-path commissioning example. No physical execution is enabled.
+# The images are deliberately small. Device identities, geometry and camera
+# timing must be measured on the instrument before any hardware qualification.
+schema_version: 2
+profile_id: synthetic-quest-pair
+illumination_mode: scope_only
+stage:
+  adapter: asi
+  axes: {fast: x, slow: y, height: z}
+  encoder_output: ENC_INT_2
+  encoder_counts_per_mm: 100000
+paths:
+  path_a:
+    view_id: quest
+    illumination_arm: left
+    detection_arm: right
+    camera:
+      adapter: hamamatsu
+      serial_number: PHX2
+      transport: dcam
+      shape: [48, 64]
+      dtype: uint16
+      trigger_polarity: positive
+      exposure_output:
+        version: 1
+        connectors:
+          '1': {kind: any_row_exposure, polarity: positive}
+      adapter_settings: {sensor_mode: 1, bits_per_channel: 16, image_pixel_type: 2}
+    # Intrinsic delay excludes interleaving. Latency begins at the trigger.
+    # Successive two-row groups start 7200 ns apart in this simulation.
+    timing:
+      trigger_delay_ns: 10000
+      trigger_latency_ns: 28800
+      row_interval_ns: 7200
+      row_group_size: 2
+      row_direction: 1
+      row_model: grouped
+    trigger: {type: digital_waveform, line: waveform/port0/line0}
+    feedback:
+      trigger: {terminal: /counter/PFI35, counter: counter/ctr1, latched_counter: counter/ctr4}
+      exposure: {terminal: /counter/PFI31, counter: counter/ctr2, latched_counter: counter/ctr5}
+  path_b:
+    view_id: quest_b
+    illumination_arm: right
+    detection_arm: left
+    camera:
+      adapter: hamamatsu
+      serial_number: SYNTHETIC-QUEST-B
+      transport: dcam
+      shape: [48, 64]
+      dtype: uint16
+      trigger_polarity: positive
+      exposure_output:
+        version: 1
+        connectors:
+          '1': {kind: any_row_exposure, polarity: positive}
+      adapter_settings: {sensor_mode: 1, bits_per_channel: 16, image_pixel_type: 2}
+    timing:
+      trigger_delay_ns: 10000
+      trigger_latency_ns: 28800
+      row_interval_ns: 7200
+      row_group_size: 2
+      row_direction: 1
+      row_model: grouped
+    trigger: {type: retriggerable_counter, counter: waveform/ctr1, terminal: /waveform/PFI2}
+    feedback:
+      trigger: {terminal: /sync/PFI0, counter: sync/ctr2, latched_counter: sync/ctr3}
+      exposure: {terminal: /sync/PFI8, counter: sync/ctr0, latched_counter: sync/ctr1}
+interleaving:
+  # Only in paired mode, add this fraction of an encoder period to the
+  # second path. Leave guard_ns clear between successive exposure windows.
+  order: [path_a, path_b]
+  phase_fraction: 0.5
+  guard_ns: 1000000
+daq:
+  devices:
+    waveform: {name: PXI1Slot4, product_type: PXIe-6738, serial_number: 45541015}
+    counter: {name: PXI1Slot3, product_type: PXIe-6612, serial_number: 45258693}
+    sync: {name: PXI1Slot2, product_type: PXIe-6363, serial_number: 44261768}
+  encoder_terminal: /waveform/PFI0
+  position: {terminal: /counter/PFI39, counter: counter/ctr0, latched_counter: counter/ctr3}
+  illumination_line: waveform/port0/line1
+  inhibit_line: waveform/port1/line7
+native:
+  sync_input: sync/port0/line0
+  export_terminal: sync/PXI_Trig0
+  sample_clock: counter/PXI_Trig0
+  timestamp_counter: counter/ctr6
+  timestamp_terminal: counter/100kHzTimebase
+  timestamp_hz: 100000
+motion:
+  acceleration_ms: 168
+  extra_margin_um: 50
+  return_speed_um_s: 100
+  row_speed_um_s: 100
+  height_speed_um_s: 99
+  max_height_span_um: 1501
+  max_frames: 20000
+  max_native_rows: 8
+  axis_max_span_um: {Z: 1501}
+# The interval and pitch apply to each camera independently.
+timing:
+  operating_points:
+    - {spacing_um: 1.4, nominal_interval_ms: 100, speed_um_s: 14, exposure_ms: 1}
+    - {spacing_um: 1.4, nominal_interval_ms: 40, speed_um_s: 35, exposure_ms: 1}
+    - {spacing_um: 1.4, nominal_interval_ms: 26.666666666666668, speed_um_s: 52.5, exposure_ms: 1}

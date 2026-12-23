@@ -20,9 +20,9 @@ jobs:
   test:
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.operating-system }}
-    # The full suite can exceed 45 minutes on hosted runners. Reserve time
+    # The full Windows suite can exceed 75 minutes. Reserve time
     # beyond the test-step budget for dependency setup and cleanup.
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -69,7 +69,7 @@ jobs:
           key: ${{ runner.os }}-bioformats-${{ hashFiles('test/model/metadata_sources/bioformats.py') }}
       - name: Test with pytest (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 75
+        timeout-minutes: 105
         shell: pwsh
         run: |
           if ("${{ github.event_name }}" -eq "workflow_dispatch" -and "${{ github.event.inputs.diagnostic_no_cov }}" -eq "true") {
@@ -184,8 +184,7 @@ jobs:
       fail-fast: false
       matrix:
         operating-system: [windows-latest, ubuntu-24.04]
-    # Allow 15 minutes beyond pytest for setup and diagnostics.
-    timeout-minutes: ${{ matrix.operating-system == 'windows-latest' && 105 || 90 }}
+    timeout-minutes: 120
     env:
       MPLBACKEND: Agg
       PYTHONPATH: src
@@ -217,7 +216,7 @@ jobs:
           key: ${{ runner.os }}-bioformats-${{ hashFiles('test/model/metadata_sources/bioformats.py') }}
       - name: Test with pytest (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 90
+        timeout-minutes: 105
         run: python -m pytest --durations=25
       - name: Test with pytest (Linux)
         if: runner.os == 'Linux'

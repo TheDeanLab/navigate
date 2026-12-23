@@ -369,6 +369,13 @@ class SequenceDeviceFactory:
     _connections = {}
 
     @classmethod
+    def get_existing_connection(
+        cls, category: str, serial_number: str
+    ) -> Optional[Any]:
+        """Look up a discovery-owned handle without opening or transferring it."""
+        return cls._connections.get(category, {}).get(str(serial_number))
+
+    @classmethod
     def build_connection(
         cls,
         unique_id: str,

@@ -30,11 +30,12 @@
 
 # Standard Library Imports
 import logging
+import math
 import os
+import time
 from pathlib import Path
 from stat import S_IMODE
 from tempfile import NamedTemporaryFile
-import time
 from tkinter import messagebox
 from typing import Optional, TYPE_CHECKING
 
@@ -132,8 +133,52 @@ class AdvancedStageParametersController:
         """This function will let the popup window show in front."""
         self.view.popup.deiconify()
 
-    def save_stage_parameters(self) -> None:
+    def save_stage_parameters(self) -> bool:
         """Save the current stage parameters to the configuration file."""
+
+        # Clicking a ttk button may leave keyboard focus in the edited field.
+        # Read all limits before publishing any of the pending values.
+        pending = {}
+        cleared_homes = []
+        for key, box in self.view.spinboxes.items():
+            if not key.endswith(("_min", "_max", "_home")):
+                continue
+            raw = box.get()
+            if key.endswith("_home") and raw == "":
+                cleared_homes.append(key)
+                continue
+            try:
+                value = float(raw)
+                if not math.isfinite(value) or not box.refresh_validation():
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid stage limit", f"Check {key} before saving."
+                )
+                return False
+            pending[key] = value
+        for key, low in pending.items():
+            if not key.endswith("_min"):
+                continue
+            axis = key[:-4]
+            high = pending[axis + "_max"]
+            if low > high:
+                messagebox.showerror(
+                    "Invalid stage limits",
+                    f"The minimum for {axis} exceeds its maximum.",
+                )
+                return False
+            home = pending.get(axis + "_home")
+            if home is not None and not low <= home <= high:
+                messagebox.showerror(
+                    "Home outside stage limits",
+                    f"{axis} home {home:g} is outside [{low:g}, {high:g}]. "
+                    "Set an in-range home or clear the home field before saving.",
+                )
+                return False
+        for key in cleared_homes:
+            self.stage_dict.pop(key, None)
+        self.stage_dict.update(pending)
 
         # Update the stage dictionary.
         update_config_dict(
@@ -156,6 +201,8 @@ class AdvancedStageParametersController:
 
         # Reinitialize the stage controller with the new configuration and update the stage device.
         self.parent_controller.execute("update_stage_limits", self.current_microscope)
+        self._remember_limits()
+        return True
 
     def save_velocity_limits(self, changes: dict[str, Optional[float]]) -> None:
         """Persist the selected microscope's ranges without applying live settings.
@@ -283,32 +330,50 @@ class AdvancedStageParametersController:
         axis : str
             The field to update, e.g., 'x_min', 'y_max', or 'f_home'.
         """
-        coordinate, _ = axis.rsplit("_", 1)
-
-        # Contact the model in a thread-blocking format, request the current stage
-        # positions, and then have the controller inject the updated values into the
-        # Advanced Stage Parameters popup as self.positions.
+        name, _ = axis.rsplit("_", 1)
         self.positions = None
         self.parent_controller.execute(
             "query_select_microscope", self.current_microscope
         )
-
-        if self.positions is None or self.positions.get(f"{coordinate}_pos") is None:
+        if self.positions is None:
             logger.error("Updated positions not received from the controller.")
             return
-
-        position = self.positions[f"{coordinate}_pos"]
-        widget = self.view.spinboxes[axis]
-        if not widget.cget("from") <= position <= widget.cget("to"):
-            messagebox.showwarning(
-                "Stage Limits",
-                f"{coordinate.upper()} position {position} is outside the editable "
-                f"range {widget.cget('from')} to {widget.cget('to')}.",
-                parent=self.view.popup,
+        try:
+            position = float(self.positions[f"{name}_pos"])
+            if not math.isfinite(position):
+                raise ValueError
+        except (TypeError, ValueError, KeyError):
+            messagebox.showerror(
+                "Invalid stage position", f"Check the {name} readback."
             )
             return
-        widget.set(position)
-        self.update_spinboxes(axis)
+        # This range only controls editing. Changing it must never widen
+        # the stage's actual travel limits before validation and Save.
+        for suffix in ("min", "max", "home"):
+            field = self.view.spinboxes.get(f"{name}_{suffix}")
+            if field is not None:
+                field.configure(
+                    from_=min(float(field.cget("from")), position),
+                    to=max(float(field.cget("to")), position),
+                )
+        box = self.view.spinboxes[axis]
+        box.set(position)
+        box.refresh_validation()
+
+    def _remember_limits(self) -> None:
+        """Keep the last loaded or saved values separate from pending edits."""
+        self._saved_limits = {
+            key: box.get()
+            for key, box in self.view.spinboxes.items()
+            if key.endswith(("_min", "_max", "_home"))
+        }
+
+    def revert_limits(self) -> None:
+        """Restore pending fields without saving or requesting motion."""
+        for key, value in self._saved_limits.items():
+            box = self.view.spinboxes[key]
+            box.set(value)
+            box.refresh_validation()
 
     def close_popup(self) -> None:
         """Close the popup window."""
@@ -325,7 +390,8 @@ class AdvancedStageParametersController:
                 "Wait for the current request or stop/recover hardware homing before closing.",
             )
             return
-        self.save_stage_parameters()
+        if not self.save_stage_parameters():
+            return
         self.view.popup.destroy()
 
         if hasattr(self.parent_controller, "stage_limits_popup_controller"):
@@ -345,8 +411,9 @@ class AdvancedStageParametersController:
             save the previous stage parameters.
         """
         # Save the configuration for the previous microscope before switching.
-        if not in_initialization:
-            self.save_stage_parameters()
+        if not in_initialization and not self.save_stage_parameters():
+            self.view.microscope.set(self.current_microscope)
+            return
 
         # Get the current microscope from the dropdown.
         self.current_microscope = self.view.microscope.get()
@@ -409,38 +476,23 @@ class AdvancedStageParametersController:
         axis : str
             The axis to update, e.g., 'x', 'y', or 'z'.
         """
-        # Get the current value from the spinbox.
+        # Commit pending travel limits and home together on Save. The
+        # controller then refreshes autofocus and slab bounds in one step.
+        if axis.endswith(("_min", "_max", "_home")):
+            return
         widget = self.view.spinboxes[axis]
         if not widget.trigger_focusout_validation():
             return
-        value = widget.get()
-
-        if value == "" and "_home" in axis:
-            if axis in self.stage_dict.keys():
-                del self.stage_dict[axis]
+        try:
+            value = float(widget.get())
+        except ValueError:
             return
-
-        value = float(value)
-
-        # Update our local stage dictionary with the new value.
+        if not math.isfinite(value):
+            return
         self.stage_dict[axis] = value
-        shared_stage_dict = self.parent_controller.configuration["configuration"][
-            "microscopes"
-        ][self.current_microscope]["stage"]
-        shared_stage_dict[axis] = value
-        if (
-            axis.endswith(("_min", "_max"))
-            and self.current_microscope
-            == self.parent_controller.configuration_controller.microscope_name
-        ):
-            refresh_bounds = getattr(
-                self.parent_controller, "_refresh_autofocus_bounds", None
-            )
-            if callable(refresh_bounds):
-                refresh_bounds()
-        logger.debug(
-            f"Updating {axis} limit to {value} for {self.current_microscope}..."
-        )
+        self.parent_controller.configuration["configuration"]["microscopes"][
+            self.current_microscope
+        ]["stage"][axis] = value
 
     def _configure_widget_traces(self) -> None:
         """Configure traces and commands for widgets after they're created."""
@@ -455,6 +507,9 @@ class AdvancedStageParametersController:
         # Configure trace for minimum limit, maximum limit, and offset spinboxes.
         for key, value in self.view.spinboxes.items():
             value.bind("<FocusOut>", lambda event, k=key: self.update_spinboxes(k))
+
+        self._remember_limits()
+        self.view.reset_limits_button.configure(command=self.revert_limits)
 
         # Save button trace.
         self.view.save_button.configure(command=self.save_stage_parameters)

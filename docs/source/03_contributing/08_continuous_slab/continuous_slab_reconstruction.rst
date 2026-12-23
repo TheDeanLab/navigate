@@ -31,6 +31,14 @@ Choose an output
   Use ``--format n5`` with either mode. N5 and HDF5 exports use lossless gzip
   compression; the raw acquisition remains unchanged.
 
+For a segmented scan, reconstruction and paired fusion read adjacent
+segments of the same row, height, channel and view as one continuous
+strip. This allows interpolation across segment boundaries. A missing
+or excluded segment breaks the strip. Paired fusion requires the same
+registration correction across each joined strip. Reconstructed volume
+metadata lists the contributing ``segment_sweep_indices``. Raw exports
+keep the original segments separate.
+
 Outputs default to one resolution level. BDV HDF5 and N5 can include pyramids
 using ``--resolutions-xyz``; OME-Zarr remains single-resolution. The exporter
 itself does not fuse images. BDV supports native ``uint8``, ``uint16`` and
@@ -50,8 +58,9 @@ Prepare a source and a profile
    children. Existing output directories are never overwritten or resumed.
 3. Keep the source manifest, journal, attempt directories, and raw frame records
    together. Export verifies metadata hashes, identities, validity, and chunk
-   layout. Raw pixel contents were not hashed during acquisition, so this does
-   not detect arbitrary changes to pixel intensities.
+   layout. **navigate** verifies each decoded compressed frame against its
+   recorded CRC-32 checksum on use. Uncompressed acquisitions have no pixel
+   checksums.
 4. Supply a reconstruction profile for the exact source. Its
    ``source_manifest_identity`` is ``payload.identity_hash`` in
    ``slab_manifest.json``, not the outer document's ``sha256``. Provide exactly
@@ -301,8 +310,13 @@ Memory limits and the Python interface
 
 The workflow reads bounded source regions and reconstructs one output block at
 a time. It never assembles a complete sweep or slab in memory. The raw reader
-uses read-only memory maps for the verified uncompressed full-plane chunks and
-copies only each requested region. Other raw chunk layouts are rejected.
+memory-maps uncompressed frames and copies only the requested region. For
+lossless Blosc LZ4 data it decodes and checks one whole frame before copying
+the region. Allow additional memory for an encoded and a decoded frame, up to
+128 MiB each plus codec overhead. These buffers are separate from the returned
+region budget. The Neuroglancer server can additionally cache up to 256 MiB
+of decoded pixels across all views. Closing the viewer releases the cache.
+Other raw chunk layouts are rejected.
 
 ``--memory-mib`` controls the owned image/coordinate workspace budget, with one
 quarter reserved for export buffers and three quarters for sampling. It is not

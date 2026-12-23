@@ -149,6 +149,12 @@ The native writer also retains validity and per-frame records; uncommitted or
 failed attempts must not be imported as if they were acquired image tiles.
 
 The installed Fiji loader must support the project's indexed Zarr mapping.
+For compressed acquisitions, Fiji also needs the N5 Blosc plugin and native
+Blosc library. The Python launcher looks in the platform library directory
+under :file:`Fiji/lib`. If a loader reports a Blosc error, confirm that both
+components are installed before attempting registration. Fiji reads the
+original compressed pixels directly. Its loader does not use the separate
+**navigate** frame checksums.
 The tested stack uses BigStitcher 3.0.8 and multiview-reconstruction 9.0.11.
 A format name alone does not guarantee that an arbitrary multidimensional Zarr
 layout is interpreted correctly.

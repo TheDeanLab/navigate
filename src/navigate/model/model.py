@@ -1206,6 +1206,7 @@ class Model:
                 return {
                     "microscope": name,
                     "profile": plain(configuration.get("continuous_slab")),
+                    "pair_profile": plain(configuration.get("continuous_slab_pair")),
                     "bindings": plain(
                         {
                             "camera": configuration["camera"]["hardware"],
@@ -1239,7 +1240,21 @@ class Model:
 
                 backend_type = PhysicalEncoderBackend
                 native_options = {}
-                if settings.get("scan_execution") == "native":
+                if settings.get("path_mode") in ("interleaved", "path_a", "path_b"):
+                    from navigate.model.physical_pair import PhysicalPairBackend
+
+                    backend_type = PhysicalPairBackend
+                    native_options["path_mode"] = settings["path_mode"]
+                    native_options["native_raster"] = (
+                        settings.get("scan_execution") == "native"
+                    )
+                    native_options["other_cameras"] = [
+                        other.camera
+                        for other in self.microscopes.values()
+                        if other is not microscope
+                        and other.camera is not microscope.camera
+                    ]
+                elif settings.get("scan_execution") == "native":
                     from navigate.model.physical_native_raster import (
                         PhysicalNativeRasterBackend,
                     )

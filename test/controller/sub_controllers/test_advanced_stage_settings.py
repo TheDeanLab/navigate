@@ -54,21 +54,26 @@ def test_long_travel_stage_limit_update_and_save(tk_root, tmp_path) -> None:
         entry.delete(0, "end")
         entry.insert(0, "-250000.5")
         controller.update_spinboxes("f_min")
+        assert stage["f_min"] == -100000
+        view.save_button.invoke()
         assert stage["f_min"] == -250000.5
         parent.execute.side_effect = lambda *args: setattr(
             controller, "positions", {"f_pos": -320000.25}
         )
         view.buttons["f_min"].invoke()
         assert float(entry.get()) == -320000.25
+        assert stage["f_min"] == -250000.5
         view.save_button.invoke()
         saved = yaml.safe_load(path.read_text())["microscopes"]["scope"]["stage"]
         assert saved == {"f_min": -320000.25, "f_max": 100000}
         parent.execute.side_effect = lambda *args: setattr(
             controller, "positions", {"f_pos": -500000}
         )
-        with patch("tkinter.messagebox.showwarning") as warning:
-            view.buttons["f_min"].invoke()
-            warning.assert_called_once()
+        view.buttons["f_min"].invoke()
+        assert float(entry.get()) == -500000
+        assert entry.refresh_validation()
+        assert stage["f_min"] == -320000.25
+        view.reset_limits_button.invoke()
         assert float(entry.get()) == stage["f_min"] == -320000.25
     finally:
         view.popup.destroy()
@@ -124,6 +129,7 @@ def test_stage_save_reload_preserves_optical_metadata_and_preload(
             configuration_controller=SimpleNamespace(update_configuration=MagicMock()),
             execute=MagicMock(),
         )
+        controller.view = SimpleNamespace(spinboxes={})
         controller.current_microscope = "scope"
         controller.stage_dict = {"x_min": -123.4, "x_max": 234.5}
         for _ in range(2):
@@ -150,7 +156,7 @@ def test_stage_save_reload_preserves_optical_metadata_and_preload(
         )
 
 
-def test_limit_edit_immediately_refreshes_open_autofocus_popup(
+def test_unsaved_limit_edit_does_not_change_autofocus_bounds(
     dummy_controller, monkeypatch
 ):
     controller = AdvancedStageParametersController.__new__(
@@ -169,7 +175,7 @@ def test_limit_edit_immediately_refreshes_open_autofocus_popup(
     stage_configuration = dummy_controller.configuration["configuration"][
         "microscopes"
     ][microscope_name]["stage"]
-    monkeypatch.setitem(stage_configuration, "f_max", stage_configuration["f_max"])
+    original = stage_configuration["f_max"]
     controller.parent_controller = dummy_controller
     controller.current_microscope = microscope_name
     controller.stage_dict = {}
@@ -179,9 +185,9 @@ def test_limit_edit_immediately_refreshes_open_autofocus_popup(
 
     controller.update_spinboxes("f_max")
 
-    assert controller.stage_dict["f_max"] == 1234.5
-    assert stage_configuration["f_max"] == 1234.5
-    refresh_bounds.assert_called_once_with()
+    assert "f_max" not in controller.stage_dict
+    assert stage_configuration["f_max"] == original
+    refresh_bounds.assert_not_called()
 
 
 def test_save_stage_parameters_writes_to_parent_configuration_path(
@@ -212,6 +218,7 @@ def test_save_stage_parameters_writes_to_parent_configuration_path(
 
     controller.parent_controller = dummy_controller
     controller.current_microscope = microscope_name
+    controller.view = SimpleNamespace(spinboxes={})
     controller.stage_dict = dummy_controller.configuration["configuration"][
         "microscopes"
     ][microscope_name]["stage"].copy()

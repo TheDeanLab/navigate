@@ -151,15 +151,19 @@ Set travel limits and home positions
 1. Select :guilabel:`Stage Limits`. Enter the minimum and maximum coordinates
    for each axis in micrometers, or degrees for Theta. Use the controller's
    coordinate system. A long-travel stage can have most of its travel on
-   one side of zero.
+   one side of zero. The fields support stages with 400 mm of travel.
 2. To copy the current position into a minimum, maximum or home field,
    select :guilabel:`Update` beside that field. This reads the position
-   without moving the stage. Leave :guilabel:`Home Position` blank if you
-   do not need a software destination.
+   without moving the stage. The field expands to accommodate a larger
+   reading. Leave :guilabel:`Home Position` blank if you do not need a
+   software destination.
+   Select :guilabel:`Revert limits` to discard pending minimum, maximum and
+   home edits without moving the stage.
 3. Keep :guilabel:`Stage Limits Enabled` selected to enforce travel limits
    across the experiment. Select :guilabel:`Save` to store the selected
    microscope's bounds in :file:`configuration.yaml`. Closing the window
    or selecting another microscope also saves the Stage Limits settings.
+   Each save checks the minimum, maximum and home together before applying them.
 
 Leave clearance from physical switches and any obstacles. After changing
 limits or the controller origin, check the current position, saved stack

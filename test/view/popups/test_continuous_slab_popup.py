@@ -113,6 +113,8 @@ def test_real_tk_preferences_sampling_and_data_layout_survive_reopening(tk_root)
         view.variables["spacing_um"].set("1.4")
         view.variables["x_min"].set("unfinished")
         view.variables["exposure_time_ms"].set("")
+        assert view.variables["compress_pixels"].get() == "no"
+        view.inputs["compress_pixels"].invoke()
         view.variables["create_bigstitcher_project"].set("yes")
         # Run the actual Tk timer, rather than invoking the callback directly.
         tk_root.after(220, tk_root.quit)
@@ -141,6 +143,7 @@ def test_real_tk_preferences_sampling_and_data_layout_survive_reopening(tk_root)
         controller = ContinuousSlabController(view, parent)
         parent.continuous_slab_controller = controller
         assert view.variables["create_bigstitcher_project"].get() == "yes"
+        assert view.variables["compress_pixels"].get() == "yes"
         data_tab = view.inputs["create_bigstitcher_project"].master
         view.notebook.select(data_tab)
         view.popup.geometry("1020x820")
@@ -329,3 +332,24 @@ def test_optical_mode_inputs_and_busy_lock(popup, mode):
     assert popup.optical_inputs["angle_xz_deg"].instate(
         ["!disabled" if mode == "angle_xz" else "disabled"]
     )
+
+
+def test_pair_controls_and_contextual_help(popup, tk_root):
+    from navigate.view.popups.slab_help import HELP
+
+    assert set(popup.inputs) | set(popup.optical_inputs) <= set(HELP)
+    popup.variables["path_mode"].set("Interleaved A + B")
+    assert "Combined" in popup.rate_label.cget("text")
+    popup.notebook.select(popup.inputs["path_mode"].master)
+    tk_root.update()
+    for key in ("path_mode", "frame_rate_hz", "spacing_um"):
+        popup.inputs[key].event_generate("<FocusIn>")
+        tk_root.update()
+        assert popup.help_text.get() == HELP[key]
+    popup.set_busy(True)
+    popup.set_busy(False)
+    for name in ("view_ids", "view_groups"):
+        assert popup.inputs[name].instate(["disabled"])
+    popup.variables["path_mode"].set("Default")
+    assert "Requested" in popup.rate_label.cget("text")
+    assert popup.inputs["view_ids"].instate(["!disabled"])

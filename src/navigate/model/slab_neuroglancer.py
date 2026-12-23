@@ -35,7 +35,11 @@ import numpy as np
 from navigate.model.slab_export import (
     ReconstructionProfile,
 )
-from navigate.model.slab_profiles import default_reconstruction_profile
+from navigate.model.slab_profiles import (
+    check_derived_cameras,
+    default_reconstruction_profile,
+    viewer_timing_warnings,
+)
 from navigate.model.slab_reader import SavedSlab, SavedSweep, open_saved_slab
 from navigate.model.slab_manifest import plan_to_dict
 from navigate.model.slab_registration import TileRegistration
@@ -154,6 +158,14 @@ def _describe(
         "channel_id": saved.sweep.channel,
         "height_index": saved.sweep.height_index,
         "row_index": saved.sweep.row_index,
+        **(
+            {
+                "segment_index": saved.sweep.segment_index,
+                "segment_start": saved.sweep.segment_start,
+            }
+            if hasattr(saved.sweep, "segment_start")
+            else {}
+        ),
         "shape": shape,
         "chunks": [min(size, chunk) for size, chunk in zip(shape, (8, 128, 128))],
         "dtype": saved.dtype.str,
@@ -196,6 +208,11 @@ def _state(
                 "name": (
                     f"{source['view_id']}/{source['channel_id']} "
                     f"height {source['height_index']} row {source['row_index']}"
+                    + (
+                        f" segment {source['segment_index']}"
+                        if "segment_index" in source
+                        else ""
+                    )
                 ),
                 "source": {
                     "url": f"zarr://{_DATA_ROOT}/sources/{source['id']}",
@@ -369,12 +386,7 @@ def _derived_warnings(
             "Derived optics requires identity registration to preserve stage positions"
         )
     views = derived.geometry.to_dict()["views"]
-    serial = source.manifest.confirmed_context.get("camera_serial")
-    if len(views) == 1 and serial is not None and views[0]["camera_identity"]:
-        if views[0]["camera_identity"] != str(serial):
-            raise ValueError(
-                "Derived optical camera identity differs from acquired camera"
-            )
+    check_derived_cameras(source, derived.geometry.to_dict())
     warnings = [
         "Separate derived optical reconstruction: camera sampling vectors changed; "
         "recorded strip origins and stage trajectory preserved. No replanning, "
@@ -447,13 +459,16 @@ def _export_package(
         warnings = []
         if profile is None:
             profile, warnings = _default_profile(source)
-        elif (
-            isinstance(profile, ReconstructionProfile)
-            and profile.profile_id == "geometric-preview-assumed-global-timing"
-        ):
+        elif isinstance(profile, ReconstructionProfile):
             # Explicitly reusing the default profile must preserve the same
             # provenance warnings that the launcher revalidates later.
-            _, warnings = _default_profile(source)
+            if (
+                not source.manifest.plan.view_timings
+                and profile.profile_id == "geometric-preview-assumed-global-timing"
+            ):
+                _, warnings = _default_profile(source)
+            else:
+                warnings = viewer_timing_warnings(source, profile)
         optical_geometry, optical_warnings = _optical_snapshot(source, optical_geometry)
         warnings.extend(optical_warnings)
         if not isinstance(profile, ReconstructionProfile):
@@ -496,7 +511,7 @@ def _export_package(
             "incomplete_policy": incomplete_policy,
             "skipped_sweep_indices": list(source.skipped_sweep_indices),
             "coordinate_convention": "voxel-cell centers k+0.5 map to specimen XYZ micrometers",
-            "pixel_integrity": "not_hashed",
+            "pixel_integrity": source.manifest.pixel_integrity,
             "warnings": warnings,
             "sources": descriptions,
         }
@@ -659,6 +674,7 @@ def start_viewer(
     try:
         source = open_saved_slab(
             root,
+            cache_bytes=256 * 1024 * 1024,
             incomplete_policy=(
                 "skip" if document["incomplete_policy"] == "skip" else "reject"
             ),
@@ -686,9 +702,14 @@ def start_viewer(
             (package / "optical-geometry.json").read_text(encoding="utf-8")
         )
         _, warnings = _optical_snapshot(source, geometry)
-        if profile.profile_id == "geometric-preview-assumed-global-timing":
+        if (
+            not source.manifest.plan.view_timings
+            and profile.profile_id == "geometric-preview-assumed-global-timing"
+        ):
             _, physical_warnings = _default_profile(source)
             warnings = physical_warnings + warnings
+        else:
+            warnings = viewer_timing_warnings(source, profile) + warnings
         derived = None
         if is_derived:
             derived = DerivedOpticalGeometry.from_dict(
